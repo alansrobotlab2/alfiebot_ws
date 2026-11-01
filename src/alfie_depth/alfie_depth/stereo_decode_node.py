@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""
+Stereo front end for the depth pipeline.
+
+Pairs the camera node's compressed ``left_wide`` / ``right_wide`` JPEGs, throttles
+them to ``rate_hz``, decodes both to ``bgr8`` and publishes them together with the
+calibrated ``CameraInfo`` on ``left|right/image_raw`` + ``left|right/camera_info``,
+all carrying ONE stamp. Isaac ROS rectify / ESS sync on exact stamps, and the camera
+node stamps each eye on its own GStreamer branch (~1 ms apart, same sensor frame),
+so the right eye is restamped with the left eye's stamp.
+
+Throttling here (not downstream) keeps the decode, rectify, ESS and nvblox load at
+``rate_hz`` while the camera keeps running at 30 fps for GR00T.
+
+Calibration comes from the standard camera_calibration YAMLs (see
+alfie_bringup/config/stereo_calibration). With ``allow_uncalibrated`` the node
+instead fabricates a pinhole model (``uncalibrated_hfov_deg``, ``uncalibrated_baseline_m``,
+no distortion) so the pipeline can be smoke-tested before calibration — that
+depth is NOT metric.
+"""
+
+import math
+import os
+
+import cv2
+import numpy as np
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
+from sensor_msgs.msg import CameraInfo, CompressedImage, Image
+
+from alfie_bringup.stereo_camera_info_pub import load_camera_info
+
+PAIR_TOLERANCE_S = 0.010  # eyes are ~1 ms apart; frame period is 33 ms
+
+
+def fabricated_info(width, height, hfov_deg, baseline_m, frame_id, right):
+    fx = (width / 2.0) / math.tan(math.radians(hfov_deg) / 2.0)
+    cx, cy = width / 2.0, height / 2.0
+    info = CameraInfo()
+    info.header.frame_id = frame_id
+    info.width, info.height = width, height
+    info.distortion_model = 'plumb_bob'
+    info.d = [0.0] * 5
+    info.k = [fx, 0.0, cx, 0.0, fx, cy, 0.0, 0.0, 1.0]
+    info.r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    info.p = [fx, 0.0, cx, -fx * baseline_m if right else 0.0,
+              0.0, fx, cy, 0.0, 0.0, 0.0, 1.0, 0.0]
+    return info
+
+
+class StereoDecodeNode(Node):
+    def __init__(self):
+        super().__init__('stereo_decode')
+
+        self.declare_parameter('left_topic', '/alfie/stereo_camera/left_wide/image_raw/compressed')
+        self.declare_parameter('right_topic', '/alfie/stereo_camera/right_wide/image_raw/compressed')
+        self.declare_parameter('left_yaml', '')
+        self.declare_parameter('right_yaml', '')
+        self.declare_parameter('left_frame_id', 'left_camera_optical_frame')
+        self.declare_parameter('right_frame_id', 'right_camera_optical_frame')
+        self.declare_parameter('rate_hz', 10.0)
+        self.declare_parameter('allow_uncalibrated', False)
+        self.declare_parameter('uncalibrated_hfov_deg', 100.0)
+        self.declare_parameter('uncalibrated_baseline_m', 0.06)
+
+        gp = lambda n: self.get_parameter(n).value  # noqa: E731
+        self._left_frame = gp('left_frame_id')
+        self._right_frame = gp('right_frame_id')
+        # Half a camera frame of slack so 10 Hz on a 30 fps stream is every 3rd
+        # frame (99.9 ms), not every 4th.
+        self._period_ns = int(1e9 / gp('rate_hz')) - int(0.015 * 1e9)
+        self._allow_uncalibrated = gp('allow_uncalibrated')
+        self._hfov = gp('uncalibrated_hfov_deg')
+        self._baseline = gp('uncalibrated_baseline_m')
+
+        self._left_info = self._load(gp('left_yaml'), self._left_frame, 'left')
+        self._right_info = self._load(gp('right_yaml'), self._right_frame, 'right')
+        if self._left_info is None or self._right_info is None:
+            if not self._allow_uncalibrated:
+                raise RuntimeError(
+                    'stereo calibration missing; run the F1 calibration or set '
+                    'allow_uncalibrated:=true for a NON-metric smoke test')
+            self.get_logger().warn(
+                f'UNCALIBRATED: fabricating pinhole CameraInfo (hfov {self._hfov} deg, '
+                f'baseline {self._baseline} m) on the first frame. Depth is not metric.')
+            self._left_info = self._right_info = None  # filled in by _check_size
+
+        # Reliable: the Isaac ROS rectify nodes subscribe RELIABLE and would
+        # silently drop a best-effort publisher.
+        self._pubs = {
+            side: (self.create_publisher(Image, f'{side}/image_raw', 2),
+                   self.create_publisher(CameraInfo, f'{side}/camera_info', 2))
+            for side in ('left', 'right')
+        }
+        self._last_left = None
+        self._last_right = None
+        self._last_pub_ns = 0
+        self._size_checked = False
+
+        self.create_subscription(CompressedImage, gp('left_topic'),
+                                 self._on_left, qos_profile_sensor_data)
+        self.create_subscription(CompressedImage, gp('right_topic'),
+                                 self._on_right, qos_profile_sensor_data)
+        self.get_logger().info(f'stereo_decode up at {gp("rate_hz")} Hz')
+
+    def _load(self, path, frame_id, side):
+        if not path or not os.path.isfile(path):
+            self.get_logger().warn(f'{side} calibration YAML missing ("{path}")')
+            return None
+        info = load_camera_info(path, frame_id)
+        self.get_logger().info(f'loaded {side} calibration: {path} ({info.width}x{info.height})')
+        return info
+
+    def _on_left(self, msg):
+        self._last_left = msg
+        self._try_pair()
+
+    def _on_right(self, msg):
+        self._last_right = msg
+        self._try_pair()
+
+    def _try_pair(self):
+        left, right = self._last_left, self._last_right
+        if left is None or right is None:
+            return
+        t_left = Time.from_msg(left.header.stamp).nanoseconds
+        t_right = Time.from_msg(right.header.stamp).nanoseconds
+        if abs(t_left - t_right) > PAIR_TOLERANCE_S * 1e9:
+            return
+        self._last_left = self._last_right = None
+        if t_left - self._last_pub_ns < self._period_ns:
+            return
+        self._last_pub_ns = t_left
+
+        left_img = cv2.imdecode(np.frombuffer(left.data, np.uint8), cv2.IMREAD_COLOR)
+        right_img = cv2.imdecode(np.frombuffer(right.data, np.uint8), cv2.IMREAD_COLOR)
+        if left_img is None or right_img is None:
+            self.get_logger().warn('JPEG decode failed', throttle_duration_sec=5.0)
+            return
+        if not self._size_checked:
+            self._check_size(left_img.shape[1], left_img.shape[0])
+
+        for side, img, info in (('left', left_img, self._left_info),
+                                ('right', right_img, self._right_info)):
+            image_pub, info_pub = self._pubs[side]
+            image_pub.publish(self._to_image(img, left.header.stamp, info.header.frame_id))
+            info.header.stamp = left.header.stamp
+            info_pub.publish(info)
+
+    def _check_size(self, width, height):
+        self._size_checked = True
+        if self._left_info is None:
+            self._left_info = fabricated_info(width, height, self._hfov, self._baseline,
+                                              self._left_frame, right=False)
+            self._right_info = fabricated_info(width, height, self._hfov, self._baseline,
+                                               self._right_frame, right=True)
+        elif (self._left_info.width, self._left_info.height) != (width, height):
+            self.get_logger().error(
+                f'calibration is {self._left_info.width}x{self._left_info.height} but the '
+                f'stream is {width}x{height}; recalibrate at the stream resolution')
+
+    @staticmethod
+    def _to_image(img, stamp, frame_id):
+        msg = Image()
+        msg.header.stamp = stamp
+        msg.header.frame_id = frame_id
+        msg.height, msg.width = img.shape[:2]
+        msg.encoding = 'bgr8'
+        msg.step = img.shape[1] * 3
+        msg.data = img.tobytes()
+        return msg
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = StereoDecodeNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,17 @@
+# Alfie: allow-list for the Isaac ROS 4.6 apt repo.
+#
+# Keep JetPack's OpenCV 4.8 dev package (nvidia-jetpack depends on it); the
+# Ubuntu 4.6 runtime libs Isaac ROS links against are already installed.
+Package: libopencv-dev libopencv
+Pin: version 4.8.0*
+Pin-Priority: 1002
+
+# Never take anything else from this repo (it ships ros-jazzy-launch 99.0.0 and
+# newer python3-* that would replace the ROS / Ubuntu ones).
+Package: *
+Pin: origin isaac.download.nvidia.com
+Pin-Priority: -1
+
+Package: ros-jazzy-isaac-* ros-jazzy-nvblox-* ros-jazzy-gxf-* ros-jazzy-gx* ros-jazzy-negotiated* ros-jazzy-semantic-label-conversion isaac-* python3-*-pip-shim libcvcuda0 cvcuda0-dev
+Pin: origin isaac.download.nvidia.com
+Pin-Priority: 500

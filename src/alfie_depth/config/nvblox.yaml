@@ -1,0 +1,41 @@
+# nvblox overrides for Alfie (ESS stereo depth from the wide head cameras).
+# Everything not set here keeps the nvblox_ros default; the reference values are
+# in nvblox_examples_bringup/config/nvblox/nvblox_base.yaml (release-4.6).
+/**:
+  ros__parameters:
+    global_frame: odom
+    voxel_size: 0.05
+    num_cameras: 1
+    use_tf_transforms: true
+    mapping_type: "static_tsdf"
+    esdf_mode: "2d"
+    publish_esdf_distance_slice: true
+
+    use_depth: true
+    use_color: true
+    use_lidar: false
+
+    # Depth arrives at the stereo_decode rate (10 Hz); no point ticking faster.
+    integrate_depth_rate_hz: 10.0
+    integrate_color_rate_hz: 2.0
+    update_mesh_rate_hz: 2.0
+    update_esdf_rate_hz: 5.0
+    publish_layer_rate_hz: 2.0
+
+    input_qos: "SENSOR_DATA"
+    maximum_input_queue_length: 5
+
+    map_clearing_radius_m: 5.0
+    map_clearing_frame_id: "base_footprint"
+    esdf_slice_bounds_visualization_attachment_frame_id: "base_footprint"
+    workspace_height_bounds_visualization_attachment_frame_id: "base_footprint"
+    max_back_projection_distance: 4.0
+
+    static_mapper:
+      # Wide 352x256 stereo: depth error grows ~z^2, past ~3 m it is mostly noise.
+      projective_integrator_max_integration_distance_m: 3.0
+      # Obstacles for the 2D map: everything from just above the floor up to
+      # the top of the head, measured in the odom frame (floor = 0).
+      esdf_slice_height: 0.1
+      esdf_slice_min_height: 0.05
+      esdf_slice_max_height: 1.2
