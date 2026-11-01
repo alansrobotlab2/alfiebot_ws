@@ -23,6 +23,7 @@
   <exec_depend>isaac_ros_ess</exec_depend>
   <exec_depend>nvblox_ros</exec_depend>
   <exec_depend>nvblox_nav2</exec_depend>
+  <exec_depend>pcl_ros</exec_depend>
 
   <export>
     <build_type>ament_python</build_type>

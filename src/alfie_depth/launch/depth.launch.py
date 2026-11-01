@@ -85,6 +85,7 @@ def generate_launch_description():
     allow_uncalibrated = LaunchConfiguration('allow_uncalibrated')
     threshold = LaunchConfiguration('threshold')
     use_nvblox = LaunchConfiguration('use_nvblox')
+    use_points = LaunchConfiguration('use_points')
 
     args = [
         DeclareLaunchArgument('rate_hz', default_value='10.0',
@@ -95,6 +96,8 @@ def generate_launch_description():
         DeclareLaunchArgument('threshold', default_value='0.4',
                               description='ESS confidence threshold; below -> invalid.'),
         DeclareLaunchArgument('use_nvblox', default_value='true'),
+        DeclareLaunchArgument('use_points', default_value='true',
+                              description='Publish the live colored point cloud.'),
     ]
 
     stereo_decode = Node(
@@ -159,6 +162,35 @@ def generate_launch_description():
             plugin='nvidia::isaac_ros::stereo_image_proc::DisparityToDepthNode'),
     ]
 
+    # Live colored cloud of the current stereo frame (Foxglove/RViz), at the ESS
+    # resolution so it lines up with the disparity. PointCloudNode emits an
+    # organized cloud with NaN for every low-confidence pixel (~70%), which
+    # Foxglove flags; the PassThrough drops those and anything past the trusted
+    # range, publishing a dense cloud on `points`.
+    points = LoadComposableNodes(
+        target_container=f'{NS}/depth_container',
+        condition=IfCondition(use_points),
+        composable_node_descriptions=[
+            ComposableNode(
+                name='point_cloud', namespace=NS, package='isaac_ros_stereo_image_proc',
+                plugin='nvidia::isaac_ros::stereo_image_proc::PointCloudNode',
+                parameters=[{'use_color': True, 'unit_scaling': 1.0,
+                             'memory_pool_block_size': MODEL_W * MODEL_H * 4 * 4}],
+                remappings=[('left/image_rect_color', 'left/image_resize'),
+                            ('left/camera_info', 'left/camera_info_resize'),
+                            ('right/camera_info', 'right/camera_info_resize'),
+                            ('points2', 'points_organized')]),
+            ComposableNode(
+                name='points_filter', namespace=NS, package='pcl_ros',
+                plugin='pcl_ros::PassThrough',
+                parameters=[{'filter_field_name': 'z',  # optical frame: z = range
+                             'filter_limit_min': 0.1,
+                             'filter_limit_max': 3.0,
+                             'keep_organized': False}],
+                remappings=[('input', 'points_organized'), ('output', 'points')]),
+        ],
+    )
+
     # TF remaps on the container process, not the component: nvblox's
     # TransformListener spins its own internal node, which ignores per-component
     # remappings and would listen on the bare /tf.
@@ -184,4 +216,4 @@ def generate_launch_description():
             ])],
     )
 
-    return LaunchDescription(args + [stereo_decode, container, nvblox])
+    return LaunchDescription(args + [stereo_decode, container, points, nvblox])
