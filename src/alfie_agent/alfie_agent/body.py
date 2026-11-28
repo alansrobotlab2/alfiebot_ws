@@ -10,7 +10,9 @@ never spins.
   * **Head** — plays head_motion plans on ``cmd/head/agent`` (HeadCmd), the
     mux source reserved for the agent (priority 30: above idle, below GR00T, VR
     and tools). Republished at 20 Hz while a plan lasts; when it ends the agent
-    goes quiet and the idle behavior takes the head back.
+    goes quiet and the idle behavior takes the head back. ``sweep_head`` steps
+    a plan through a list of stops (the room tools' look-around), waiting at
+    each until the head reports it has settled.
   * **Telemetry** — latest ``robotlowstate`` (servos, back), ``low/headstate``
     and ``low/jetsonstate`` for ``robot_status``.
   * **GR00T** — drives the groot_client's existing control topics:
@@ -47,6 +49,10 @@ from alfie_gr00t import task_registry
 
 HEAD_HZ = 20.0
 STATE_STALE_S = 3.0
+
+# Room sweep: a stop counts as reached once the head holds within these for
+# SWEEP_HOLD_S (rad; pitch is looser, it sags a little under gravity).
+SWEEP_YAW_TOL, SWEEP_PITCH_TOL, SWEEP_HOLD_S = 0.05, 0.1, 0.15
 
 BACK_TOL = 0.02
 BACK_VEL, BACK_ACCEL = 0.2, 0.1   # as the client / VR teleop; start poses come
@@ -177,10 +183,99 @@ class Body:
         self._start_plan(frames, end, name)
         return {"ok": True, "gesture": name}
 
-    def _start_plan(self, frames, end, label):
+    def _start_plan(self, frames, end, label, quiet=False):
+        plan = (time.monotonic(), frames, end, label)
         with self._lock:
-            self._plan = (time.monotonic(), frames, end, label)
-        self.node.get_logger().info(f'head: {label} ({end:.1f}s)')
+            self._plan = plan
+        if not quiet:
+            self.node.get_logger().info(f'head: {label} ({end:.1f}s)')
+        return plan
+
+    def _plan_is(self, plan):
+        with self._lock:
+            return self._plan is plan
+
+    def _wait_head(self, plan, yaw, pitch, timeout_s):
+        """Wait for the head to hold (yaw, pitch). True once settled, False on
+        timeout, None if the plan was cancelled (stop word, e-stop, a task)."""
+        deadline = time.monotonic() + timeout_s
+        since = None
+        while True:
+            if not self._plan_is(plan):
+                return None
+            now = time.monotonic()
+            pose = self.head_pose()
+            if (pose is not None and abs(pose[0] - yaw) < SWEEP_YAW_TOL
+                    and abs(pose[1] - pitch) < SWEEP_PITCH_TOL):
+                since = since or now
+                if now - since >= SWEEP_HOLD_S:
+                    return True
+            else:
+                since = None
+            if now > deadline:
+                return False
+            time.sleep(0.02)
+
+    def sweep_head(self, yaws, at_stop, pitch=hm.SWEEP_PITCH, settle_s=0.3,
+                   stop_timeout_s=5.0):
+        """Turn the head through servo ``yaws`` (rad) at ``pitch``, calling
+        ``at_stop(yaw)`` once the head has settled at each stop (plus
+        ``settle_s`` for the camera to catch up). Blocks the caller (a tool
+        thread) for the whole sweep; the 20 Hz head tick does the publishing.
+
+        ``at_stop`` returning False ends the sweep early as a failure, "done"
+        ends it early as a success (``stops`` < ``of``). A stop the head
+        doesn't reach within ``stop_timeout_s`` is still captured and counted
+        in ``unsettled``. The head returns to centre afterwards, unless the
+        sweep was cancelled (stop word, e-stop, a task), when it is left be.
+        """
+        why = self._head_ready()
+        if why:
+            return {"error": f"can't move my head: {why}"}
+        log = self.node.get_logger()
+        log.info(f'head: room sweep, {len(yaws)} stops')
+        done, unsettled, plan, outcome = 0, 0, None, None
+        try:
+            for yaw in yaws:
+                cur = self.head_pose() or [yaw, pitch, 0.0]
+                frames, end = hm.look_plan(cur, (yaw, pitch, 0.0),
+                                           hold_s=stop_timeout_s + settle_s + 10.0)
+                target_yaw, target_pitch = frames[0][1], frames[0][2]
+                plan = self._start_plan(frames, end, "room sweep", quiet=True)
+                reached = self._wait_head(plan, target_yaw, target_pitch, stop_timeout_s)
+                if reached is None:
+                    outcome = "stopped"
+                    break
+                if not reached:
+                    unsettled += 1
+                    log.warn(f'room sweep: head did not settle at '
+                             f'{math.degrees(target_yaw):.0f} deg')
+                time.sleep(settle_s)
+                if not self._plan_is(plan):
+                    outcome = "stopped"
+                    break
+                got = at_stop(target_yaw)
+                if got is False:
+                    outcome = "aborted"
+                    break
+                done += 1
+                if got == "done":           # the caller has what it needs
+                    break
+                if not self._plan_is(plan):   # stopped while that view was taken
+                    outcome = "stopped"
+                    break
+        finally:
+            if plan is not None and self._plan_is(plan):
+                cur = self.head_pose() or [0.0, pitch, 0.0]
+                self._start_plan(*hm.look_plan(cur, (0.0, pitch, 0.0), hold_s=1.0),
+                                 "room sweep: centre", quiet=True)
+        res = {"ok": outcome is None, "stops": done, "of": len(yaws),
+               "unsettled": unsettled}
+        if outcome == "stopped":
+            res["error"] = "the sweep was stopped"
+        elif outcome == "aborted":
+            res["error"] = "the sweep was cut short"
+        return res
 
     def stop_head(self):
         with self._lock:

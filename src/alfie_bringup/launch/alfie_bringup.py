@@ -425,8 +425,9 @@ def generate_launch_description():
         ),
 
         # On-demand visual room recognition service (teachable place recognition).
-        # Subscribes to the wide stereo eyes, serves classify/teach over local HTTP
-        # (127.0.0.1:8182) which the agent's identify_room/learn_room tools call.
+        # Subscribes to the left wide eye, serves capture/classify/teach/forget over
+        # local HTTP (127.0.0.1:8182) for the agent's room tools, which turn the
+        # head through a full sweep (alfie_room/README.md).
         Node(
             package='alfie_room',
             namespace='alfie',
@@ -436,8 +437,10 @@ def generate_launch_description():
                 'http_port': 8182,
                 'model_path': '/home/alfie/alfiebot_ws/models/dinov2_vits14.onnx',
                 'store_path': '/home/alfie/alfiebot_ws/data/rooms/rooms.json',
-                'sim_threshold': 0.55,
-                'margin': 0.05,
+                # From the first 6 rooms (2026-11-28): right room 0.72-0.89,
+                # wrong room <= 0.58, an unlearned room <= 0.47.
+                'sim_threshold': 0.6,
+                'margin': 0.08,
                 'vault_root': '~/obsidian',
             }],
             output='screen',

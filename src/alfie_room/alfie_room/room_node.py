@@ -13,23 +13,37 @@ What it does:
     latest JPEG (BEST_EFFORT depth-1, matching the camera publisher).
   * Lazily loads a DINOv2 image encoder (``encoder.Encoder``) on the first
     request — no VRAM is held while idle.
-  * Embeds the current view and matches it against a persistent
-    ``RoomStore`` of taught rooms.
-  * Serves three routes on ``127.0.0.1:<http_port>``:
-      - ``POST /classify``           -> best-matching room + confidence
-      - ``POST /teach {"name": ...}`` -> remember the current view as that room
-      - ``GET  /rooms``              -> the known-room list
+  * Embeds views and matches them against a persistent ``RoomStore`` of taught
+    rooms. A room is learned from a head sweep, not one frame: the agent turns
+    the head through its stops and calls ``/capture`` at each, then hands the
+    capture ids to ``/teach`` (or ``/classify``). The node never moves the
+    robot; the head belongs to the agent's mux input.
+  * Serves on ``127.0.0.1:<http_port>`` (JSON bodies, all optional):
+      - ``POST /capture  {"fresh": true, "label": ...}`` -> ``{"capture": id}``:
+        embed a frame (with ``fresh``, the first one to arrive after the
+        request, so a just-settled head isn't seen mid-turn) and keep it in a
+        small buffer.
+      - ``POST /classify {"captures": [ids], "interim": false}`` -> best-matching
+        room + scores, over those views (default: the current view). ``interim``
+        skips the log line and the ``room`` telemetry (a sweep checking whether
+        it can stop early).
+      - ``POST /teach    {"name": ..., "captures": [ids], "replace": false}``
+        -> remember those views (default: the current view) as that room.
+      - ``POST /forget   {"name": ...}`` -> drop a room.
+      - ``GET  /rooms`` -> the known-room list.
   * Publishes a latched ``room`` String after each classify (telemetry / other
     consumers), and best-effort mirrors the known-room names into the Obsidian
     vault (``<vault_root>/alfie/rooms.md``) so the user can see what Alfie knows.
 
-Everything vision runs on the HTTP worker thread; ROS callbacks only stash the
+Everything vision runs on the HTTP worker threads; ROS callbacks only stash the
 latest frame under a lock, so the node stays responsive and inference never
 blocks the ROS executor.
 """
+import itertools
 import json
 import os
 import threading
+from collections import OrderedDict
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -51,6 +65,11 @@ from alfie_room.room_store import RoomStore
 MODEL_REPO_ID = 'onnx-community/dinov2-small'
 MODEL_REPO_FILE = 'onnx/model.onnx'
 
+# Captures kept for a later /teach or /classify (a sweep is ~9; a few sweeps'
+# worth leaves room for concurrent callers).
+MAX_CAPTURES = 64
+FRESH_FRAME_TIMEOUT_S = 1.0
+
 
 def _internet_available(host='huggingface.co', port=443, timeout=3.0):
     import socket
@@ -71,21 +90,38 @@ class RoomNode(Node):
         self.http_port = int(self.declare_parameter('http_port', 8182).value)
         self.model_path = os.path.expanduser(self.declare_parameter(
             'model_path', '~/alfiebot_ws/models/dinov2_vits14.onnx').value)
-        self.input_size = int(self.declare_parameter('input_size', 224).value)
+        # Encoder input, multiples of 14: the 352x256 frame center-cropped.
+        self.input_width = int(self.declare_parameter('input_width', 350).value)
+        self.input_height = int(self.declare_parameter('input_height', 252).value)
         store_path = self.declare_parameter(
             'store_path', '~/alfiebot_ws/data/rooms/rooms.json').value
-        sim_threshold = float(self.declare_parameter('sim_threshold', 0.55).value)
-        margin = float(self.declare_parameter('margin', 0.05).value)
-        max_exemplars = int(self.declare_parameter('max_exemplars_per_room', 12).value)
+        sim_threshold = float(self.declare_parameter('sim_threshold', 0.6).value)
+        margin = float(self.declare_parameter('margin', 0.08).value)
+        # A learning sweep adds 9 views; 45 keeps the last 5 sweeps of a room.
+        max_exemplars = int(self.declare_parameter('max_exemplars_per_room', 45).value)
         self.vault_root = self.declare_parameter('vault_root', '~/obsidian').value
 
+        meta = {'encoder': os.path.basename(self.model_path),
+                'input': f'{self.input_width}x{self.input_height}'}
         self.store = RoomStore(store_path, sim_threshold=sim_threshold,
                                margin=margin,
-                               max_exemplars_per_room=max_exemplars)
+                               max_exemplars_per_room=max_exemplars, meta=meta)
+        # Thresholds can be tuned live: ros2 param set /alfie/room_node sim_threshold 0.6
+        self.add_on_set_parameters_callback(self._on_params)
+        for key, (old, new) in self.store.meta_mismatch().items():
+            self.get_logger().warn(
+                f'rooms in {store_path} were learned with {key}={old}, the encoder '
+                f'now uses {new}: scores are not comparable; forget and re-learn them.')
 
         # --- frame cache (written by ROS callbacks, read by HTTP workers) -----
-        self._frame_lock = threading.Lock()
+        self._frame_cv = threading.Condition()
         self._left_jpeg = None
+        self._frame_seq = 0
+
+        # --- captures (embeddings awaiting /teach or /classify) ---------------
+        self._captures = OrderedDict()   # id -> {"vec", "label"}
+        self._capture_ids = itertools.count(1)
+        self._capture_lock = threading.Lock()
 
         # --- encoder (lazy) ---------------------------------------------------
         self._encoder = None
@@ -120,21 +156,43 @@ class RoomNode(Node):
 
         self.get_logger().info(
             f'room_node up: HTTP on 127.0.0.1:{self.http_port}, '
-            f'model={self.model_path}, {len(self.store.rooms())} room(s) known.')
+            f'model={self.model_path} @ {self.input_width}x{self.input_height}, '
+            f'{len(self.store.rooms())} room(s) known.')
         self._write_rooms_md()  # reflect current known rooms at startup
 
     # --- ROS callbacks (keep tiny) -------------------------------------------
 
+    def _on_params(self, params):
+        from rcl_interfaces.msg import SetParametersResult
+        for p in params:
+            if p.name == 'sim_threshold':
+                self.store.sim_threshold = float(p.value)
+            elif p.name == 'margin':
+                self.store.margin = float(p.value)
+            else:
+                continue
+            self.get_logger().info(f'{p.name} -> {float(p.value)}')
+        return SetParametersResult(successful=True)
+
     def _on_left(self, msg):
-        with self._frame_lock:
+        with self._frame_cv:
             self._left_jpeg = bytes(msg.data)
+            self._frame_seq += 1
+            self._frame_cv.notify_all()
 
-    def _snapshot_frame(self):
-        """Return the latest left-eye JPEG bytes under the lock.
+    def _snapshot_frame(self, fresh=False):
+        """Return the latest left-eye JPEG bytes, or None if none has arrived.
 
-        May be None if the eye hasn't published a frame yet.
+        With ``fresh``, wait (up to FRESH_FRAME_TIMEOUT_S) for a frame that
+        arrives after this call, so a view taken right after a head move is
+        not the one cached while it was still turning.
         """
-        with self._frame_lock:
+        with self._frame_cv:
+            if fresh:
+                seq = self._frame_seq
+                if not self._frame_cv.wait_for(lambda: self._frame_seq > seq,
+                                               timeout=FRESH_FRAME_TIMEOUT_S):
+                    return None
             return self._left_jpeg
 
     # --- model fetch (one-time, background) -----------------------------------
@@ -195,7 +253,9 @@ class RoomNode(Node):
             try:
                 from alfie_room.encoder import Encoder
                 self.get_logger().info(f'Loading encoder {self.model_path} ...')
-                self._encoder = Encoder(self.model_path, input_size=self.input_size)
+                self._encoder = Encoder(self.model_path,
+                                        input_width=self.input_width,
+                                        input_height=self.input_height)
                 self.get_logger().info(
                     f'Encoder ready (providers={self._encoder.providers}).')
             except Exception as e:
@@ -204,14 +264,16 @@ class RoomNode(Node):
                 return None, self._encoder_error
         return self._encoder, None
 
-    def _current_embedding(self):
+    def _current_embedding(self, fresh=False):
         """Embed the current left-eye view; returns (vec, error_str)."""
         enc, err = self._get_encoder()
         if enc is None:
             return None, err
-        jpeg = self._snapshot_frame()
+        jpeg = self._snapshot_frame(fresh)
         if jpeg is None:
-            return None, 'no camera frame received yet'
+            return None, ('no new camera frame within '
+                          f'{FRESH_FRAME_TIMEOUT_S:.0f} s' if fresh
+                          else 'no camera frame received yet')
         try:
             vec = enc.embed_jpeg(jpeg)
         except Exception as e:
@@ -220,35 +282,83 @@ class RoomNode(Node):
             return None, 'could not decode camera frame'
         return vec, None
 
+    def _views(self, body):
+        """The views a request is about: its ``captures`` ids, else the current
+        view. Returns (list of vecs, error_str)."""
+        ids = body.get('captures')
+        if ids is None:
+            vec, err = self._current_embedding(bool(body.get('fresh')))
+            return ([vec] if vec is not None else []), err
+        if not isinstance(ids, list) or not ids:
+            return [], 'captures must be a non-empty list of capture ids'
+        with self._capture_lock:
+            missing = [i for i in ids if i not in self._captures]
+            vecs = [self._captures[i]['vec'] for i in ids if i in self._captures]
+        if missing:
+            return [], f'unknown or expired capture id(s): {missing}'
+        return vecs, None
+
     # --- request handlers (called from HTTP worker threads) -------------------
 
-    def handle_classify(self):
-        vec, err = self._current_embedding()
+    def handle_capture(self, body):
+        vec, err = self._current_embedding(bool(body.get('fresh', True)))
         if err:
-            return {"error": err}
-        result = self.store.classify(vec)
+            return {'error': err}
+        with self._capture_lock:
+            cid = next(self._capture_ids)
+            self._captures[cid] = {'vec': vec, 'label': body.get('label')}
+            while len(self._captures) > MAX_CAPTURES:
+                self._captures.popitem(last=False)
+        return {'capture': cid}
+
+    def handle_classify(self, body):
+        vecs, err = self._views(body)
+        if err:
+            return {'error': err}
+        result = self.store.classify(vecs)
+        if body.get('interim'):     # a sweep checking whether it can stop early
+            return result
+        self.get_logger().info(
+            f"classify ({result['views']} view(s)): {result.get('room') or 'unknown'}"
+            f" | best {result.get('best_guess')} {result['score']:.3f}, runner-up "
+            f"{result.get('runner_up')} {result['runner_up_score']:.3f}")
         # Publish latched telemetry: the room, or "unknown".
         msg = String()
-        msg.data = result.get("room") or "unknown"
+        msg.data = result.get('room') or 'unknown'
         self.room_pub.publish(msg)
         return result
 
-    def handle_teach(self, name):
-        name = (name or "").strip()
+    def handle_teach(self, body):
+        name = ' '.join(str(body.get('name') or '').split())
         if not name:
-            return {"error": "a room name is required"}
-        vec, err = self._current_embedding()
+            return {'error': 'a room name is required'}
+        vecs, err = self._views(body)
         if err:
-            return {"error": err}
-        count = self.store.teach(name, vec)
+            return {'error': err}
+        # Re-teaching "Kitchen" adds to "kitchen" rather than making a twin.
+        name = self.store.find(name) or name
+        replace = bool(body.get('replace'))
+        count = self.store.teach(name, vecs, replace=replace)
         self._write_rooms_md()
-        self.get_logger().info(f"Taught room '{name}' (now {count} exemplar(s)).")
-        return {"taught": name, "exemplars": count,
-                "known_rooms": sorted(self.store.rooms().keys())}
+        self.get_logger().info(
+            f"Taught room '{name}': {len(vecs)} view(s)"
+            f"{' (replaced)' if replace else ''}, now {count} exemplar(s).")
+        return {'taught': name, 'views_added': len(vecs), 'exemplars': count,
+                'replaced': replace, 'known_rooms': sorted(self.store.rooms())}
+
+    def handle_forget(self, body):
+        stored = self.store.find(body.get('name'))
+        if stored is None:
+            return {'forgotten': None, 'error': f"no room called '{body.get('name')}'",
+                    'known_rooms': sorted(self.store.rooms())}
+        self.store.forget(stored)
+        self._write_rooms_md()
+        self.get_logger().info(f"Forgot room '{stored}'.")
+        return {'forgotten': stored, 'known_rooms': sorted(self.store.rooms())}
 
     def handle_rooms(self):
-        return {"rooms": self.store.rooms(),
-                "known_rooms": sorted(self.store.rooms().keys())}
+        rooms = self.store.rooms()
+        return {'rooms': rooms, 'known_rooms': sorted(rooms)}
 
     # --- vault mirror (best-effort) ------------------------------------------
 
@@ -258,23 +368,24 @@ class RoomNode(Node):
         Lets the user (and the agent via vault_search) see what Alfie knows;
         a no-op if the vault directory is absent.
         """
-        root = os.path.expanduser(self.vault_root or "")
+        root = os.path.expanduser(self.vault_root or '')
         if not root or not os.path.isdir(root):
             return
         try:
             rooms = self.store.rooms()
-            lines = ["---", "kind: rooms", "---", "# Rooms Alfie knows", ""]
+            lines = ['---', 'kind: rooms', '---', '# Rooms Alfie knows', '']
             if rooms:
                 for name in sorted(rooms):
-                    lines.append(f"- {name} ({rooms[name]} view(s) learned)")
+                    lines.append(f'- {name} ({rooms[name]} view(s) learned)')
             else:
-                lines.append("_(none taught yet)_")
-            lines.append("")
-            lines.append(f"_updated {datetime.now(timezone.utc).isoformat(timespec='seconds')}_")
-            out_dir = os.path.join(root, "alfie")
+                lines.append('_(none taught yet)_')
+            lines.append('')
+            lines.append(
+                f"_updated {datetime.now(timezone.utc).isoformat(timespec='seconds')}_")
+            out_dir = os.path.join(root, 'alfie')
             os.makedirs(out_dir, exist_ok=True)
-            with open(os.path.join(out_dir, "rooms.md"), "w") as f:
-                f.write("\n".join(lines) + "\n")
+            with open(os.path.join(out_dir, 'rooms.md'), 'w') as f:
+                f.write('\n'.join(lines) + '\n')
         except OSError as e:
             self.get_logger().warn(f'could not write rooms.md: {e}')
 
@@ -282,45 +393,49 @@ class RoomNode(Node):
 
     def _make_server(self):
         node = self
+        routes = {'/capture': node.handle_capture, '/classify': node.handle_classify,
+                  '/teach': node.handle_teach, '/forget': node.handle_forget}
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):  # silence default stderr logging
                 pass
 
             def _send(self, code, obj):
-                body = json.dumps(obj).encode("utf-8")
+                body = json.dumps(obj).encode('utf-8')
                 self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
 
             def _read_json(self):
-                length = int(self.headers.get("Content-Length") or 0)
+                length = int(self.headers.get('Content-Length') or 0)
                 if not length:
                     return {}
                 try:
-                    return json.loads(self.rfile.read(length) or b"{}")
+                    data = json.loads(self.rfile.read(length) or b'{}')
                 except (ValueError, TypeError):
                     return {}
+                return data if isinstance(data, dict) else {}
 
             def do_GET(self):
-                if self.path.rstrip("/") == "/rooms":
+                if self.path.rstrip('/') == '/rooms':
                     self._send(200, node.handle_rooms())
                 else:
-                    self._send(404, {"error": "not found"})
+                    self._send(404, {'error': 'not found'})
 
             def do_POST(self):
-                path = self.path.rstrip("/")
-                if path == "/classify":
-                    self._send(200, node.handle_classify())
-                elif path == "/teach":
-                    body = self._read_json()
-                    self._send(200, node.handle_teach(body.get("name")))
-                else:
-                    self._send(404, {"error": "not found"})
+                handler = routes.get(self.path.rstrip('/'))
+                if handler is None:
+                    self._send(404, {'error': 'not found'})
+                    return
+                try:
+                    self._send(200, handler(self._read_json()))
+                except Exception as e:  # never kill the worker on a bad request
+                    node.get_logger().error(f'{self.path} failed: {e!r}')
+                    self._send(500, {'error': f'{self.path} failed: {e}'})
 
-        return ThreadingHTTPServer(("127.0.0.1", self.http_port), Handler)
+        return ThreadingHTTPServer(('127.0.0.1', self.http_port), Handler)
 
     def destroy_node(self):
         try:

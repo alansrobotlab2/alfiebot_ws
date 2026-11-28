@@ -273,8 +273,8 @@ def is_echo(heard: str, spoken: str, min_overlap: float = 0.6) -> bool:
 #: fillers raise rapport as well as perceived speed).
 TOOL_FILLERS = {
     "look": "Let me take a look.",
-    "identify_room": "Let me look around.",
-    "learn_room": "Let me take that in.",
+    "identify_room": "Let me see where we are.",
+    "learn_room": "Let me have a good look around.",
     "vault_search": "Let me check my notes.",
     "vault_read": "Let me check my notes.",
     "vault_write": "Let me write that down.",

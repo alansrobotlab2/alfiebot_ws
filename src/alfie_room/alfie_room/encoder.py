@@ -8,9 +8,13 @@ self-supervised features are strong for pure image-to-image place recognition
 inference is cheap — tens of ms on the Orin GPU, ~100-300 ms on CPU, which is
 fine because we only run it when the user asks.
 
-Preprocessing matches DINOv2's expected input: RGB, resized to 224x224 (a
-multiple of the patch size 14), scaled to [0,1], then ImageNet mean/std
-normalized, laid out as NCHW float32.
+Preprocessing matches DINOv2's expected input: RGB, fitted to
+``input_width`` x ``input_height`` (multiples of the patch size 14) by scaling to
+cover it and center-cropping the excess, so the frame keeps its aspect instead of
+being squashed; scaled to [0,1], then ImageNet mean/std normalized, laid out as
+NCHW float32. The default 350x252 is the 352x256 camera frame with 2 columns and
+4 rows trimmed, i.e. no resampling at all; the ONNX export has
+dynamic height/width (DINOv2 interpolates its position embeddings).
 
 The session prefers CUDA (CUDAExecutionProvider) and silently falls back to CPU
 if the GPU provider isn't available in this onnxruntime build — so the node runs
@@ -25,15 +29,38 @@ _MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(3, 1, 1)
 _STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
 
 _PREFERRED_PROVIDERS = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+_PATCH = 14
+
+
+def _patch_multiple(n):
+    """Round a size down to a multiple of the ViT patch size (at least one patch)."""
+    return max(_PATCH, int(n) // _PATCH * _PATCH)
+
+
+def fit_crop(img, width, height):
+    """Scale ``img`` to cover ``width`` x ``height`` keeping its aspect, then
+    center-crop to exactly that size. A frame already within a few pixels of
+    the target (352x256 -> 350x252) is only cropped, never resampled."""
+    h, w = img.shape[:2]
+    if not (width <= w <= width + 2 * _PATCH and height <= h <= height + 2 * _PATCH):
+        s = max(width / w, height / h)
+        nw, nh = max(width, round(w * s)), max(height, round(h * s))
+        img = cv2.resize(img, (nw, nh),
+                         interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR)
+        h, w = nh, nw
+    x0, y0 = (w - width) // 2, (h - height) // 2
+    return img[y0:y0 + height, x0:x0 + width]
 
 
 class Encoder:
     """A lazily-usable ONNX image encoder producing unit-length embeddings."""
 
-    def __init__(self, model_path, input_size=224, providers=None):
+    def __init__(self, model_path, input_width=350, input_height=252,
+                 providers=None):
         import onnxruntime as ort  # imported here so the module loads without ORT
 
-        self.input_size = int(input_size)
+        self.input_width = _patch_multiple(input_width)
+        self.input_height = _patch_multiple(input_height)
         available = set(ort.get_available_providers())
         wanted = providers or _PREFERRED_PROVIDERS
         use = [p for p in wanted if p in available] or ["CPUExecutionProvider"]
@@ -49,9 +76,8 @@ class Encoder:
 
     def preprocess_bgr(self, bgr):
         """BGR HxWx3 uint8 (OpenCV order) -> NCHW float32 batch of 1, normalized."""
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        rgb = cv2.resize(rgb, (self.input_size, self.input_size),
-                         interpolation=cv2.INTER_AREA)
+        rgb = cv2.cvtColor(fit_crop(bgr, self.input_width, self.input_height),
+                           cv2.COLOR_BGR2RGB)
         chw = rgb.astype(np.float32).transpose(2, 0, 1) / 255.0
         chw = (chw - _MEAN) / _STD
         return chw[np.newaxis, ...]  # (1, 3, H, W)

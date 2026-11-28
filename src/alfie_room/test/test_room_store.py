@@ -1,5 +1,6 @@
 """Unit tests for the pure room store (no ROS, no model)."""
 import numpy as np
+import pytest
 
 from alfie_room.room_store import RoomStore, l2_normalize
 
@@ -77,3 +78,39 @@ def test_forget(tmp_path):
 def test_l2_normalize_zero_vector():
     out = l2_normalize(_vec(0, 0, 0))
     assert np.allclose(out, 0.0)
+
+
+def test_teach_many_views_and_replace(tmp_path):
+    store = RoomStore(str(tmp_path / "rooms.json"))
+    assert store.teach("kitchen", [_vec(1, 0, 0), _vec(0, 1, 0)]) == 2
+    assert store.teach("kitchen", [_vec(0, 0, 1)]) == 3
+    assert store.teach("kitchen", [_vec(0, 0, 1)], replace=True) == 1
+
+
+def test_classify_averages_over_views(tmp_path):
+    # A room learned from a sweep: views facing different ways.
+    store = RoomStore(str(tmp_path / "rooms.json"), sim_threshold=0.5, margin=0.05)
+    store.teach("kitchen", [_vec(1, 0, 0, 0), _vec(0, 1, 0, 0)])
+    store.teach("office", [_vec(0, 0, 1, 0), _vec(0, 0, 0, 1)])
+    # Each query view matches one kitchen exemplar -> mean score ~1.
+    res = store.classify([_vec(1, 0.1, 0, 0), _vec(0.1, 1, 0, 0)])
+    assert res["room"] == "kitchen" and res["views"] == 2
+    assert res["score"] > 0.9
+    # One familiar view and one that matches nothing halves the score.
+    half = store.classify([_vec(1, 0, 0, 0), _vec(-1, -1, -1, -1)])
+    assert half["scores"]["kitchen"] == pytest.approx(0.25, abs=0.01)
+
+
+def test_find_is_case_and_space_insensitive(tmp_path):
+    store = RoomStore(str(tmp_path / "rooms.json"))
+    store.teach("Living Room", _vec(1, 0, 0))
+    assert store.find("living  room") == "Living Room"
+    assert store.find("kitchen") is None
+
+
+def test_meta_mismatch_flags_other_encoder(tmp_path):
+    path = str(tmp_path / "rooms.json")
+    RoomStore(path, meta={"input": "224x224"}).teach("kitchen", _vec(1, 0, 0))
+    assert RoomStore(path, meta={"input": "224x224"}).meta_mismatch() == {}
+    assert RoomStore(path, meta={"input": "350x252"}).meta_mismatch() == {
+        "input": ("224x224", "350x252")}

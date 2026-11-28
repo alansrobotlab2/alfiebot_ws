@@ -49,8 +49,13 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
   - `memory_tools.py` — `memory_add`, `memory_replace`, `memory_remove` over the
     curated `alfie/MEMORY.md` (byte-capped, injection-screened).
   - `facts.py` — lloyd-format fact files and the read-only `fact_get`.
-  - `clock.py`, `calc.py`, `room.py`, `see.py`, `estop.py` — `current_datetime`,
-    `calculate`, `identify_room`/`learn_room`, `look`, `clear_estop`.
+  - `clock.py`, `calc.py`, `see.py`, `estop.py` — `current_datetime`,
+    `calculate`, `look`, `clear_estop`.
+  - `room.py` — `learn_room`, `identify_room`, `forget_room`, `list_rooms` over
+    the alfie_room service. Learning sweeps the head 0 to -180, then back
+    through 0 to +180 (`head_motion.room_sweep_yaws`, `Body.sweep_head`), a
+    view every 45 deg; identifying glances ahead and sweeps only when unsure.
+    The stop word cancels a sweep (see `alfie_room/README.md`).
   - `robot.py` — `robot_status`, `turn_head`, `gesture`, `timer`, `skill`,
     `skill_list`, `task`, backed by **`body.py`** and **`skills/`** (see
     [Body tools](#body-tools) and [Skills](#skills)).

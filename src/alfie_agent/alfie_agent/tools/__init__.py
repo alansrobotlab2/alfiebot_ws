@@ -33,7 +33,7 @@ _MODULES = [vault, qmd_search, clock, calc, room, see, estop, memory_tools, fact
 
 # Tools that move the robot, and tools whose results are untrusted outside
 # content. The harness refuses the first for the rest of a turn after the second.
-MOTION_TOOLS = robot.MOTION_TOOLS
+MOTION_TOOLS = robot.MOTION_TOOLS | room.MOTION_TOOLS
 TAINTING_TOOLS = web.TAINTING_TOOLS | lloyd.TAINTING_TOOLS
 
 # Built lazily on first list_tools(): tool name -> owning module.
@@ -56,7 +56,7 @@ def configure(vault_root, qmd_url=None, qmd_skip_rerank=False, room_url=None,
     lloyd.configure(url=lloyd_url, timeout=lloyd_timeout)
     voice.configure(enroll=enroll_voice)
     qmd_search.configure(qmd_url, skip_rerank=qmd_skip_rerank)
-    room.configure(room_url)
+    room.configure(room_url, body=body)
     see.configure(detect=see_detect)
     estop.configure(reset=estop_reset)
 
