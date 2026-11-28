@@ -3,6 +3,7 @@
 #include "servo_control.h"
 #include <rmw_microros/rmw_microros.h>
 #include "heartbeat_sync.h"
+#include "uros_clock.h"   // fixed micro-ROS clock (see header)
 
 extern DriverBoard b;
 

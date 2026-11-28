@@ -28,6 +28,21 @@
 // Global shared state (declared extern in driverboard.h).
 DriverBoard b;
 
+#ifdef DEBUG_TIMER_PRESET_US
+// Debug only (env:right_wrap): start the 64-bit µs timer at a chosen uptime so
+// timer-wrap behaviour reproduces in minutes instead of hours (regression test
+// for shared_lib/uros_clock; see uros_clock.h). Runs as an early
+// constructor, before setup() and before USB or anything else schedules an
+// alarm. TIMELW must be written first; the TIMEHW write latches both halves.
+#include <hardware/structs/timer.h>
+__attribute__((constructor(101))) static void debugPresetTimer(void)
+{
+    const uint64_t t = (uint64_t)(DEBUG_TIMER_PRESET_US);
+    timer_hw->timelw = (uint32_t)t;
+    timer_hw->timehw = (uint32_t)(t >> 32);
+}
+#endif
+
 // =============================================================================
 // CORE 0 — servo bus, status LED
 // =============================================================================

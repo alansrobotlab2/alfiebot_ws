@@ -10,6 +10,7 @@
 #include <../../include/driverboard.h>
 #include <rmw_microros/rmw_microros.h>
 #include "heartbeat_sync.h"
+#include "uros_clock.h"   // fixed micro-ROS clock (see header)
 
 // =============================================================================
 // GLOBAL ROS INTERFACE VARIABLES
