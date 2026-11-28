@@ -70,13 +70,43 @@ def generate_launch_description():
             'launch_init', default_value='true',
             description='Run robot_init at startup (head zero, arm tuck, back calibration)'),
 
-        # GR00T client is opt-in: once robot_init has calibrated the back it
-        # moves it to back_init_height on startup, and needs the inference server (run
-        # separately in the Isaac-GR00T container, see alfie_gr00t/ORIN_AGX_SERVER.md)
-        # plus a fine-tuned checkpoint. Enable with launch_groot:=true.
+        # GR00T inference server (alfie_gr00t groot_server.launch.py): runs
+        # groot_inference_server.py from the Isaac-GR00T venv with the settings
+        # in alfie_gr00t/config/groot_server.yaml (checkpoint, TRT engines,
+        # denoising steps, RTC). Takes 1-4 min to load; skips itself if a server
+        # is already on port 5555. Disable with launch_groot_server:=false.
         DeclareLaunchArgument(
-            'launch_groot', default_value='false',
-            description='Start the GR00T inference client (alfie_gr00t)'),
+            'launch_groot_server', default_value='true',
+            description='Start the GR00T inference server (alfie_gr00t groot_server)'),
+
+        # GR00T client: idles until /alfie/groot_client/activate, then drives
+        # the robot from the server's action chunks. Once robot_init has
+        # calibrated the back it moves the back to back_init_height on startup.
+        # Settings come from alfie_gr00t/config/groot_client.yaml.
+        DeclareLaunchArgument(
+            'launch_groot', default_value='true',
+            description='Start the GR00T inference client (alfie_gr00t groot_client)'),
+
+        # Episode recorder idles until the VR right thumbstick toggles
+        # /alfie/recording/start|stop, then runs ros2 bag record.
+        DeclareLaunchArgument(
+            'launch_recorder', default_value='true',
+            description='Start the GR00T episode recorder (alfie_gr00t data_recorder)'),
+        # Bags go to ~/alfie_data/raw/<session>/demonstrations, one session
+        # folder (YYYY-MM-DD_sNN_hwN) per recording session. Empty = today's
+        # open session, started on the first recording; the Foxglove Episode
+        # Manager panel starts, switches and closes sessions.
+        DeclareLaunchArgument(
+            'dataset', default_value='',
+            description='Session folder the episode recorder writes into '
+                        '(~/alfie_data/raw/<session>); empty = today\'s session'),
+
+        # Episode manager serves the GR00T episode review/relabel API on :7880,
+        # for its own web UI and the Foxglove Episode Manager panel (through the
+        # nginx proxy at https://<robot>:8082/episodes, systemd/foxglove-proxy.conf).
+        DeclareLaunchArgument(
+            'launch_episode_manager', default_value='true',
+            description='Start the GR00T episode manager (alfie_gr00t episode_manager)'),
 
         # Robot State Publisher - publishes URDF to /robot_description and TF transforms
         Node(
@@ -138,8 +168,9 @@ def generate_launch_description():
         # One-shot startup sequence, as mux source "init" (outranks everything):
         # head servos -> 0, tuck each arm in stages at reduced torque, THEN
         # calibrate the back down onto its limit switch and raise it. A stuck
-        # joint aborts before the back moves and latches the e-stop. Exits when
-        # done, so no respawn. Skip with launch_init:=false.
+        # joint aborts before the back moves and latches the e-stop. The startup
+        # sound waits for the GR00T server + client (launch_groot) to be ready.
+        # Exits when done, so no respawn. Skip with launch_init:=false.
         Node(
             package='alfie_bringup',
             namespace='alfie',
@@ -147,7 +178,10 @@ def generate_launch_description():
             name='robot_init_node',
             parameters=[os.path.join(
                 get_package_share_directory('alfie_bringup'),
-                'config', 'robot_init.yaml')],
+                'config', 'robot_init.yaml'),
+                # Startup sound only once the GR00T client reports the server
+                # ready, when the client is part of this bringup.
+                {'wait_for_groot': LaunchConfiguration('launch_groot')}],
             condition=IfCondition(LaunchConfiguration('launch_init')),
             output='screen',
             emulate_tty=True,
@@ -187,14 +221,45 @@ def generate_launch_description():
             respawn=True
         ),
 
-        # GR00T inference client (off by default, see launch_groot above).
-        # All parameters come from alfie_gr00t/config/groot_client.yaml.
+        # GR00T inference server (see launch_groot_server above).
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(PathJoinSubstitution([
+                FindPackageShare('alfie_gr00t'), 'launch', 'groot_server.launch.py'])),
+            condition=IfCondition(LaunchConfiguration('launch_groot_server')),
+        ),
+
+        # GR00T inference client (see launch_groot above).
         IncludeLaunchDescription(
             # FindPackageShare resolves only if the include runs, so bringup
-            # still works when alfie_gr00t isn't built and launch_groot is false.
+            # still works when alfie_gr00t isn't built and both GR00T args are false.
             PythonLaunchDescriptionSource(PathJoinSubstitution([
                 FindPackageShare('alfie_gr00t'), 'launch', 'groot_inference.launch.py'])),
             condition=IfCondition(LaunchConfiguration('launch_groot')),
+        ),
+
+        # GR00T episode recorder (on by default, see launch_recorder above).
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(PathJoinSubstitution([
+                FindPackageShare('alfie_gr00t'), 'launch', 'data_collection.launch.py'])),
+            launch_arguments={'dataset': LaunchConfiguration('dataset')}.items(),
+            condition=IfCondition(LaunchConfiguration('launch_recorder')),
+        ),
+
+        # GR00T episode manager (on by default, see launch_episode_manager above).
+        # Opens the session the recorder writes into (empty = the newest); others,
+        # and the datasets from before sessions, can be picked in the UI.
+        Node(
+            package='alfie_gr00t',
+            namespace='alfie',
+            executable='episode_manager',
+            name='episode_manager',
+            parameters=[{'dataset': LaunchConfiguration('dataset')}],
+            output='screen',
+            emulate_tty=True,
+            sigterm_timeout='5',
+            sigkill_timeout='10',
+            respawn=True,
+            condition=IfCondition(LaunchConfiguration('launch_episode_manager')),
         ),
 
         Node(
@@ -335,7 +400,7 @@ def generate_launch_description():
                 'output_width': 352,   # Output resolution width (GR00T model input)
                 'output_height': 256,  # Output resolution height
                 # 30 fps everywhere, including GR00T recording; rosbag_to_groot
-                # and the live client take the latest frame at training_fps (10)
+                # and the live client take the latest frame at training_fps (15)
                 'framerate': 30,
                 'jpeg_quality': 70,
                 'use_hardware_accel': True,
@@ -344,7 +409,7 @@ def generate_launch_description():
                 'camera_frame_id': 'stereo_camera_link',
 
                 # Auto gain on top of the camera's AE (exposure caps at the
-                # frame period: 33ms @ 30fps, 100ms @ 10fps). Gain floor 120 =
+                # frame period: 33ms @ 30fps, 67ms @ 15fps). Gain floor 120 =
                 # training-set setting.
                 'auto_gain': True,
                 'auto_gain_target': 90,
@@ -360,8 +425,9 @@ def generate_launch_description():
         ),
 
         # On-demand visual room recognition service (teachable place recognition).
-        # Subscribes to the wide stereo eyes, serves classify/teach over local HTTP
-        # (127.0.0.1:8182) which the agent's identify_room/learn_room tools call.
+        # Subscribes to the left wide eye, serves capture/classify/teach/forget over
+        # local HTTP (127.0.0.1:8182) for the agent's room tools, which turn the
+        # head through a full sweep (alfie_room/README.md).
         Node(
             package='alfie_room',
             namespace='alfie',
@@ -371,8 +437,10 @@ def generate_launch_description():
                 'http_port': 8182,
                 'model_path': '/home/alfie/alfiebot_ws/models/dinov2_vits14.onnx',
                 'store_path': '/home/alfie/alfiebot_ws/data/rooms/rooms.json',
-                'sim_threshold': 0.55,
-                'margin': 0.05,
+                # From the first 6 rooms (2026-11-28): right room 0.72-0.89,
+                # wrong room <= 0.58, an unlearned room <= 0.47.
+                'sim_threshold': 0.6,
+                'margin': 0.08,
                 'vault_root': '~/obsidian',
             }],
             output='screen',
@@ -497,6 +565,9 @@ def generate_launch_description():
                 'max_qos_depth': 2,  # Limit queue depth
                 'capabilities': ['clientPublish', 'connectionGraph', 'assets'],
             }],
+            # INFO logs every client (un)subscribe and every connection-graph
+            # publish (each node/topic change, e.g. per recording); keep warnings.
+            ros_arguments=['--log-level', 'warn'],
             remappings=[
                 ('/initialpose', '/alfie/initialpose'),
                 ('/move_base_simple/goal', '/alfie/move_base_simple/goal'),

@@ -44,8 +44,9 @@ The headset orientation (relative to where you faced when the VR session started
 |-------|----------|
 | **Thumbstick Y** | Drive forward/backward |
 | **Thumbstick X** | Strafe left/right |
+| **Thumbstick press** | Toggle passthrough mode |
 | **Grip Button (hold)** | Enable left arm tracking |
-| **X Button** | Toggle passthrough mode |
+| **X Button (hold)** | Show the controls key in place of the HUD; release to return (browser only, `web-ui/controls_key.png`) |
 | **Y Button** | Move both arms to the zero position |
 
 ### Right Controller
@@ -83,7 +84,8 @@ This lets you reposition your hand in VR space without moving the robot arm.
 | `hold_timeout` | -1.0 | Seconds to hold arms/back after link loss before releasing (< 0 = hold) |
 | `base_stop_sec` | 0.3 | Seconds of explicit zero velocity after link loss |
 | `max_joint_speed` | 4.0 | Rate limit on published arm/head targets (rad/s) |
-| `head_yaw_limit` / `head_pitch_limit` / `head_roll_limit` | 3.142 / 1.047 / 0.35 | Head command limits (rad; yaw is the full ±180° the neck supports) |
+| `head_yaw_limit` / `head_roll_limit` | 3.142 / 0.35 | Head command limits (rad; yaw is the full ±180° the neck supports) |
+| `head_pitch_down_limit` / `head_pitch_up_limit` | 1.230 / 1.047 | Head pitch limits (rad). Down matches the tilt servo's max angle limit, 2850 counts |
 | `head_*_multiplier` | 2.0 | Headset → head gain |
 | `head_yaw_sign` / `head_pitch_sign` / `head_roll_sign` | -1.0 | Headset → servo direction (servo +yaw turns right, +pitch looks down) |
 | `max_linear_vel` / `max_angular_vel` | 0.15 / 0.5 | Joystick velocity scaling (accel limits are in command_mux) |
@@ -117,5 +119,6 @@ Set `enable_debug_viz = True` in `alfie_teleop_vr.py` for a pygame window showin
 
 WebSocket `wss://<robot>:8442`, JSON:
 - Pose frame: `{seq, timestamp, headset?, leftController?, rightController?}`. A device key is omitted while that device is not tracked.
+- The controls key is a 1920x1080 render of the dark 16:9 controls sheet. Re-render it when the mapping changes.
 - `{"type": "release_all", "reason": ...}` and `{"type": "release_hand", "hand": "left"|"right", "reason": ...}`.
 - Server → client: `{"command": "passthrough_mode", "active": bool}`.

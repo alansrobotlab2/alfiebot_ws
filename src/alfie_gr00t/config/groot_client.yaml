@@ -40,32 +40,39 @@
     # If server doesn't respond within this time, the request fails
     inference_timeout_ms: 5000
 
-    # Action chunk size — always 16 (must match training horizon)
+    # Action chunk size: must equal the checkpoint's horizon
+    # (checkpoint-20000: new_embodiment delta_indices 0..15 = 16 steps, 1.07 s at 15 FPS;
+    # alfiebot_config.ACTION_HORIZON = 16 to match).
     action_chunk_size: 16
 
     # Rate the training data was resampled to (rosbag_to_groot.py --fps).
-    # One action step = 1/training_fps (100ms at 10 FPS); the 16-step horizon
-    # spans 1.6s. Also the sample rate for the butterworth/savgol smoother.
-    training_fps: 10.0
+    # One action step = 1/training_fps (66.7 ms at 15 FPS). Also the sample
+    # rate for the butterworth/savgol smoother.
+    training_fps: 15.0
 
-    # n_action_steps: how many of the 16 predicted actions to execute
-    # per chunk before promoting the next pending chunk.
-    #   8 = 800ms per chunk, window actions[3:11] with skip=3
-    #  13 = sequential mode (window [3:16], 1.3s, ~350ms dead time per cycle)
-    # Re-check after retraining that the window reaches the model's forward
-    # velocity phase (at 15 FPS it sat at ~0.75-1.0s into the horizon).
+    # n_action_steps: how many predicted actions to execute per chunk before
+    # promoting the next pending chunk. 8 = 533 ms, re-planning at ~1.6-1.9 Hz;
+    # the rest of the 16-step chunk is RTC overlap and overflow.
+    # 8, not 4 (2026-11-12 robot trials): the arm lags its command, so a chunk
+    # planned 267 ms into a reach sees an arm that has barely moved and plans
+    # "hold"; with relative actions the command then flip-flops between reach
+    # and hold on consecutive chunks. A whole reach fits in one 8-step window.
     n_action_steps: 8
 
-    # Universal latency skip: all body parts read from action[skip + idx]
-    # to compensate for observation-to-action delay (~280ms = 3 steps at 10 FPS).
-    # With skip=3 and n_action_steps=8, execution window is actions[3:11].
+    # Universal latency skip: all body parts read from action[skip + idx] to
+    # compensate for observation-to-action delay. The N1.7 INT8 pipeline on
+    # the Orin answers in ~100 ms with 4 denoising steps = 2 steps at 15 FPS.
+    # With skip=2 and n_action_steps=8 the execution window is actions[2:10].
+    # RTT must stay under skip * 66.7 ms: use 3 when the server runs 8 denoising
+    # steps through the per-step engines (~155 ms RTT); 2 is enough under ~133 ms.
+    # 3 = groot_server.yaml's denoising_steps 8 (fused 8-step head, 115-135 ms
+    # GPU + transport; 2026-11-13 trials). Launch latency_skip:=2 for a 4-step server.
     latency_skip: 3
 
     # Inference trigger step: fire inference at this step within the execution
-    # window. Set equal to n_action_steps to fire at exhaust (sequential mode).
-    # Rule: NEVER fire mid-chunk — model must see RESULT of full trajectory.
-    # With n_steps=8, trigger=8: obs at 800ms, inference ~350ms RTT,
-    # overflow actions [11:16] bridge 500ms while waiting for pending chunk.
+    # window. Equal to n_action_steps = fire at exhaust; overflow actions [10:16]
+    # (0.4 s) bridge the RTT. Firing mid-chunk is only safe with RTC on, which
+    # keeps the new chunk consistent with what is still being executed.
     inference_trigger_step: 8
 
     # Chunk transition blend steps: blend joints (not base velocity) from
@@ -73,12 +80,31 @@
     # over N steps (~200ms for 2). Prevents joint position jumps at boundaries.
     # 0 = disabled (rate-limited interpolator handles smoothing instead).
     chunk_blend_steps: 0
+    # Real-Time Chunking: send the committed future with each observation so the
+    # server (started with --rtc, 2 or 4 denoising steps) inpaints the new chunk to
+    # agree with it. Frozen steps = latency_skip (+1 if chunk_blend_steps > 0).
+    rtc_enabled: true
+    rtc_overlap_steps: 6  # frozen 2 + 4 ramp steps; must exceed the frozen count
+
 
     # ==========================================================================
     # Task Configuration
     # ==========================================================================
     # Language instruction sent to the model for conditioning
     task_description: "find the can and pick it up"
+
+    # Cap on the back target, m (0.0 = off). The top position in the training
+    # data is 0.34 m (highest demonstrated command 0.3407); checkpoints with a
+    # RELATIVE back (checkpoint-20000/40000) creep up to ~0.351 at the start of
+    # a run. Back is ABSOLUTE from the next retrain on, which should remove it. OFF: with the cap
+    # at 0.34 the robot was slow to look down and start (3 of 4 capped runs
+    # took 16-33 s, all 11 uncapped runs under 10 s; 2026-11-13).
+    back_max_height: 0.0
+
+    # Tasks end in the client (hold pose, base stopped, inference paused) once
+    # their `done` condition in config/tasks.yaml holds. tasks_file "" = that
+    # installed file.
+    tasks_file: ""
 
     # ==========================================================================
     # Safety Settings
@@ -111,16 +137,21 @@
     # Inspired by G1 WholeBodyControl's InterpolationPolicy.
     rate_limit_enabled: true
 
+    # Matched to VR teleop, which recorded the training data: 4 rad/s software
+    # rate limit on arm/gripper/head targets, servo speed/accel 0 (= unlimited,
+    # the software limit is the only one), no deadband. Before 2026-11-12 the
+    # client used 2 rad/s + servo accel 5 rad/s^2 + a 0.05 rad deadband, so the
+    # arm responded about half as briskly as in the demonstrations.
     # Per-body-part max speeds (rad/s for joints, m/s for back).
     # Software limit should be at or below hardware servo speed for
     # predictable behavior. Rate limiter is the active constraint;
     # hardware servo speed is the safety backstop.
     rate_limit_back: 0.3            # m/s — slow, heavy linear actuator
-    rate_limit_left_arm: 2.0        # rad/s — fast for manipulation
-    rate_limit_left_gripper: 3.0    # rad/s — quick open/close
-    rate_limit_right_arm: 2.0       # rad/s
-    rate_limit_right_gripper: 3.0   # rad/s
-    rate_limit_head: 1.0            # rad/s — slow, smooth tracking
+    rate_limit_left_arm: 4.0  # = VR teleop (2026-11-12)
+    rate_limit_left_gripper: 4.0  # = VR teleop (2026-11-12)
+    rate_limit_right_arm: 4.0  # = VR teleop (2026-11-12)
+    rate_limit_right_gripper: 4.0  # = VR teleop (2026-11-12)
+    rate_limit_head: 4.0  # = VR teleop (2026-11-12)
 
     # ==========================================================================
     # Per-Joint Deadband Filter
@@ -130,11 +161,11 @@
     # Base velocity: snap to zero if |vel| < deadband.
     # 0.0 = disabled (default). See DEADBAND_ANALYSIS.md for tuning rationale.
     deadband_back: 0.0              # m — back position deadband
-    deadband_left_arm: 0.05          # rad — left arm joint deadband
-    deadband_left_gripper: 0.05      # rad — left gripper deadband
-    deadband_right_arm: 0.05         # rad — right arm joint deadband
-    deadband_right_gripper: 0.05     # rad — right gripper deadband
-    deadband_head: 0.05              # rad — head joint deadband
+    deadband_left_arm: 0.0  # = VR teleop (2026-11-12)
+    deadband_left_gripper: 0.0  # = VR teleop (2026-11-12)
+    deadband_right_arm: 0.0  # = VR teleop (2026-11-12)
+    deadband_right_gripper: 0.0  # = VR teleop (2026-11-12)
+    deadband_head: 0.0  # = VR teleop (2026-11-12)
     deadband_base_linear: 0.0       # m/s — base linear velocity deadband
     deadband_base_angular: 0.0      # rad/s — base angular velocity deadband
 
@@ -157,26 +188,24 @@
     # Hardware servo speed/acceleration/torque per body-part group.
     # The servo firmware velocity-limits to these values as a safety backstop.
     # Software rate limiter (above) should be the active constraint.
-    servo_speed_arms: 2.0          # rad/s
-    servo_speed_grippers: 3.0      # rad/s
-    servo_speed_head: 1.0          # rad/s
-    servo_accel_arms: 5.0          # rad/s²
-    servo_accel_grippers: 8.0      # rad/s²
-    servo_accel_head: 3.0          # rad/s²
+    servo_speed_arms: 0.0  # = VR teleop (2026-11-12)
+    servo_speed_grippers: 0.0  # = VR teleop (2026-11-12)
+    servo_speed_head: 0.0  # = VR teleop (2026-11-12)
+    servo_accel_arms: 0.0  # = VR teleop (2026-11-12)
+    servo_accel_grippers: 0.0  # = VR teleop (2026-11-12)
+    servo_accel_head: 0.0  # = VR teleop (2026-11-12)
     # Torque limit, 0-1 fraction of max (scaled to the 0..1000 servo register).
     # Grippers must stay well under the servo's 0.8 overload threshold so a
     # squeeze holds instead of tripping auto e-stop; command_mux also caps them.
     servo_torque_arms: 1.0
-    servo_torque_grippers: 0.3
+    servo_torque_grippers: 0.2
     servo_torque_head: 0.5
 
     # ==========================================================================
     # Real-Time Chunking (RTC)
     # ==========================================================================
-    # RTC is a server-side feature — NOT configured here. Enable it by
-    # starting the inference server with --rtc:
-    #   python3 groot_inference_server.py --rtc ...
-    # The client automatically sends prev_actions when RTC is active.
+    # RTC needs both sides: rtc_enabled (above) makes the client send
+    # prev_actions, and the server must run with --rtc to use them.
     # RTC freeze+inpaints the action prefix during denoising for smooth
     # chunk transitions. See SMOOTHIT.md for benchmark results.
 
@@ -185,8 +214,12 @@
     # ==========================================================================
     # When enabled, inference runs continuously (always churning) and chunks
     # are combined via temporal ensembling in a rolling ChunkBuffer.
-    # When disabled (default), uses classic overlapped execution model.
-    continuous_inference: true
+    # When disabled (default), uses classic overlapped execution model:
+    # execute actions[latency_skip:latency_skip+n_action_steps], then promote
+    # the next chunk. Classic is the live mode for N1.7 + RTC (2026-11-12);
+    # continuous mode steps its EMA/Butterworth filters at 100 Hz (twice per
+    # tick) instead of once per action step, so they barely filter.
+    continuous_inference: false
 
     # Temporal ensembling strategy for combining overlapping chunk predictions:
     #   'latest'    — only use most recent chunk (baseline, matches classic behavior)
@@ -218,7 +251,7 @@
 
     # Butterworth parameters (only used when smoothing_method: "butterworth")
     butterworth_order: 2      # Filter order
-    butterworth_cutoff_hz: 3.0  # Cutoff (Hz), must be < training_fps/2. 3Hz was optimal at 15 FPS (SMOOTHIT.md); re-sweep at 10 FPS
+    butterworth_cutoff_hz: 3.0  # Cutoff (Hz), must be < training_fps/2. 3Hz was optimal at 15 FPS (SMOOTHIT.md)
 
     # Interpolation method for upsampling training rate (10 FPS) → 100 Hz:
     #   'linear'       — linear lerp between consecutive actions (current default)
@@ -233,7 +266,7 @@
     # Height (meters) to move the back to on startup (0.0 to 0.350).
     # Waits for robot_init (bringup) to calibrate the back first; never calibrates itself.
     # Set to -1.0 to disable back initialization entirely.
-    back_init_height: 0.1
+    back_init_height: 0.34  # = robot_init back_height; CleanTheRoom episodes start at 0.34
 
     # ==========================================================================
     # Debug Settings

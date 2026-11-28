@@ -41,7 +41,7 @@ from alfie_agent.tools import facts, memory_tools
 
 NODE = Path.home() / ".local/node/bin/node"
 QMD = Path.home() / "qmd/bin/qmd"
-QMD_PORT = 8182
+QMD_PORT = 8183   # its own QMD: 8181 is the live daemon, 8182 room_node
 
 MEMORY_ENTRIES = [
     "Alan built Alfie and is usually the one talking to him.",

@@ -22,6 +22,7 @@ Threading model:
 """
 
 import csv
+import json
 from enum import Enum
 from pathlib import Path
 import threading
@@ -31,7 +32,7 @@ from typing import Optional
 import numpy as np
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, String
 
 from alfie_msgs.msg import BackCmd, RobotLowState
@@ -42,13 +43,17 @@ from ..core.action_interpolator import ActionInterpolator
 from ..core.chunk_buffer import ChunkBuffer, TimestampedChunk
 from ..core.observation_bridge import Observation, ObservationBridge
 from ..core.rate_limited_interpolator import RateLimitedInterpolator
+from ..core.rtc_prefix import buffer_prefix, classic_prefix, frozen_steps
 from ..core.zmq_async_client import ZMQAsyncClient
 from ..core.zmq_client import ZMQClient, build_server_address, DEFAULT_IPC_PATH
+from .. import task_registry
 from ..utils.safety import SafetyMonitor
 
 
 # Command publishing rate (Hz) - must match robot expectations
 COMMAND_RATE_HZ = 100
+# Published (latched) by alfie_teleop_vr when the VR operator takes over a run.
+TAKEOVER_TOPIC = '/alfie/groot/takeover'
 
 # Training data collection rate (Hz) - action horizon step period
 
@@ -105,6 +110,17 @@ class GrootClientNode(Node):
         self.action_step_period = 1.0 / self.training_fps
         self.n_action_steps = self.get_parameter('n_action_steps').value
         self.csv_log_path = self.get_parameter('csv_log_path').value
+        self.back_max_height = self.get_parameter('back_max_height').value
+        self._task_done_hold = None    # frozen action published once the task is done
+        self._task_gen = 0             # bumped per task text; tags async observations
+        # Task registry (config/tasks.yaml): done conditions and start poses,
+        # looked up by the task text. A bad file stops the node at startup.
+        self._tasks = task_registry.load(self.get_parameter('tasks_file').value or None)
+        self.get_logger().info(
+            f'Task registry: {len(self._tasks.tasks)} tasks from {self._tasks.source}')
+        self._done_tracker = None      # DoneTracker of the current task, if registered
+        self._unregistered_warned = set()
+        self._set_done_tracker()
 
         self.latency_skip = self.get_parameter('latency_skip').value
         self.inference_trigger_step = self.get_parameter('inference_trigger_step').value
@@ -119,6 +135,19 @@ class GrootClientNode(Node):
         self.smoothing_strategy = self.get_parameter('smoothing_strategy').value
         self.smoothing_decay_m = self.get_parameter('smoothing_decay_m').value
         self.max_buffer_chunks = self.get_parameter('max_buffer_chunks').value
+
+        # Real-Time Chunking: send the committed future with every observation
+        # so the server inpaints the new chunk to agree with it (core/rtc_prefix.py).
+        self.rtc_enabled = self.get_parameter('rtc_enabled').value
+        self.rtc_overlap_steps = int(self.get_parameter('rtc_overlap_steps').value)
+        self._rtc_frozen = frozen_steps(
+            self.latency_skip, 0 if self.continuous_inference else self.chunk_blend_steps)
+        if self.rtc_enabled and self.rtc_overlap_steps <= self._rtc_frozen:
+            self.get_logger().warn(
+                f'rtc_overlap_steps={self.rtc_overlap_steps} must exceed the frozen '
+                f'steps ({self._rtc_frozen}); using {self._rtc_frozen + 2}')
+            self.rtc_overlap_steps = self._rtc_frozen + 2
+        self._rtc_sent = 0
 
         # Post-ensembling filter and interpolation
         self._smoothing_method = self.get_parameter('smoothing_method').value
@@ -172,6 +201,10 @@ class GrootClientNode(Node):
         # Continuous inference: ChunkBuffer for temporal ensembling
         self._chunk_buffer: Optional[ChunkBuffer] = None
         self._activation_time: Optional[float] = None  # monotonic ref for frame counting
+        # One ID per activation; takeover corrections of the run carry it, with
+        # the checkpoint the server reports (see _query_policy_ckpt).
+        self._run_id = ''
+        self._policy_ckpt = ''
         if self.continuous_inference:
             self._chunk_buffer = ChunkBuffer(
                 max_chunks=self.max_buffer_chunks,
@@ -260,6 +293,10 @@ class GrootClientNode(Node):
         self._last_logged_abs_idx = -1
         if self.csv_log_path:
             self._init_action_csv(self.csv_log_path)
+        # Per-chunk log: every raw chunk as returned by the server, with timing
+        self._chunk_log_file = None
+        if self.csv_log_path:
+            self._init_chunk_log(self.csv_log_path)
 
         # Initialize safety monitor
         # Watchdog timeout must exceed the chunk execution time plus inference latency
@@ -357,6 +394,22 @@ class GrootClientNode(Node):
             qos_control,
         )
 
+        # VR takeover (alfie_teleop_vr): the operator has frozen the robot and
+        # owns every subsystem at the mux, so stop without the servo-disable
+        # publish_stop (it would drop a held can if it won a mux race).
+        self._last_stop = None
+        self.takeover_sub = self.create_subscription(
+            String,
+            TAKEOVER_TOPIC,
+            self._takeover_callback,
+            QoSProfile(
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                history=HistoryPolicy.KEEP_LAST,
+                depth=1,
+            ),
+        )
+
         # Status publisher
         self.status_pub = self.create_publisher(String, '~/status', qos_control)
 
@@ -395,6 +448,71 @@ class GrootClientNode(Node):
         )
         self._inference_thread.start()
 
+        # Bringup readiness: latched True on ~/ready once the server answers a
+        # ping. The server binds its REQ/REP port only after loading and warming
+        # up the model, so a pong means it can serve. robot_init waits for this
+        # before playing the startup sound. Published once; not a liveness signal.
+        self.ready_pub = self.create_publisher(
+            Bool,
+            '~/ready',
+            QoSProfile(
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                history=HistoryPolicy.KEEP_LAST,
+                depth=1,
+            ),
+        )
+        self.ready_pub.publish(Bool(data=False))
+        self._ready_thread = threading.Thread(
+            target=self._wait_for_server,
+            name='groot_ready',
+            daemon=True,
+        )
+        self._ready_thread.start()
+
+    def _wait_for_server(self, period_s: float = 2.0):
+        """Ping the server until it answers, then latch ~/ready True.
+
+        Uses its own REQ socket so it never interleaves with inference requests.
+        """
+        probe = ZMQClient(
+            server_address=self.server_address,
+            timeout_ms=int(period_s * 1000),
+            logger=lambda msg: None,  # a timeout per period while the model loads
+        )
+        t0 = time.monotonic()
+        self.get_logger().info(f'Waiting for the GR00T server at {self.server_address}...')
+        try:
+            while self._running:
+                if (probe._connected or probe.connect()) and probe.ping(
+                        timeout_ms=int(period_s * 1000)):
+                    self.get_logger().info(
+                        f'GR00T server ready ({time.monotonic() - t0:.0f}s); client ready')
+                    self.ready_pub.publish(Bool(data=True))
+                    return
+                time.sleep(period_s)
+        finally:
+            probe.close()
+
+    def _query_policy_ckpt(self):
+        """Ask the server which checkpoint it loaded (its `info` endpoint).
+
+        Own REQ socket, so it never interleaves with inference requests. A
+        server without the endpoint leaves the checkpoint unknown ('').
+        """
+        probe = ZMQClient(server_address=self.server_address, timeout_ms=2000,
+                          logger=lambda msg: None)
+        try:
+            info = probe._call_endpoint(endpoint='info') if probe.connect() else None
+            ckpt = info.get('policy_ckpt', '') if isinstance(info, dict) else ''
+        except Exception:   # noqa: BLE001 - never let a metadata query hurt a run
+            ckpt = ''
+        finally:
+            probe.close()
+        if ckpt != self._policy_ckpt:
+            self._policy_ckpt = ckpt
+            self.get_logger().info(f'Policy checkpoint: {ckpt or "(server did not say)"}')
+
     def _log_parameters(self):
         """Log all parameter values on startup."""
         exec_ms = self.n_action_steps * self.action_step_period * 1000
@@ -429,6 +547,9 @@ class GrootClientNode(Node):
         self.get_logger().info(f'  Re-planning Rate:     {replan_hz:.2f} Hz')
 
         self.get_logger().info(f'  Chunk Blend Steps:    {self.chunk_blend_steps}')
+        self.get_logger().info(f'  RTC:                  {"on" if self.rtc_enabled else "off"}'
+                               + (f' (overlap={self.rtc_overlap_steps}, frozen={self._rtc_frozen})'
+                                  if self.rtc_enabled else ''))
         self.get_logger().info(f'  Action Step Period:   {self.action_step_period * 1000:.1f} ms ({self.training_fps} FPS)')
         if self.continuous_inference:
             self.get_logger().info(f'  --- Continuous Inference (ACTIVE) ---')
@@ -590,6 +711,23 @@ class GrootClientNode(Node):
         # Blend joints (not base) over N steps at chunk transitions.
         self.declare_parameter('chunk_blend_steps', 2)
 
+        # Real-Time Chunking (server must run with --rtc and >= 4 denoising steps).
+        # rtc_overlap_steps: committed actions sent per observation; the first
+        # latency_skip (+1 with blending) are frozen, the rest ramp to the new plan.
+        self.declare_parameter('rtc_enabled', False)
+        self.declare_parameter('rtc_overlap_steps', 6)
+
+        # Cap on the back target, m (0.0 = off). Demonstrations never command
+        # above 0.3407 and the model drifts up to ~0.351, but capping at 0.34
+        # made the robot slow to look down and start (2026-11-13), so off.
+        self.declare_parameter('back_max_height', 0.0)
+
+        # Task registry file; '' = the installed config/tasks.yaml. A task ends
+        # in the client (hold pose, base stopped, inference paused) once its
+        # `done` condition there holds: the task text is a weak condition, so
+        # the model does not stop by itself and runs on into the next motion.
+        self.declare_parameter('tasks_file', '')
+
         # Debug: save observation images to /tmp/groot_debug_images/
         self.declare_parameter('debug_save_images', False)
 
@@ -600,7 +738,7 @@ class GrootClientNode(Node):
         self.declare_parameter('interpolate_actions', True)
 
         # Back initialization height (meters). Set to -1.0 to disable.
-        self.declare_parameter('back_init_height', 0.1)
+        self.declare_parameter('back_init_height', 0.34)
 
         # Continuous inference mode: always-churning inference with temporal
         # ensembling via ChunkBuffer. When false, uses the existing
@@ -655,7 +793,7 @@ class GrootClientNode(Node):
         self.declare_parameter('servo_accel_grippers', 8.0)
         self.declare_parameter('servo_accel_head', 3.0)
         self.declare_parameter('servo_torque_arms', 1.0)
-        self.declare_parameter('servo_torque_grippers', 0.3)
+        self.declare_parameter('servo_torque_grippers', 0.2)
         self.declare_parameter('servo_torque_head', 0.5)
 
     def _activate_callback(self, msg: Bool):
@@ -664,6 +802,13 @@ class GrootClientNode(Node):
             self._activate()
         else:
             self._deactivate()
+
+    def _takeover_callback(self, msg: String):
+        """VR operator took over: go silent, no servo-disable."""
+        if self._state != ClientState.ACTIVE:
+            return   # also ignores the latched event replayed on (re)subscribe
+        self.get_logger().warn(f'VR takeover: stopping inference ({msg.data})')
+        self._deactivate(send_stop=False, reason='takeover')
 
     def _estop_callback(self, msg: Bool):
         """Handle E-stop signals."""
@@ -675,6 +820,17 @@ class GrootClientNode(Node):
     def _task_callback(self, msg: String):
         """Handle dynamic task description updates."""
         self.task_description = msg.data
+        # A new task releases the hold left by a finished one; drop the stale
+        # chunk so the next inference starts fresh (no RTC prefix from it)
+        if self._task_done_hold is not None:
+            with self._action_lock:
+                self._action_chunk = None
+                self._pending_chunk = None
+            if self._chunk_buffer is not None:
+                self._chunk_buffer.reset()
+        self._task_done_hold = None
+        self._set_done_tracker()
+        self._task_gen += 1   # results still in flight for the old task are dropped
         self.get_logger().info(f'Task updated: "{self.task_description}"')
 
     def _activate(self):
@@ -700,6 +856,13 @@ class GrootClientNode(Node):
             self._state = ClientState.ACTIVE
             self._active = True
             self._activation_time = time.monotonic()
+            self._run_id = time.strftime('run_%Y%m%d_%H%M%S')
+            threading.Thread(target=self._query_policy_ckpt, name='groot_info',
+                             daemon=True).start()
+            self._task_done_hold = None
+            self._set_done_tracker()
+            self._task_gen += 1   # drop results pushed before this activation
+            self._last_stop = None
             if self._chunk_buffer is not None:
                 self._chunk_buffer.reset()
             self.get_logger().info(
@@ -711,12 +874,17 @@ class GrootClientNode(Node):
             self._state = ClientState.ERROR
             self.get_logger().error('Failed to connect to inference server')
 
-    def _deactivate(self):
-        """Deactivate inference loop."""
+    def _deactivate(self, send_stop: bool = True, reason: str = 'deactivate'):
+        """Deactivate inference loop.
+
+        send_stop=False skips publish_stop (servo disable): the groot mux input
+        just goes stale, leaving the robot to whichever source holds it.
+        """
         if self._state == ClientState.IDLE:
             return
 
-        self.get_logger().info('Deactivating GR00T inference...')
+        self.get_logger().info(f'Deactivating GR00T inference ({reason})...')
+        self._last_stop = reason
         self._active = False
         self._state = ClientState.IDLE
 
@@ -729,7 +897,8 @@ class GrootClientNode(Node):
         if self._rate_limiter is not None:
             self._rate_limiter.reset()
 
-        self.action_publisher.publish_stop()
+        if send_stop:
+            self.action_publisher.publish_stop()
         self.action_publisher.reset_smoothing()
 
     def _trigger_estop(self):
@@ -768,14 +937,27 @@ class GrootClientNode(Node):
             self._rate_limiter.reset()
         self.action_publisher.reset_smoothing()
 
+    def _set_done_tracker(self):
+        """Point the done tracker at the current task text (fresh latch/timer)."""
+        task = self._tasks.by_text(self.task_description)
+        self._done_tracker = task_registry.DoneTracker(task) if task else None
+        if task is None and self.task_description not in self._unregistered_warned:
+            self._unregistered_warned.add(self.task_description)
+            self.get_logger().warn(
+                f'Task "{self.task_description}" is not in {self._tasks.source}: '
+                f'it will run but never report done')
+
     def _check_starting_pose(self):
         """Check if robot starting pose is within training data distribution."""
+        task = self._tasks.by_text(self.task_description)
+        if task is None:
+            return
+        pose = self._tasks.start_pose(task)
         EXPECTED_START = {
-            6:  ('back_joint', 0.098, 0.02),
-            9:  ('left_elbow_pitch', -1.477, 0.15),
-            19: ('head_yaw', 0.0, 0.5),
-            20: ('head_pitch', -0.04, 0.3),
-            21: ('head_roll', 0.06, 0.15),
+            6:  ('back_joint', pose['back'], 0.02),
+            19: ('head_yaw', pose['head'][0], 0.2),
+            20: ('head_pitch', pose['head'][1], 0.2),
+            21: ('head_roll', pose['head'][2], 0.15),
         }
 
         obs = self.observation_bridge.get_latest_observation()
@@ -820,7 +1002,8 @@ class GrootClientNode(Node):
         trigger_time = self.inference_trigger_step * self.action_step_period
 
         while self._running:
-            if not self._active or self._state != ClientState.ACTIVE:
+            if (not self._active or self._state != ClientState.ACTIVE
+                    or self._task_done_hold is not None):
                 time.sleep(0.05)
                 continue
 
@@ -851,11 +1034,15 @@ class GrootClientNode(Node):
                 time.sleep(0.01)
                 continue
 
-            # Send observation to server (blocking ~280ms RTT)
+            # Send observation to server (blocking RTT), with the RTC prefix
+            sync_obs_time = time.monotonic()
+            prefix, frozen = self._rtc_prefix(sync_obs_time)
             response = self.zmq_client.send_observation(
                 images=obs.images,
                 state=obs.state,
                 language=self.task_description,
+                prev_actions=prefix,
+                rtc_frozen_steps=frozen,
             )
 
             if response is None:
@@ -874,6 +1061,7 @@ class GrootClientNode(Node):
             if chunk is None:
                 self.get_logger().warn('Invalid action response from server')
                 continue
+            self._log_chunk(chunk, sync_obs_time, time.monotonic(), prefix is not None)
 
             # Log chunk diagnostics
             skip = self.latency_skip
@@ -941,6 +1129,9 @@ class GrootClientNode(Node):
         """
         trigger_time = self.inference_trigger_step * self.action_step_period
         awaiting_result = False  # True after push, until result received
+        awaiting_since = 0.0
+        # obs_id -> (push time, RTC prefix sent, task generation)
+        push_info: dict[int, tuple[float, bool, int]] = {}
 
         while self._running:
             if not self._active or self._state != ClientState.ACTIVE:
@@ -952,11 +1143,21 @@ class GrootClientNode(Node):
             if result is not None:
                 awaiting_result = False
                 self.safety.update_inference_time()
+                obs_id = result.get('obs_id', -1)
+                now = time.monotonic()
+                push_t, rtc_sent, gen = push_info.pop(
+                    obs_id, (now, False, self._task_gen))
+                if gen != self._task_gen or self._task_done_hold is not None:
+                    # Computed for a finished or replaced task: never execute it
+                    self.get_logger().info(
+                        f'[async] dropped result obs_id={obs_id} '
+                        f'({"task changed" if gen != self._task_gen else "task done"})')
+                    continue
 
                 chunk = self._extract_action_chunk(result)
                 if chunk is not None:
-                    obs_id = result.get('obs_id', -1)
                     latency_ms = result.get('latency_ms', 0)
+                    self._log_chunk(chunk, push_t, now, rtc_sent, latency_ms)
 
                     with self._action_lock:
                         has_chunk = self._action_chunk is not None
@@ -983,11 +1184,21 @@ class GrootClientNode(Node):
                         else:
                             self._pending_chunk = chunk
 
+            # Task finished: hold pose, push nothing until the task changes
+            if self._task_done_hold is not None:
+                time.sleep(0.02)
+                continue
+
             # Decide whether to push a new observation
             with self._action_lock:
                 has_chunk = self._action_chunk is not None
                 has_pending = self._pending_chunk is not None
                 chunk_ts = self._chunk_timestamp
+
+            # A result lost across a deactivate/reconnect must not stall pushing
+            if awaiting_result and time.monotonic() - awaiting_since > 2.0:
+                self.get_logger().warn('[async] no result for 2 s; pushing again')
+                awaiting_result = False
 
             # Don't push if we already have a pending chunk or are awaiting a result
             if has_pending or awaiting_result:
@@ -1001,20 +1212,29 @@ class GrootClientNode(Node):
                     time.sleep(min(trigger_time - elapsed, 0.01))
                     continue
 
-            # Capture observation and push (non-blocking)
+            # Capture observation and push (non-blocking), with the RTC prefix
             obs = self.observation_bridge.get_latest_observation()
             if obs is None or not obs.valid:
                 time.sleep(0.01)
                 continue
 
+            push_t = time.monotonic()
+            gen = self._task_gen
+            prefix, frozen = self._rtc_prefix(push_t)
             obs_id = self.async_client.push_observation(
                 images=obs.images,
                 state=obs.state,
                 language=self.task_description,
+                prev_actions=prefix,
+                rtc_frozen_steps=frozen,
             )
 
             if obs_id >= 0:
                 awaiting_result = True
+                awaiting_since = push_t
+                push_info[obs_id] = (push_t, prefix is not None, gen)
+                if len(push_info) > 50:
+                    del push_info[min(push_info)]
             else:
                 self.get_logger().warn('[async] Failed to push observation')
                 time.sleep(0.01)
@@ -1094,10 +1314,13 @@ class GrootClientNode(Node):
             push_time = time.monotonic()
             push_frame = self._time_to_frame(push_time)
 
+            prefix, frozen = self._rtc_prefix(push_time, push_frame)
             obs_id = self.async_client.push_observation(
                 images=obs.images,
                 state=obs.state,
                 language=self.task_description,
+                prev_actions=prefix,
+                rtc_frozen_steps=frozen,
             )
 
             if obs_id >= 0:
@@ -1137,11 +1360,14 @@ class GrootClientNode(Node):
             obs_time = time.monotonic()
             obs_frame = self._time_to_frame(obs_time)
 
-            # Blocking inference call (~280ms RTT)
+            # Blocking inference call, with the RTC prefix
+            prefix, frozen = self._rtc_prefix(obs_time, obs_frame)
             response = self.zmq_client.send_observation(
                 images=obs.images,
                 state=obs.state,
                 language=self.task_description,
+                prev_actions=prefix,
+                rtc_frozen_steps=frozen,
             )
 
             if response is None:
@@ -1238,6 +1464,40 @@ class GrootClientNode(Node):
             action_idx=current_frame % self.action_chunk_size,
         )
 
+    def _rtc_prefix(self, obs_time: float, obs_frame: Optional[int] = None):
+        """Committed actions for the frames after an observation (RTC prefix).
+
+        Returns (prefix, frozen) with prefix of shape (K, 22) in physical
+        units, or (None, None) when RTC is off or nothing is committed yet
+        (first chunk, or the current chunk has fewer than `frozen` steps left).
+        """
+        if not self.rtc_enabled:
+            return None, None
+        if self.continuous_inference:
+            if self._chunk_buffer is None or obs_frame is None:
+                return None, None
+            prefix = buffer_prefix(
+                self._chunk_buffer.get_action_raw, obs_frame,
+                self.rtc_overlap_steps, self._rtc_frozen)
+        else:
+            with self._action_lock:
+                chunk = self._action_chunk
+                chunk_ts = self._chunk_timestamp
+                effective_skip = self._effective_skip
+            if chunk is None:
+                return None, None
+            steps = int((obs_time - chunk_ts) / self.action_step_period)
+            prefix = classic_prefix(
+                chunk, effective_skip, steps, self.rtc_overlap_steps, self._rtc_frozen)
+        if prefix is None:
+            return None, None
+        frozen = min(self._rtc_frozen, len(prefix))
+        self._rtc_sent += 1
+        if self._rtc_sent == 1 or self._rtc_sent % 100 == 0:
+            self.get_logger().info(
+                f'[rtc] prefix #{self._rtc_sent}: overlap={len(prefix)} frozen={frozen}')
+        return prefix, frozen
+
     def _time_to_frame(self, mono_time: float) -> int:
         """Convert monotonic time to frame index since activation."""
         if self._activation_time is None:
@@ -1278,6 +1538,31 @@ class GrootClientNode(Node):
         self._action_csv_writer.writerow(row)
         self._action_csv_file.flush()
 
+    def _init_chunk_log(self, base_path: str):
+        """Initialize the per-chunk JSONL log (<stem>_chunks.jsonl)."""
+        p = Path(base_path)
+        path = p.parent / f'{p.stem}_chunks.jsonl'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._chunk_log_file = open(path, 'w')
+        self.get_logger().info(f'Per-chunk logging enabled: {path}')
+
+    def _log_chunk(self, chunk: np.ndarray, obs_time: float, arrival_time: float,
+                   rtc_prefix: bool, server_ms: float = 0.0):
+        """Write one raw chunk (before any smoothing) with its timing."""
+        if self._chunk_log_file is None:
+            return
+        rec = {
+            'chunk_id': self._total_chunks,
+            'obs_time': obs_time,
+            'arrival_time': arrival_time,
+            'rtt_ms': (arrival_time - obs_time) * 1000.0,
+            'server_ms': float(server_ms),
+            'rtc_prefix': bool(rtc_prefix),
+            'actions': np.asarray(chunk, dtype=np.float32).round(6).tolist(),
+        }
+        self._chunk_log_file.write(json.dumps(rec) + '\n')
+        self._chunk_log_file.flush()
+
     def _close_action_csv(self):
         """Close per-action CSV log file."""
         if self._action_csv_file is not None:
@@ -1312,6 +1597,21 @@ class GrootClientNode(Node):
             return
 
         now = time.monotonic()
+
+        # Task finished: keep publishing the frozen action (base stopped)
+        if self._task_done_hold is not None:
+            obs = self.observation_bridge.get_latest_observation()
+            self.action_publisher.publish_action(
+                action=self._task_done_hold,
+                current_state=obs.state if obs is not None else None,
+                apply_smoothing=True,
+                # Inference is paused, so the no-inference watchdog must not
+                # cut the hold; E-stop still ends it (clears _active).
+                apply_safety=False,
+                chunk_id=self._total_chunks,
+                action_idx=-1,
+            )
+            return
 
         with self._action_lock:
             chunk = self._action_chunk
@@ -1408,6 +1708,10 @@ class GrootClientNode(Node):
         if self._rate_limiter is not None:
             # G1-style: feed target, step rate limiter at 100 Hz.
             # Position joints are velocity-capped; base velocity passes through.
+            if self._rate_limiter.get_current() is None:
+                seed_obs = self.observation_bridge.get_latest_observation()
+                if seed_obs is not None and seed_obs.valid:
+                    self._rate_limiter.seed(seed_obs.state)
             self._rate_limiter.set_target(target)
             action = self._rate_limiter.step()
             if action is None:
@@ -1428,6 +1732,21 @@ class GrootClientNode(Node):
         self._log_action_step(
             self._total_chunks, abs_idx, chunk[abs_idx], current_state)
 
+        done = self._task_done(now, current_state)
+        if done is not None:
+            hold = np.array(action, dtype=np.float32).copy()
+            hold[0:6] = 0.0  # stop the base
+            self._task_done_hold = hold
+            with self._action_lock:
+                self._pending_chunk = None
+            self.get_logger().info(
+                f'[task] {done} done: gripper {current_state[18]:.2f}, back '
+                f'{current_state[6]:.3f} m, right arm '
+                f'{np.round(current_state[13:18], 2).tolist()}, '
+                f'{now - self._activation_time:.1f} s after activation; '
+                f'holding pose, inference paused')
+            action = hold
+
         # Publish action to robot at 100 Hz
         # apply_smoothing=True triggers base velocity limiting in ActionPublisher
         self.action_publisher.publish_action(
@@ -1438,6 +1757,15 @@ class GrootClientNode(Node):
             chunk_id=self._total_chunks,
             action_idx=abs_idx,
         )
+
+    def _task_done(self, now: float, state) -> Optional[str]:
+        """Id of the current task once its registry `done` condition has held
+        long enough, else None (also for a task that is not registered)."""
+        tracker = self._done_tracker
+        if tracker is None:
+            return None
+        get = task_registry.state_getter(state) if state is not None else None
+        return tracker.task['id'] if tracker.update(now, get) else None
 
     def _extract_action_chunk(self, response: dict) -> Optional[np.ndarray]:
         """Extract action chunk from server response.
@@ -1461,7 +1789,12 @@ class GrootClientNode(Node):
             return None
 
         n = min(self.action_chunk_size, len(actions))
-        return np.array(actions[:n], dtype=np.float32)
+        chunk = np.array(actions[:n], dtype=np.float32)
+        # Optional cap on the back target (checkpoints trained with a RELATIVE
+        # back drift above the training data's 0.34 m top).
+        if self.back_max_height > 0.0:
+            np.minimum(chunk[:, 6], self.back_max_height, out=chunk[:, 6])
+        return chunk
 
     def _publish_status(self):
         """Publish current status."""
@@ -1474,6 +1807,12 @@ class GrootClientNode(Node):
             'state': self._state.name,
             'active': self._active,
             'task': self.task_description,
+            'run_id': self._run_id,
+            'run_s': (round(time.monotonic() - self._activation_time, 2)
+                      if self._active and self._activation_time is not None else None),
+            'policy_ckpt': self._policy_ckpt,
+            'task_done': self._task_done_hold is not None,
+            'last_stop': self._last_stop,
             'zmq': zmq_stats,
             'observation': obs_stats,
             'action': action_stats,
@@ -1495,6 +1834,9 @@ class GrootClientNode(Node):
         self.action_publisher.publish_stop()
         self.action_publisher.close_csv()
         self._close_action_csv()
+        if self._chunk_log_file is not None:
+            self._chunk_log_file.close()
+            self._chunk_log_file = None
         self.zmq_client.close()
         if self.async_client is not None:
             self.async_client.close()

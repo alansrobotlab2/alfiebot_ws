@@ -4,6 +4,7 @@
 #include "arm_control.h"
 #include <rmw_microros/rmw_microros.h>
 #include "heartbeat_sync.h"
+#include "uros_clock.h"   // fixed micro-ROS clock (see header)
 
 extern DriverBoard b;
 
@@ -57,6 +58,12 @@ void publishArmState(void)
     arm_state_msg.header.stamp.nanosec = (uint32_t)(now_ns % 1000000000LL);
 
     fillArmState(&arm_state_msg);     // 7 servos -> 6 joints + board id
+
+#ifdef DEBUG_TIMER_PRESET_US
+    // Debug only: report the SDK 64-bit µs uptime in place of the board id.
+    const uint64_t up_us = time_us_64();
+    memcpy(arm_state_msg.board_serial, &up_us, sizeof(up_us));
+#endif
 
     rcl_publish(&state_publisher, &arm_state_msg, NULL);
 }

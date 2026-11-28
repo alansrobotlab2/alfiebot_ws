@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GR00T N1.6 inference server.
+"""GR00T N1.7 inference server.
 
 Thin wrapper around NVIDIA's PolicyServer + Gr00tPolicy. Adds a
 JpegPolicyWrapper that translates JPEG-over-WiFi observations from the
@@ -17,7 +17,9 @@ Usage:
 """
 
 import argparse
+import contextlib
 import gc
+import io
 import logging
 import os
 import queue
@@ -41,6 +43,33 @@ os.environ.setdefault(
 # internet. Everything it needs is in ~/.cache/huggingface. Export
 # HF_HUB_OFFLINE=0 to allow a one-time download on a fresh machine.
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
+# Quiet by default: bringup shows only milestones (loading, engines, RTC, warmup,
+# ready) and problems. --verbose restores library INFO logs, warnings, progress
+# bars and the per-request [input]/[output]/[timing] diagnostics. Checked from
+# argv here because the env vars must be set before transformers is imported.
+VERBOSE = any(a in ('--verbose', '-v') for a in sys.argv[1:])
+if not VERBOSE:
+    os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    os.environ.setdefault("TQDM_DISABLE", "1")
+    import warnings
+    for _category in (UserWarning, FutureWarning, DeprecationWarning):
+        warnings.filterwarnings("ignore", category=_category)
+
+# This script's own logger: INFO by default, DEBUG with --verbose. Library
+# loggers go through the root logger (WARNING by default, INFO with --verbose).
+log = logging.getLogger('groot_server')
+
+
+@contextlib.contextmanager
+def quiet_stdout():
+    """Swallow library print()s (DiT parameter count, PolicyServer banner) unless verbose."""
+    if VERBOSE:
+        yield
+        return
+    with contextlib.redirect_stdout(io.StringIO()):
+        yield
 
 import cv2
 import numpy as np
@@ -74,235 +103,26 @@ STATE_PARTS = [
 
 
 ###############################################################################
-# TensorRT DiT Wrapper
+# TensorRT full-pipeline engines (ViT + LLM + fused action head)
 ###############################################################################
 
 
-class TensorRTDiTWrapper:
-    """Wrapper for TensorRT DiT engine.
+def load_trt_pipeline(policy, engine_dir: str) -> None:
+    """Patch policy.model.backbone and action_head.get_action with the TRT engines
+    built by Isaac-GR00T scripts/deployment/build_trt_pipeline.py.
 
-    Optimized for Orin AGX (SM87) with Jetson unified memory:
-    - Dedicated CUDA stream for TRT execution (avoids default stream sync overhead)
-    - Auto-detects engine input/output dtypes (no hardcoded assumptions)
-    - Pre-allocated output buffer reused across diffusion steps (avoids alloc/free churn)
-    - Event-based synchronization (non-blocking)
-    - Engine file buffer freed immediately after deserialization (unified memory)
+    The fused action-head engine honors action_inputs['action'] and the RTC
+    options, so _run_action_head_rtc works unchanged. The engine for the step
+    count is picked at call time from action_head.num_inference_timesteps.
+    Engines are tied to the TRT version in ~/Isaac-GR00T/.venv.
     """
+    from gr00t.policy.inference_optimizations import load_tensorrt_engines
 
-    def __init__(self, engine_path: str, device: int = 0):
-        import tensorrt as trt
-
-        self.device = device
-
-        if torch.cuda.is_available():
-            torch.cuda.init()
-            torch.cuda.set_device(device)
-        else:
-            raise RuntimeError("CUDA not available for TensorRT")
-
-        self.trt_logger = trt.Logger(trt.Logger.WARNING)
-        self.runtime = trt.Runtime(self.trt_logger)
-
-        # Read and deserialize separately so we can free the file buffer immediately.
-        # On Jetson unified memory, the file buffer competes with GPU allocation.
-        with open(engine_path, "rb") as f:
-            engine_data = f.read()
-        self.engine = self.runtime.deserialize_cuda_engine(engine_data)
-        del engine_data
-        gc.collect()
-
-        if self.engine is None:
-            raise RuntimeError(f"Failed to load TensorRT engine from {engine_path}")
-
-        self.context = self.engine.create_execution_context()
-
-        # Dedicated CUDA stream for TRT execution (avoids default stream sync overhead)
-        self.stream = torch.cuda.Stream(device=device)
-
-        # Detect input dtypes from engine so we can cast inputs to match
-        self.input_dtypes = {}
-        for i in range(self.engine.num_io_tensors):
-            name = self.engine.get_tensor_name(i)
-            if self.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT:
-                self.input_dtypes[name] = self._trt_dtype_to_torch(self.engine.get_tensor_dtype(name))
-
-        # Detect output dtype from engine
-        output_dtype = self.engine.get_tensor_dtype("output")
-        self.engine_output_dtype = self._trt_dtype_to_torch(output_dtype)
-
-        # When model runs BF16 (flash_attention_2) and TRT outputs FP16, convert to match.
-        self.convert_to_bf16 = (self.engine_output_dtype == torch.float16)
-        if self.convert_to_bf16:
-            logging.info(f"TRT output dtype: {output_dtype} -> will convert FP16 to BF16 for action decoder")
-        else:
-            logging.info(f"TRT output dtype: {output_dtype} -> torch {self.engine_output_dtype}")
-
-        # Pre-allocated output buffer — reused across diffusion steps to avoid
-        # repeated alloc/free on Jetson unified memory.
-        self._output_buf = None
-
-        # Cache for TRT context shape setup — shapes are constant at batch=1
-        # with fixed input, so set_input_shape only needs to run once.
-        self._shapes_configured = False
-
-        logging.info(f"TensorRT engine loaded: {engine_path}")
-
-    def _trt_dtype_to_torch(self, trt_dtype):
-        """Convert TensorRT dtype to PyTorch dtype."""
-        import tensorrt as trt
-
-        dtype_map = {
-            trt.float32: torch.float32,
-            trt.float16: torch.float16,
-            trt.bfloat16: torch.bfloat16,
-            trt.int8: torch.int8,
-            trt.int32: torch.int32,
-            trt.int64: torch.int64,
-            trt.bool: torch.bool,
-        }
-        return dtype_map.get(trt_dtype, torch.float32)  # Default to fp32 (safe fallback)
-
-    def __call__(self, sa_embs, vl_embs, timestep, image_mask=None, backbone_attention_mask=None):
-        """Forward pass through TensorRT DiT."""
-        # Ensure default stream ops (backbone, action_encoder, etc.) complete
-        self.stream.wait_stream(torch.cuda.current_stream())
-
-        with torch.cuda.stream(self.stream):
-            # Cast to engine's expected dtypes (no device move — Jetson unified memory)
-            sa_embs = sa_embs.to(dtype=self.input_dtypes.get("sa_embs", sa_embs.dtype))
-            if not sa_embs.is_contiguous():
-                sa_embs = sa_embs.contiguous()
-            vl_embs = vl_embs.to(dtype=self.input_dtypes.get("vl_embs", vl_embs.dtype))
-            if not vl_embs.is_contiguous():
-                vl_embs = vl_embs.contiguous()
-            timestep = timestep.to(dtype=self.input_dtypes.get("timestep", timestep.dtype))
-            if not timestep.is_contiguous():
-                timestep = timestep.contiguous()
-
-            if image_mask is not None:
-                image_mask = image_mask.to(dtype=self.input_dtypes.get("image_mask", image_mask.dtype))
-                if not image_mask.is_contiguous():
-                    image_mask = image_mask.contiguous()
-            if backbone_attention_mask is not None:
-                backbone_attention_mask = backbone_attention_mask.to(dtype=self.input_dtypes.get("backbone_attention_mask", backbone_attention_mask.dtype))
-                if not backbone_attention_mask.is_contiguous():
-                    backbone_attention_mask = backbone_attention_mask.contiguous()
-
-            # Set input shapes only once — constant at batch=1 with fixed inputs.
-            # Tensor addresses must be set every call (different tensor pointers).
-            if not self._shapes_configured:
-                self.context.set_input_shape("sa_embs", sa_embs.shape)
-                self.context.set_input_shape("vl_embs", vl_embs.shape)
-                self.context.set_input_shape("timestep", timestep.shape)
-                if image_mask is not None:
-                    self.context.set_input_shape("image_mask", image_mask.shape)
-                if backbone_attention_mask is not None:
-                    self.context.set_input_shape("backbone_attention_mask", backbone_attention_mask.shape)
-                self._shapes_configured = True
-
-            self.context.set_tensor_address("sa_embs", sa_embs.data_ptr())
-            self.context.set_tensor_address("vl_embs", vl_embs.data_ptr())
-            self.context.set_tensor_address("timestep", timestep.data_ptr())
-            if image_mask is not None:
-                self.context.set_tensor_address("image_mask", image_mask.data_ptr())
-            if backbone_attention_mask is not None:
-                self.context.set_tensor_address(
-                    "backbone_attention_mask", backbone_attention_mask.data_ptr()
-                )
-
-            # Reuse output buffer across diffusion steps (avoids alloc/free churn)
-            if self._output_buf is None:
-                output_shape = tuple(self.context.get_tensor_shape("output"))
-                self._output_buf = torch.empty(
-                    output_shape, dtype=self.engine_output_dtype, device=f"cuda:{self.device}"
-                )
-            self.context.set_tensor_address("output", self._output_buf.data_ptr())
-
-            # Execute on dedicated stream
-            success = self.context.execute_async_v3(self.stream.cuda_stream)
-            if not success:
-                raise RuntimeError("TensorRT inference failed")
-
-            # Convert FP16 -> BF16 if needed (action decoder requires BF16)
-            if self.convert_to_bf16:
-                output = self._output_buf.to(torch.bfloat16)
-            else:
-                # Safe to return buffer directly (no clone needed): action_decoder
-                # creates new tensors via torch.bmm before the next TRT call
-                # overwrites _output_buf in the next denoising step.
-                output = self._output_buf
-
-        # Record event on TRT stream and make default stream wait for it
-        event = self.stream.record_event()
-        torch.cuda.current_stream().wait_event(event)
-
-        return output
-
-
-def replace_dit_with_tensorrt(policy, trt_engine_path: str, device: int = 0, preloaded_trt: TensorRTDiTWrapper | None = None):
-    """Replace the DiT forward method with TensorRT inference.
-
-    Args:
-        policy: The Gr00tPolicy instance
-        trt_engine_path: Path to the TensorRT engine file
-        device: CUDA device index
-        preloaded_trt: Optional pre-loaded TensorRT wrapper (for memory-constrained systems)
-    """
-    # Free the PyTorch DiT weights to reclaim memory before TRT load
-    if hasattr(policy.model.action_head, 'model') and policy.model.action_head.model is not None:
-        if torch.cuda.is_available():
-            mem_before = torch.cuda.memory_allocated() / 1024**3
-            logging.info(f"GPU memory before DiT deletion: {mem_before:.2f} GB")
-
-        del policy.model.action_head.model
-        gc.collect()
-        torch.cuda.empty_cache()
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-            mem_after = torch.cuda.memory_allocated() / 1024**3
-            logging.info(f"GPU memory after DiT deletion: {mem_after:.2f} GB (freed {mem_before - mem_after:.2f} GB)")
-
-    # Use preloaded TRT engine if provided, otherwise load now
-    if preloaded_trt is not None:
-        trt_dit = preloaded_trt
-        logging.info("Using pre-loaded TensorRT engine")
-    else:
-        trt_dit = TensorRTDiTWrapper(trt_engine_path, device=device)
-
-    def trt_forward(
-        hidden_states,
-        encoder_hidden_states,
-        timestep,
-        encoder_attention_mask=None,
-        return_all_hidden_states=False,
-        image_mask=None,
-        backbone_attention_mask=None,
-    ):
-        output = trt_dit(
-            sa_embs=hidden_states,
-            vl_embs=encoder_hidden_states,
-            timestep=timestep,
-            image_mask=image_mask,
-            backbone_attention_mask=backbone_attention_mask,
-        )
-
-        if return_all_hidden_states:
-            raise RuntimeError("TensorRT only returns the final output. Check inference config")
-        return output
-
-    # Wrap in a proper class so policy.model.action_head.model is a callable object
-    class TRTModel:
-        def __init__(self, forward_fn):
-            self._forward = forward_fn
-
-        def forward(self, *args, **kwargs):
-            return self._forward(*args, **kwargs)
-
-        def __call__(self, *args, **kwargs):
-            return self._forward(*args, **kwargs)
-
-    policy.model.action_head.model = TRTModel(trt_forward)
-    logging.info("DiT replaced with TensorRT engine")
+    if not Path(engine_dir).is_dir():
+        raise FileNotFoundError(
+            f'--trt-engine-dir {engine_dir!r} is not a directory (expected the engines/ '
+            'dir from build_trt_pipeline.py; the N1.6 single-file DiT .trt is no longer supported)')
+    load_tensorrt_engines(policy, engine_dir)
 
 
 ###############################################################################
@@ -324,7 +144,9 @@ class JpegPolicyWrapper(BasePolicy):
     """
 
     def __init__(self, policy: BasePolicy, language_key: str,
-                 rtc_enabled: bool = False, rtc_freeze_steps: int = 4):
+                 rtc_enabled: bool = False, rtc_frozen_steps: int = -1,
+                 rtc_overlap_steps: int = 0, rtc_ramp_rate: float = 3.0,
+                 backbone_pipeline: bool = True):
         super().__init__(strict=False)
         self.policy = policy
         self.language_key = language_key
@@ -334,215 +156,166 @@ class JpegPolicyWrapper(BasePolicy):
         self._prefetch_future = None
         self._prefetch_id = None  # frame ID for validating prefetch matches
         # Backbone pipeline: overlap backbone(N+1) with DiT(N) on separate CUDA streams
-        self._backbone_stream = torch.cuda.Stream() if torch.cuda.is_available() else None
+        self._backbone_stream = (torch.cuda.Stream()
+                                 if backbone_pipeline and torch.cuda.is_available() else None)
         self._pending_backbone_output = None
         self._pending_action_input = None
         self._pending_backbone_event = None
         self._pending_backbone_states = None  # states for decode_action after finish_frame
         self._pending_backbone_id = None  # frame ID for validating backbone cache
 
-        # RTC (Real-Time Chunking) freeze+inpaint
+        # RTC (Real-Time Chunking), native N1.7 inpainting. frozen/overlap
+        # < 0 / 0 mean "as sent by the client".
         self._rtc_enabled = rtc_enabled
-        self._rtc_freeze_steps = rtc_freeze_steps
+        self._rtc_frozen_steps = rtc_frozen_steps
+        self._rtc_overlap_steps = rtc_overlap_steps
+        self._rtc_ramp_rate = rtc_ramp_rate
+        self._rtc_count = 0
         if rtc_enabled:
-            self._install_rtc_patch()
+            model = getattr(policy, 'model', None)
+            if model is None:
+                log.warning('RTC requested but policy has no model (replay?); RTC off')
+                self._rtc_enabled = False
+            else:
+                steps = model.action_head.num_inference_timesteps
+                if steps < 2:
+                    log.warning(
+                        f'RTC with {steps} denoising step: the denoiser has no later step '
+                        f'to adapt around the frozen prefix; use >= 2')
+                log.info(
+                    f'RTC enabled: frozen={"client" if rtc_frozen_steps < 0 else rtc_frozen_steps} '
+                    f'overlap={"client" if rtc_overlap_steps <= 0 else rtc_overlap_steps} '
+                    f'ramp={rtc_ramp_rate} denoising_steps={steps}')
 
     # ── RTC (Real-Time Chunking) ────────────────────────────────────────
+    #
+    # GR00T N1.7's action head inpaints natively when it is given an ``action``
+    # input plus options (gr00t/model/gr00t_n1d7/gr00t_n1d7.py,
+    # get_action_with_features): the first ``rtc_overlap_steps`` of the new
+    # chunk are seeded from rows [H - overlap, H) of ``action_input["action"]``
+    # (H = embodiment horizon), the first ``rtc_frozen_steps`` of those keep
+    # zero velocity (held exactly) and the rest ramp toward the fresh
+    # prediction. Upstream exposes this only at the model level; this wrapper
+    # is the plumbing. The client sends ``prev_actions`` (K, 22): the actions
+    # it has already committed for the K frames after the observation,
+    # physical units, and ``rtc_frozen_steps``: how many of them it executes
+    # before this chunk can arrive. See alfie_gr00t/core/rtc_prefix.py.
 
-    def _normalize_flat_actions(self, flat_actions: np.ndarray) -> np.ndarray:
-        """Normalize flat (D, 22) physical actions to model [-1,1] space.
+    def _rtc_seed_from_groups(
+        self,
+        groups: dict[str, np.ndarray],
+        raw_state: dict[str, np.ndarray] | None,
+        frozen: int,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Model-space RTC seed and options from per-group absolute prefixes.
 
-        Uses the processor's per-joint-group min-max normalization params.
-        All Alfie action groups use ABSOLUTE representation, so no relative
-        conversion is needed.
+        groups: {action_key: (K, dim)} physical actions.
+        raw_state: {state_key: (T, D)} raw state of this observation, the
+            reference for RELATIVE action groups (same as training).
         """
-        result = np.zeros_like(flat_actions)
-        embodiment_tag = self.policy.embodiment_tag
-        sap = self.policy.processor.state_action_processor
-        norm_params = sap.norm_params[embodiment_tag.value if hasattr(embodiment_tag, 'value') else embodiment_tag]
+        policy = self.policy
+        tag = policy.embodiment_tag
+        tag_str = tag.value if hasattr(tag, 'value') else str(tag)
+        processor = policy.processor
+        sap = processor.state_action_processor
+        action_cfg = processor.modality_configs[tag_str]['action']
+        action_keys = action_cfg.modality_keys
+        horizon = len(action_cfg.delta_indices)
 
-        for name, start, end in STATE_PARTS:
-            params = norm_params['action'][name]
-            min_vals = np.asarray(params['min'], dtype=np.float32)
-            max_vals = np.asarray(params['max'], dtype=np.float32)
-            vals = flat_actions[..., start:end]
-            mask = ~np.isclose(max_vals, min_vals)
-            normed = np.zeros_like(vals)
-            normed[..., mask] = 2.0 * (vals[..., mask] - min_vals[mask]) / (max_vals[mask] - min_vals[mask]) - 1.0
-            result[..., start:end] = normed
+        overlap = min(len(g) for g in groups.values())
+        if self._rtc_overlap_steps > 0:
+            overlap = min(overlap, self._rtc_overlap_steps)
+        overlap = int(min(overlap, horizon))
+        frozen = max(0, min(int(frozen), overlap))
 
-        return result
+        # Normalize the prefix as new-chunk steps 0..overlap-1. RELATIVE groups
+        # carry per-step statistics of shape (horizon, D) and are converted
+        # relative to this observation's state, so the processor must see a
+        # full-horizon array with the prefix in the leading rows (the filler
+        # rows are discarded). That is the frame the model decodes step t in,
+        # so the frozen rows come back as exactly the committed actions.
+        full = {}
+        for key, g in groups.items():
+            g = np.asarray(g, dtype=np.float32).reshape(len(g), -1)[:overlap]
+            arr = np.repeat(g[:1], horizon, axis=0).copy()
+            arr[:overlap] = g
+            full[key] = arr
+        normalized = sap.apply_action(full, tag_str, state=raw_state)
+        flat = np.concatenate(
+            [np.asarray(normalized[k], dtype=np.float32).reshape(horizon, -1)[:overlap]
+             for k in action_keys], axis=-1)  # (overlap, d)
 
-    def _install_rtc_patch(self):
-        """Monkey-patch action_head.get_action_with_features with RTC inpainting.
-
-        When _rtc_context is set on the action_head before inference, the
-        patched method freezes the first `freeze_steps` actions to match
-        committed values from the previous chunk. This forces temporal
-        consistency at the source — inside the denoising loop.
-
-        Flow matching inpainting: after each Euler step, replace frozen
-        indices with the noise-schedule target:
-            frozen_target_t = (1 - tau) * z_frozen + tau * a_committed
-        where tau = (t+1) / num_steps.
-        """
-        action_head = self.policy.model.action_head
-        original_fn = action_head.get_action_with_features
-        freeze_steps = self._rtc_freeze_steps
-
-        # Pre-compute soft boundary mask (avoids hard seam at freeze boundary)
-        # 2-action exponential blend zone at the boundary
-        blend_zone = 2
-
-        def rtc_get_action_with_features(
-            backbone_features, state_features, embodiment_id, backbone_output,
-            action_input=None, options=None,
-        ):
-            # N1.7 action_head.get_action() passes action_input/options as kwargs
-            ctx = getattr(action_head, '_rtc_context', None)
-            if ctx is None:
-                return original_fn(
-                    backbone_features=backbone_features,
-                    state_features=state_features,
-                    embodiment_id=embodiment_id,
-                    backbone_output=backbone_output,
-                    action_input=action_input,
-                    options=options,
-                )
-
-            committed = ctx['committed']  # (1, freeze_steps, action_dim) normalized tensor
-            d = ctx['freeze_steps']
-
-            # --- Replicate the original denoising loop with inpainting ---
-            from transformers import BatchFeature
-
-            vl_embeds = backbone_features
-            batch_size = vl_embeds.shape[0]
-            device = vl_embeds.device
-            model_dtype = vl_embeds.dtype
-
-            actions = torch.randn(
-                size=(batch_size, action_head.config.action_horizon, action_head.action_dim),
-                dtype=torch.float32, device=device,
-            )
-
-            # Save initial noise at frozen positions for flow trajectory
-            z_frozen = actions[:, :d, :].clone()
-
-            dt = 1.0 / action_head.num_inference_timesteps
-
-            # Build soft mask: 1.0 = fully frozen, 0.0 = fully free
-            mask = torch.zeros(action_head.config.action_horizon, device=device)
-            for i in range(d):
-                if i < d - blend_zone:
-                    mask[i] = 1.0
-                else:
-                    # Exponential decay in blend zone
-                    dist_from_boundary = d - 1 - i
-                    mask[i] = float(np.exp(-3.0 * (blend_zone - 1 - dist_from_boundary)))
-            # mask shape: (action_horizon,) -> (1, action_horizon, 1) for broadcast
-            mask = mask.unsqueeze(0).unsqueeze(-1)
-
-            timestep_tensors = []
-            for t in range(action_head.num_inference_timesteps):
-                t_cont = t / float(action_head.num_inference_timesteps)
-                t_discretized = int(t_cont * action_head.num_timestep_buckets)
-                timestep_tensors.append(
-                    torch.full(size=(batch_size,), fill_value=t_discretized, device=device)
-                )
-
-            if action_head.config.add_pos_embed:
-                pos_ids = torch.arange(action_head.action_horizon, dtype=torch.long, device=device)
-                pos_embs = action_head.position_embedding(pos_ids).unsqueeze(0)
-
-            for t in range(action_head.num_inference_timesteps):
-                timesteps_tensor = timestep_tensors[t]
-                action_features = action_head.action_encoder(
-                    actions.to(model_dtype), timesteps_tensor, embodiment_id
-                )
-                if action_head.config.add_pos_embed:
-                    action_features = action_features + pos_embs
-
-                sa_embs = torch.cat((state_features, action_features), dim=1)
-
-                if action_head.config.use_alternate_vl_dit:
-                    model_output = action_head.model(
-                        hidden_states=sa_embs,
-                        encoder_hidden_states=vl_embeds,
-                        timestep=timesteps_tensor,
-                        image_mask=backbone_output.image_mask,
-                        backbone_attention_mask=backbone_output.backbone_attention_mask,
-                    )
-                else:
-                    model_output = action_head.model(
-                        hidden_states=sa_embs,
-                        encoder_hidden_states=vl_embeds,
-                        timestep=timesteps_tensor,
-                    )
-                if model_output.dtype != action_head.dtype:
-                    model_output = model_output.to(action_head.dtype)
-
-                pred = action_head.action_decoder(model_output, embodiment_id)
-                pred_velocity = pred[:, -action_head.action_horizon:]
-                actions = actions + dt * pred_velocity.float()
-
-                # RTC inpainting: replace frozen indices with flow trajectory target
-                tau = (t + 1) / action_head.num_inference_timesteps
-                frozen_target = (1.0 - tau) * z_frozen + tau * committed
-                # Apply soft mask: blend frozen_target into actions at frozen positions
-                actions[:, :d, :] = (
-                    mask[:, :d, :] * frozen_target
-                    + (1.0 - mask[:, :d, :]) * actions[:, :d, :]
-                )
-
-            return BatchFeature(
-                data={
-                    "action_pred": actions.to(model_dtype),
-                    "backbone_features": vl_embeds,
-                    "state_features": state_features,
-                }
-            )
-
-        action_head.get_action_with_features = rtc_get_action_with_features
-        logging.info(f'RTC patch installed: freeze_steps={freeze_steps}, blend_zone={blend_zone}')
-
-    def _set_rtc_context(self, observation: dict) -> None:
-        """Set RTC context on action_head before inference if prev_actions available."""
-        if not self._rtc_enabled:
-            return
-
-        prev_actions_raw = observation.get('prev_actions')
-        if prev_actions_raw is None:
-            self.policy.model.action_head._rtc_context = None
-            return
-
-        # prev_actions: list of lists [[22 floats], ...] or flat list -> (d, 22)
-        prev_arr = np.array(prev_actions_raw, dtype=np.float32)
-        if prev_arr.ndim == 1:
-            prev_arr = prev_arr.reshape(-1, 22)  # (d, 22)
-
-        # Normalize to model space
-        normalized = self._normalize_flat_actions(prev_arr)  # (d, 22)
-
-        # Pad to model's action_dim (22 -> 128) to match denoising space
-        model_action_dim = self.policy.model.action_head.action_dim
-        if normalized.shape[-1] < model_action_dim:
-            pad_width = model_action_dim - normalized.shape[-1]
-            normalized = np.pad(normalized, ((0, 0), (0, pad_width)), constant_values=0.0)
-
-        # Convert to tensor (1, d, model_action_dim) on model device
-        device = next(self.policy.model.parameters()).device
-        committed = torch.from_numpy(normalized).float().unsqueeze(0).to(device)
-
-        self.policy.model.action_head._rtc_context = {
-            'committed': committed,
-            'freeze_steps': committed.shape[1],
+        # The model copies action_input["action"][:, H - overlap:H] into the
+        # first `overlap` steps of the new chunk, so the prefix rides in the
+        # last rows of the seed.
+        seed = np.zeros((1, horizon, processor.max_action_dim), dtype=np.float32)
+        seed[0, horizon - overlap:horizon, :flat.shape[1]] = flat
+        device = next(policy.model.parameters()).device
+        options = {
+            'action_horizon': horizon,
+            'rtc_overlap_steps': overlap,
+            'rtc_frozen_steps': frozen,
+            'rtc_ramp_rate': float(self._rtc_ramp_rate),
         }
+        return torch.from_numpy(seed).to(device), options
 
-    def _clear_rtc_context(self) -> None:
-        """Clear RTC context after inference."""
-        if self._rtc_enabled:
-            self.policy.model.action_head._rtc_context = None
+    def _build_rtc(self, observation: dict, states: list) -> tuple[torch.Tensor, dict] | None:
+        """(seed, options) for this request, or None when RTC is off or no prefix came."""
+        if not self._rtc_enabled or getattr(self.policy, 'model', None) is None:
+            return None
+        prev = observation.get('prev_actions')
+        if prev is None:
+            return None
+        prev_arr = np.asarray(prev, dtype=np.float32)
+        if prev_arr.ndim == 1:
+            prev_arr = prev_arr.reshape(-1, 22)
+        if prev_arr.ndim != 2 or prev_arr.shape[1] != 22 or prev_arr.shape[0] == 0:
+            log.warning(f'RTC: ignoring prev_actions with shape {prev_arr.shape}')
+            return None
+        frozen = observation.get('rtc_frozen_steps', 0) or 0
+        if self._rtc_frozen_steps >= 0:
+            frozen = self._rtc_frozen_steps  # CLI override
+        groups = {name: prev_arr[:, start:end] for name, start, end in STATE_PARTS}
+        raw_state = states[0] if states else None
+        try:
+            seed, options = self._rtc_seed_from_groups(groups, raw_state, int(frozen))
+        except Exception as e:
+            log.warning(f'RTC: skipped for this request: {e}')
+            return None
+        self._rtc_count += 1
+        if self._rtc_count == 1 or self._rtc_count % 100 == 0:
+            (log.info if self._rtc_count == 1 else log.debug)(
+                f"RTC #{self._rtc_count}: overlap={options['rtc_overlap_steps']} "
+                f"frozen={options['rtc_frozen_steps']} ramp={options['rtc_ramp_rate']}")
+        return seed, options
+
+    def _decode_pred(self, model_pred, states: list) -> dict[str, np.ndarray]:
+        """Normalized model output -> physical-unit per-group actions."""
+        normalized_action = model_pred['action_pred'].float()
+        batched_states = {
+            k: np.stack([s[k] for s in states], axis=0)
+            for k in self.policy.modality_configs['state'].modality_keys
+        }
+        unnormalized = self.policy.processor.decode_action(
+            normalized_action.cpu().numpy(), self.policy.embodiment_tag, batched_states)
+        return {key: value.astype(np.float32) for key, value in unnormalized.items()}
+
+    def _run_action_head_rtc(self, collated_inputs: dict, states: list, rtc) -> dict[str, np.ndarray]:
+        """Backbone + action head with the RTC seed injected.
+
+        Mirrors Gr00tPolicy.run_inference, but Gr00tPolicy forwards neither an
+        action input nor options, and model.prepare_input would cast the seed
+        to the model dtype; injecting after prepare_input keeps it float32.
+        """
+        model = self.policy.model
+        raw = collated_inputs.get('inputs', collated_inputs)
+        seed, options = rtc
+        with torch.inference_mode():
+            backbone_inputs, action_inputs = model.prepare_input(raw)
+            action_inputs['action'] = seed
+            backbone_output = model.backbone(backbone_inputs)
+            model_pred = model.action_head.get_action(backbone_output, action_inputs, options)
+        return self._decode_pred(model_pred, states)
 
     # ── Image / State Processing ──────────────────────────────────────
 
@@ -654,18 +427,22 @@ class JpegPolicyWrapper(BasePolicy):
         """
         return self.policy.prepare_inputs(native_obs)
 
-    def _gpu_infer(self, collated_inputs: dict, states: list):
+    def _gpu_infer(self, collated_inputs: dict, states: list, rtc=None):
         """Run GPU-only inference + action reassembly.
 
         Args:
             collated_inputs: Output from policy.prepare_inputs().
             states: State list from policy.prepare_inputs().
+            rtc: Optional (seed, options) from _build_rtc().
 
         Returns:
             (flat_actions, info) where info includes gpu_infer_ms, reassemble_ms.
         """
         t0 = time.monotonic()
-        action_dict = self.policy.run_inference(collated_inputs, states)
+        if rtc is not None:
+            action_dict = self._run_action_head_rtc(collated_inputs, states, rtc)
+        else:
+            action_dict = self.policy.run_inference(collated_inputs, states)
         t_infer = time.monotonic()
 
         flat_actions = self._reassemble_actions(action_dict)
@@ -675,6 +452,9 @@ class JpegPolicyWrapper(BasePolicy):
             'gpu_infer_ms': (t_infer - t0) * 1000,
             'reassemble_ms': (t_reassemble - t_infer) * 1000,
         }
+        if rtc is not None:
+            info['rtc_overlap'] = rtc[1]['rtc_overlap_steps']
+            info['rtc_frozen'] = rtc[1]['rtc_frozen_steps']
         return flat_actions, info
 
     def _start_backbone_async(self, collated_inputs: dict, states: list, backbone_id: int):
@@ -700,7 +480,7 @@ class JpegPolicyWrapper(BasePolicy):
         self._pending_backbone_states = states
         self._pending_backbone_id = backbone_id
 
-    def _finish_backbone_and_infer(self):
+    def _finish_backbone_and_infer(self, rtc=None):
         """Wait for async backbone, run DiT + decode actions.
 
         Returns (flat_actions, info) like _gpu_infer(), but only runs
@@ -712,10 +492,15 @@ class JpegPolicyWrapper(BasePolicy):
         torch.cuda.current_stream().wait_event(self._pending_backbone_event)
         t_wait = time.monotonic()
 
+        options = None
+        if rtc is not None:
+            self._pending_action_input['action'] = rtc[0]
+            options = rtc[1]
         with torch.inference_mode():
             model_pred = model.action_head.get_action(
                 self._pending_backbone_output,
                 self._pending_action_input,
+                options,
             )
 
         normalized_action = model_pred["action_pred"].float()
@@ -750,6 +535,9 @@ class JpegPolicyWrapper(BasePolicy):
             'reassemble_ms': (t_reassemble - t_decode) * 1000,
             'backbone_hit': True,
         }
+        if rtc is not None:
+            info['rtc_overlap'] = rtc[1]['rtc_overlap_steps']
+            info['rtc_frozen'] = rtc[1]['rtc_frozen_steps']
         return flat_actions, info
 
     def _prefetch_vla(self, observation: dict[str, Any]):
@@ -785,7 +573,7 @@ class JpegPolicyWrapper(BasePolicy):
 
         # Debug: trace prefetch state (first 5 requests)
         if self._request_count < 5:
-            logging.info(
+            log.debug(
                 f'[prefetch-debug] req={self._request_count} '
                 f'options_type={type(options).__name__} '
                 f'has_prefetch_obs={prefetch_obs is not None} '
@@ -807,7 +595,7 @@ class JpegPolicyWrapper(BasePolicy):
                 vla_prep_ms = cached['vla_prep_ms']
                 prefetch_hit = True
             except Exception as e:
-                logging.warning(f'[prefetch-debug] prefetch future failed: {e}')
+                log.warning(f'[prefetch-debug] prefetch future failed: {e}')
                 prefetch_hit = False
         # Discard stale prefetch
         if not prefetch_hit:
@@ -832,8 +620,7 @@ class JpegPolicyWrapper(BasePolicy):
                     f"r_arm=({state[13]:.3f},{state[14]:.3f},{state[15]:.3f},{state[16]:.3f},{state[17]:.3f}) "
                     f"r_grip={state[18]:.3f} back={state[6]:.3f} fwd={state[0]:.3f}"
                 )
-                logging.info(msg)
-                print(msg, flush=True)
+                log.debug(msg)
 
         # Kick off VLA prefetch for next frame before GPU inference
         if prefetch_obs is not None and prefetch_id is not None:
@@ -842,8 +629,8 @@ class JpegPolicyWrapper(BasePolicy):
             )
             self._prefetch_id = prefetch_id
 
-        # Set RTC context before inference (if prev_actions provided)
-        self._set_rtc_context(observation)
+        # RTC seed from the client's committed prefix (None when not sent)
+        rtc = self._build_rtc(observation, states)
 
         # Check for backbone cache hit (backbone was started async on previous request)
         backbone_hit = False
@@ -852,7 +639,7 @@ class JpegPolicyWrapper(BasePolicy):
                 and self._pending_backbone_id == use_prefetch_id
                 and prefetch_hit):
             # Backbone was pre-computed for this frame — run only DiT + decode
-            flat_actions, gpu_info = self._finish_backbone_and_infer()
+            flat_actions, gpu_info = self._finish_backbone_and_infer(rtc=rtc)
             backbone_hit = True
         else:
             # Discard stale backbone cache
@@ -862,10 +649,7 @@ class JpegPolicyWrapper(BasePolicy):
             self._pending_backbone_states = None
             self._pending_backbone_id = None
             # Full GPU inference (overlaps with VLA prefetch thread)
-            flat_actions, gpu_info = self._gpu_infer(collated_inputs, states)
-
-        # Clear RTC context after inference
-        self._clear_rtc_context()
+            flat_actions, gpu_info = self._gpu_infer(collated_inputs, states, rtc=rtc)
 
         t_infer = time.monotonic()
 
@@ -885,7 +669,7 @@ class JpegPolicyWrapper(BasePolicy):
                     # Don't clear prefetch_future — next request still needs it
                     # for the prefetch_hit check (.result() is idempotent)
             except Exception as e:
-                logging.warning(f'[backbone-pipeline] failed to start async backbone: {e}')
+                log.warning(f'[backbone-pipeline] failed to start async backbone: {e}')
 
         t_backbone_start = time.monotonic()
 
@@ -919,8 +703,7 @@ class JpegPolicyWrapper(BasePolicy):
                     f"r_arm=({a[13]:.3f},{a[14]:.3f},{a[15]:.3f},{a[16]:.3f},{a[17]:.3f}) "
                     f"r_grip={a[18]:.3f} back={a[6]:.3f} fwd={a[0]:.3f}"
                 )
-                logging.info(msg)
-                print(msg, flush=True)
+                log.debug(msg)
             t = server_timing
             pf = 'HIT' if prefetch_hit else 'MISS'
             bb = 'HIT' if backbone_hit else 'MISS'
@@ -932,8 +715,7 @@ class JpegPolicyWrapper(BasePolicy):
             )
             if backbone_hit:
                 msg += f" bwait={t['backbone_wait_ms']:.1f}ms dit={t['dit_ms']:.1f}ms"
-            logging.info(msg)
-            print(msg, flush=True)
+            log.debug(msg)
 
         self._request_count += 1
 
@@ -956,7 +738,7 @@ class JpegPolicyWrapper(BasePolicy):
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description='GR00T N1.6 Inference Server',
+        description='GR00T N1.7 Inference Server',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 modes:
@@ -988,8 +770,15 @@ examples:
                         help='Actions per replay step (default: %(default)s)')
     parser.add_argument('--denoising-steps', type=int, default=0,
                         help='Override denoising steps (0=model default)')
-    parser.add_argument('--trt-engine-path', default='',
-                        help='Path to TensorRT engine file (.trt) for DiT. Enables TRT mode.')
+    parser.add_argument('--trt-engine-dir', default='',
+                        help='Isaac-GR00T full-pipeline TRT engines/ dir (ViT+LLM+fused action '
+                             'head, RTC-capable). Enables TRT mode; run from ~/Isaac-GR00T/.venv.')
+    parser.add_argument('--gpu-image-preprocessing', action=argparse.BooleanOptionalAction,
+                        default=True,
+                        help='Run the VLM image processor (resize/normalize/patchify) on the GPU '
+                             '(default: on; ~10 ms less CPU work per request)')
+    parser.add_argument('--no-backbone-pipeline', action='store_true',
+                        help='Disable overlapping the next backbone on a second CUDA stream')
     parser.add_argument('--compile-backbone', action='store_true',
                         help='Apply torch.compile to backbone for kernel fusion (~10%% speedup)')
     parser.add_argument('--compile-backbone-mode', default='default',
@@ -1000,15 +789,23 @@ examples:
     parser.add_argument('--torch-compile', action='store_true',
                         help='Apply torch.compile to DiT (PyTorch mode only)')
     parser.add_argument('--verbose', '-v', action='store_true',
-                        help='Verbose logging')
+                        help='Verbose: library INFO logs, warnings and per-request diagnostics')
     parser.add_argument('--async-pull-port', type=int, default=5556,
                         help='PULL socket port for async observations (default: %(default)s)')
     parser.add_argument('--async-push-port', type=int, default=5557,
                         help='PUSH socket port for async action results (default: %(default)s)')
     parser.add_argument('--rtc', action='store_true',
-                        help='Enable RTC (Real-Time Chunking) freeze+inpaint denoising')
-    parser.add_argument('--rtc-freeze-steps', type=int, default=4,
-                        help='Number of leading actions to freeze in RTC (default: %(default)s)')
+                        help='Enable Real-Time Chunking: seed each chunk with the actions the '
+                             'client has already committed (N1.7 native inpainting). '
+                             'Works with 2 or 4 denoising steps on N1.7.')
+    parser.add_argument('--rtc-frozen-steps', '--rtc-freeze-steps', type=int, default=-1,
+                        dest='rtc_frozen_steps',
+                        help='Override the frozen step count sent by the client '
+                             '(default: as sent = latency_skip [+1 with blending])')
+    parser.add_argument('--rtc-overlap-steps', type=int, default=0,
+                        help='Cap the overlap (prefix length) sent by the client (default: as sent)')
+    parser.add_argument('--rtc-ramp-rate', type=float, default=3.0,
+                        help='Exponential ramp rate from frozen to free steps (default: %(default)s)')
 
     return parser.parse_args()
 
@@ -1017,16 +814,16 @@ def main():
     args = parse_args()
 
     # Setup logging
-    log_level = logging.DEBUG if args.verbose else logging.INFO
     logging.basicConfig(
-        level=log_level,
+        level=logging.INFO if args.verbose else logging.WARNING,
         format='%(asctime)s [%(levelname)s] %(name)s: %(message)s',
         datefmt='%Y-%m-%d %H:%M:%S',
     )
     for name in ('matplotlib', 'PIL', 'httpcore', 'httpx', 'urllib3', 'asyncio'):
         logging.getLogger(name).setLevel(logging.WARNING)
 
-    logger = logging.getLogger('groot_server')
+    logger = log
+    logger.setLevel(logging.DEBUG if args.verbose else logging.INFO)
 
     # Parse embodiment tag
     try:
@@ -1068,53 +865,26 @@ def main():
 
         device_idx = int(args.device.split(':')[-1]) if ':' in args.device else 0
 
-        if args.trt_engine_path and torch.cuda.is_available():
-            # TRT-first loading order: load TRT engine while GPU is empty to avoid
-            # memory fragmentation on Jetson unified memory.
-            logger.info('TensorRT mode: loading TRT engine first while GPU is empty...')
-
-            trt_dit = TensorRTDiTWrapper(args.trt_engine_path, device=device_idx)
-            gc.collect()
-            torch.cuda.empty_cache()
-            mem_used = torch.cuda.memory_allocated() / 1024**3
-            logger.info(f'GPU memory after TRT engine load: {mem_used:.2f} GB')
-
-            # N1.7 Gr00tPolicy has no skip_dit; DiT weights load here and are
-            # freed by replace_dit_with_tensorrt() below.
-            logger.info(f'Loading Gr00tPolicy from {checkpoint}...')
+        logger.info(f'Loading Gr00tPolicy from {checkpoint}...')
+        with quiet_stdout():
             policy = Gr00tPolicy(
                 embodiment_tag=embodiment_tag,
                 model_path=str(checkpoint),
                 device=args.device,
                 strict=False,
+                gpu_image_preprocessing=args.gpu_image_preprocessing,
             )
+        if args.gpu_image_preprocessing:
+            logger.debug('VLM image preprocessing on GPU')
+        if args.trt_engine_dir:
+            logger.info(f'TensorRT mode: loading full-pipeline engines from {args.trt_engine_dir}')
+            load_trt_pipeline(policy, args.trt_engine_dir)
             gc.collect()
             torch.cuda.empty_cache()
-            mem_used = torch.cuda.memory_allocated() / 1024**3
-            logger.info(f'GPU memory after PyTorch model load: {mem_used:.2f} GB')
-
-            # Wire up pre-loaded TRT engine
-            replace_dit_with_tensorrt(
-                policy, args.trt_engine_path, device=device_idx,
-                preloaded_trt=trt_dit,
-            )
-            gc.collect()
-            torch.cuda.empty_cache()
-            mem_used = torch.cuda.memory_allocated() / 1024**3
-            mem_reserved = torch.cuda.memory_reserved() / 1024**3
-            logger.info(
-                f'GPU memory after TRT wiring: allocated={mem_used:.2f} GB, '
-                f'reserved={mem_reserved:.2f} GB'
-            )
-        else:
-            # PyTorch-only mode (no TRT)
-            logger.info(f'Loading Gr00tPolicy from {checkpoint}...')
-            policy = Gr00tPolicy(
-                embodiment_tag=embodiment_tag,
-                model_path=str(checkpoint),
-                device=args.device,
-                strict=False,
-            )
+            logger.debug(
+                f'GPU memory after TRT wiring: '
+                f'allocated={torch.cuda.memory_allocated() / 1024**3:.2f} GB, '
+                f'reserved={torch.cuda.memory_reserved() / 1024**3:.2f} GB')
 
         # Get language key from loaded policy
         language_key = policy.modality_configs['language'].modality_keys[0]
@@ -1126,7 +896,9 @@ def main():
             logger.info(f'Denoising steps: {model_denoise} -> {args.denoising_steps}')
 
         # torch.compile on backbone for kernel fusion
-        if args.compile_backbone:
+        if args.compile_backbone and args.trt_engine_dir:
+            logger.warning('--compile-backbone ignored: backbone runs in TensorRT')
+        elif args.compile_backbone:
             logger.info(
                 f'Compiling backbone with torch.compile(mode={args.compile_backbone_mode!r})...'
             )
@@ -1147,7 +919,7 @@ def main():
             logger.info('Action head compiled (will warmup on first inference)')
 
         # Apply torch.compile to DiT (PyTorch mode only, not with TRT)
-        if args.torch_compile and not args.trt_engine_path:
+        if args.torch_compile and not args.trt_engine_dir:
             logger.info('Applying torch.compile to DiT (first inference will be slow)...')
             policy.model.action_head.model.forward = torch.compile(
                 policy.model.action_head.model.forward, mode="max-autotune"
@@ -1159,7 +931,7 @@ def main():
             # Cap PyTorch's CUDA cache at 60% of total memory to leave headroom for
             # TensorRT internal buffers, numpy, OS, and other allocations on unified memory
             torch.cuda.set_per_process_memory_fraction(0.8)
-            logger.info('CUDA optimizations: cudnn.benchmark=True, memory cap=80%')
+            logger.debug('CUDA optimizations: cudnn.benchmark=True, memory cap=80%')
 
         logger.info(f'Model loaded (embodiment={embodiment_tag.value}, '
                      f'language_key={language_key})')
@@ -1170,13 +942,15 @@ def main():
     # Wrap with JPEG translation layer
     wrapped = JpegPolicyWrapper(
         policy, language_key=language_key,
-        rtc_enabled=args.rtc, rtc_freeze_steps=args.rtc_freeze_steps,
+        rtc_enabled=args.rtc, rtc_frozen_steps=args.rtc_frozen_steps,
+        rtc_overlap_steps=args.rtc_overlap_steps, rtc_ramp_rate=args.rtc_ramp_rate,
+        backbone_pipeline=not args.no_backbone_pipeline,
     )
 
     # Warmup inference to trigger torch.compile and other first-call overhead
     if not args.dataset_path:
         import time
-        logger.info('Running warmup inference (triggers torch.compile if enabled)...')
+        logger.debug('Running warmup inference (triggers torch.compile if enabled)...')
         black_img = np.zeros((256, 352, 3), dtype=np.uint8)  # IMAGE_HEIGHT x IMAGE_WIDTH
         _, jpeg_bytes = cv2.imencode('.jpg', black_img, [cv2.IMWRITE_JPEG_QUALITY, 95])
         jpeg_bytes = jpeg_bytes.tobytes()
@@ -1191,17 +965,28 @@ def main():
         t0 = time.monotonic()
         for i in range(3):
             wrapped._get_action(warmup_obs)
-            logger.info(f'Warmup {i+1}/3 done ({time.monotonic() - t0:.1f}s elapsed)')
+            logger.debug(f'Warmup {i+1}/3 done ({time.monotonic() - t0:.1f}s elapsed)')
         elapsed = time.monotonic() - t0
         logger.info(f'Warmup complete in {elapsed:.1f}s')
 
     # Create server using NVIDIA's PolicyServer (sets up REQ/REP socket + endpoints)
-    logger.info(f'Starting PolicyServer on {args.host}:{args.port}')
-    server = PolicyServer(
-        policy=wrapped,
-        host=args.host,
-        port=args.port,
-    )
+    logger.debug(f'Starting PolicyServer on {args.host}:{args.port}')
+    with quiet_stdout():
+        server = PolicyServer(
+            policy=wrapped,
+            host=args.host,
+            port=args.port,
+        )
+
+    # What is loaded, for the client: corrections recorded during a run are
+    # tagged with the checkpoint that was driving (policy_ckpt).
+    server_info = {
+        'checkpoint': str(args.checkpoint or ''),
+        'policy_ckpt': Path(args.checkpoint).name if args.checkpoint else '',
+        'trt_engine_dir': str(args.trt_engine_dir or ''),
+        'denoising_steps': int(args.denoising_steps),
+    }
+    server.register_endpoint('info', lambda: server_info, requires_input=False)
 
     server.socket.setsockopt(zmq.RCVTIMEO, 1000)  # 1s timeout for clean shutdown
     running = True
@@ -1224,7 +1009,7 @@ def main():
     pull_bind = f'tcp://{args.host}:{args.async_pull_port}'
     pull_socket.bind(pull_bind)
     pull_socket.setsockopt(zmq.RCVHWM, 1)  # single-slot — drop stale observations
-    logger.info(f'Async PULL socket bound: {pull_bind}')
+    logger.debug(f'Async PULL socket bound: {pull_bind}')
 
     # PUSH socket: send action results to client
     push_socket = async_ctx.socket(zmq.PUSH)
@@ -1232,7 +1017,7 @@ def main():
     push_socket.bind(push_bind)
     push_socket.setsockopt(zmq.SNDHWM, 1)
     push_socket.setsockopt(zmq.LINGER, 0)
-    logger.info(f'Async PUSH socket bound: {push_bind}')
+    logger.debug(f'Async PUSH socket bound: {push_bind}')
 
     # Single-slot buffer for model-ready inputs (IO thread → GPU thread)
     class SingleSlotBuffer:
@@ -1265,7 +1050,7 @@ def main():
         nonlocal async_request_count
         poller = zmq.Poller()
         poller.register(pull_socket, zmq.POLLIN)
-        logger.info('Async IO thread started')
+        logger.debug('Async IO thread started')
 
         while running:
             events = dict(poller.poll(timeout=500))
@@ -1286,16 +1071,18 @@ def main():
 
                 # CPU-bound: VLA processor (resize/crop/normalize, tokenize, collate, dtype)
                 collated_inputs, states = wrapped._vla_prepare(native_obs)
+                # RTC seed from the client's committed prefix (CPU normalize + small H2D)
+                rtc = wrapped._build_rtc(observation, states)
                 t_vla = time.monotonic()
 
                 preprocess_ms = (t_preprocess - t0) * 1000
                 vla_prep_ms = (t_vla - t_preprocess) * 1000
 
-                preprocess_buffer.put((obs_id, collated_inputs, states, preprocess_ms, vla_prep_ms))
+                preprocess_buffer.put((obs_id, collated_inputs, states, preprocess_ms, vla_prep_ms, rtc))
                 async_request_count += 1
 
                 if async_request_count % 10 == 0:
-                    logger.info(
+                    logger.debug(
                         f'[async-io] obs_id={obs_id} '
                         f'preprocess={preprocess_ms:.1f}ms vla={vla_prep_ms:.1f}ms'
                     )
@@ -1306,21 +1093,21 @@ def main():
                 import traceback
                 traceback.print_exc()
 
-        logger.info('Async IO thread stopped')
+        logger.debug('Async IO thread stopped')
 
     # GPU thread: grab model-ready inputs → GPU inference only → push result
     def async_gpu_thread():
-        logger.info('Async GPU thread started')
+        logger.debug('Async GPU thread started')
 
         while running:
             item = preprocess_buffer.get(timeout=0.5)
             if item is None:
                 continue
 
-            obs_id, collated_inputs, states, preprocess_ms, vla_prep_ms = item
+            obs_id, collated_inputs, states, preprocess_ms, vla_prep_ms, rtc = item
 
             try:
-                flat_actions, info = wrapped._gpu_infer(collated_inputs, states)
+                flat_actions, info = wrapped._gpu_infer(collated_inputs, states, rtc=rtc)
 
                 gpu_infer_ms = info.get('gpu_infer_ms', 0.0)
                 reassemble_ms = info.get('reassemble_ms', 0.0)
@@ -1343,7 +1130,7 @@ def main():
                 push_socket.send(MsgSerializer.to_bytes(result))
 
                 if async_request_count % 10 == 0:
-                    logger.info(
+                    logger.debug(
                         f'[async-gpu] obs_id={obs_id} '
                         f'gpu={gpu_infer_ms:.1f}ms vla={vla_prep_ms:.1f}ms '
                         f'prep={preprocess_ms:.1f}ms'
@@ -1353,7 +1140,7 @@ def main():
                 import traceback
                 traceback.print_exc()
 
-        logger.info('Async GPU thread stopped')
+        logger.debug('Async GPU thread stopped')
 
     # Start async threads
     io_t = threading.Thread(target=async_io_thread, name='async_io', daemon=True)

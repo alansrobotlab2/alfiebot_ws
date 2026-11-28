@@ -104,7 +104,16 @@ class ZMQAsyncClient:
         return sum(self._latency_history) / len(self._latency_history)
 
     def connect(self) -> bool:
-        """Connect PUSH and PULL sockets and start receiver thread."""
+        """Connect PUSH and PULL sockets and start receiver thread.
+
+        Safe to call again (every activation does): the previous receiver
+        thread is stopped and its sockets closed first. Replacing them while
+        that thread was still polling crashed the client with SIGSEGV on the
+        second activation (2026-11-13).
+        """
+        self._teardown_sockets()
+        with self._result_lock:
+            self._latest_result = None
         try:
             if self._context is None:
                 self._context = zmq.Context()
@@ -144,14 +153,24 @@ class ZMQAsyncClient:
             self._connected = False
             return False
 
-    def close(self):
-        """Stop receiver thread and close all sockets."""
+    def _teardown_sockets(self):
+        """Stop the receiver thread, then close both sockets (context kept)."""
         self._running = False
         self._connected = False
 
-        if self._receiver_thread is not None and self._receiver_thread.is_alive():
-            self._receiver_thread.join(timeout=2.0)
-            self._receiver_thread = None
+        thread = self._receiver_thread
+        if thread is not None and thread.is_alive() \
+                and thread is not threading.current_thread():
+            # The receiver polls in 100 ms slices, so this returns quickly
+            thread.join(timeout=2.0)
+            if thread.is_alive():
+                # Never close a socket another thread is still blocked on
+                self._log('Async receiver did not stop; keeping its sockets open')
+                self._receiver_thread = None
+                self._push_socket = None
+                self._pull_socket = None
+                return
+        self._receiver_thread = None
 
         if self._push_socket is not None:
             self._push_socket.close(linger=0)
@@ -160,6 +179,10 @@ class ZMQAsyncClient:
         if self._pull_socket is not None:
             self._pull_socket.close(linger=0)
             self._pull_socket = None
+
+    def close(self):
+        """Stop receiver thread and close all sockets."""
+        self._teardown_sockets()
 
         if self._context is not None:
             self._context.term()
@@ -170,6 +193,8 @@ class ZMQAsyncClient:
         images: dict[str, bytes],
         state: np.ndarray,
         language: str,
+        prev_actions: Optional[np.ndarray] = None,
+        rtc_frozen_steps: Optional[int] = None,
     ) -> int:
         """Push observation to server (non-blocking).
 
@@ -177,6 +202,10 @@ class ZMQAsyncClient:
             images: Dictionary mapping camera names to JPEG bytes.
             state: State vector (22D).
             language: Task description string.
+            prev_actions: Optional (K, 22) RTC prefix: actions already committed
+                for the K frames after this observation (see core/rtc_prefix.py).
+            rtc_frozen_steps: How many of those the robot executes before the
+                new chunk can arrive.
 
         Returns:
             obs_id assigned to this observation, or -1 on failure.
@@ -194,6 +223,11 @@ class ZMQAsyncClient:
             'state': state.tolist() if isinstance(state, np.ndarray) else state,
             'language': language,
         }
+        if prev_actions is not None:
+            observation['prev_actions'] = (
+                prev_actions.tolist() if isinstance(prev_actions, np.ndarray) else prev_actions)
+            if rtc_frozen_steps is not None:
+                observation['rtc_frozen_steps'] = int(rtc_frozen_steps)
 
         try:
             packed = msg_to_bytes({
@@ -248,9 +282,15 @@ class ZMQAsyncClient:
 
     def _receiver_loop(self):
         """Background thread: poll PULL socket, store latest result."""
+        sock = self._pull_socket   # this thread's socket; never re-read
         while self._running:
             try:
-                packed = self._pull_socket.recv()
+                # Short poll, not a blocking recv on RCVTIMEO (inference_timeout_ms,
+                # 5 s): connect() joins this thread, and a long recv stalled the
+                # activate callback, and with it the client's status, for seconds.
+                if not sock.poll(100):
+                    continue
+                packed = sock.recv(zmq.NOBLOCK)
                 response = msg_from_bytes(packed)
                 now = time.monotonic()
 

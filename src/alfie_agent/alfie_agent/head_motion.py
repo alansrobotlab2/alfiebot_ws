@@ -32,6 +32,11 @@ DIRECTIONS = {
 
 GESTURES = ("nod", "shake", "tilt", "look_around")
 
+# Room sweep (learn_room / identify_room): stops every 45 deg, which the wide
+# eye's 104 deg FOV overlaps by more than half, at a level gaze.
+SWEEP_STEP_DEG = 45.0
+SWEEP_PITCH = 0.0
+
 
 def _clamp(v, lo_hi):
     return max(lo_hi[0], min(lo_hi[1], v))
@@ -103,6 +108,17 @@ def gesture_plan(name, cur):
         raise ValueError(f"unknown gesture: {name}")
     frames = [(t, *clamp_pose(fy, fp, fr), s) for t, fy, fp, fr in seq]
     return frames, end
+
+
+def room_sweep_yaws(step_deg=SWEEP_STEP_DEG):
+    """Servo yaw stops (rad) of a full room sweep: 0 out to -180, then back
+    through 0 (not stopping again) out to +180, the order the head's travel
+    allows without winding past its limits. Clamped to YAW_LIMITS, so the
+    +/-180 stops sit at +/-3.14."""
+    n = int(round(180.0 / step_deg))
+    out = [-math.radians(i * step_deg) for i in range(n + 1)]
+    out += [math.radians(i * step_deg) for i in range(1, n + 1)]
+    return [_clamp(y, YAW_LIMITS) for y in out]
 
 
 def frame_at(frames, t):

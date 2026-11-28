@@ -10,13 +10,25 @@ never spins.
   * **Head** — plays head_motion plans on ``cmd/head/agent`` (HeadCmd), the
     mux source reserved for the agent (priority 30: above idle, below GR00T, VR
     and tools). Republished at 20 Hz while a plan lasts; when it ends the agent
-    goes quiet and the idle behavior takes the head back.
+    goes quiet and the idle behavior takes the head back. ``sweep_head`` steps
+    a plan through a list of stops (the room tools' look-around), waiting at
+    each until the head reports it has settled.
   * **Telemetry** — latest ``robotlowstate`` (servos, back), ``low/headstate``
     and ``low/jetsonstate`` for ``robot_status``.
   * **GR00T** — drives the groot_client's existing control topics:
     ``groot_client/task_description`` (String) then ``groot_client/activate``
-    (Bool), and reads ``groot_client/status``. A run is capped at
-    ``task_max_s``; ``stop_all`` (the hard-wired stop path) deactivates it.
+    (Bool), and reads ``groot_client/status``. ``stop_all`` (the hard-wired
+    stop path) deactivates it.
+  * **Skills** — ``run_skill(plan)`` runs a plan built by ``skills.resolve``
+    from the task registry (alfie_gr00t config/tasks.yaml) on a worker thread:
+    start pose, then ``rounds`` x the plan's steps. Each step is one trained
+    GR00T task and ends on the client's ``task_done`` (it holds pose once the
+    task's done condition is met); the next step is a task-text switch with
+    the client left ACTIVE, because deactivating disables the servos and would
+    drop whatever is held. The demos chain the same way (a pick ends at the
+    trash start pose and a trash at the pick start pose). ``stop_all`` cancels
+    it at once: the worker only publishes under ``_lock`` after checking the
+    cancel flag.
   * **Timers** — ``timer`` tool countdowns; ``announce(text)`` speaks when one
     fires.
 """
@@ -29,22 +41,38 @@ from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
                        ReliabilityPolicy)
 from std_msgs.msg import Bool, String
 
-from alfie_msgs.msg import HeadCmd, HeadState, JetsonState, RobotLowState, ServoCmd
+from alfie_msgs.msg import (ArmCmd, BackCmd, HeadCmd, HeadState, JetsonState,
+                            RobotLowState, ServoCmd)
 
 from alfie_agent import head_motion as hm
+from alfie_gr00t import task_registry
 
 HEAD_HZ = 20.0
 STATE_STALE_S = 3.0
 
+# Room sweep: a stop counts as reached once the head holds within these for
+# SWEEP_HOLD_S (rad; pitch is looser, it sags a little under gravity).
+SWEEP_YAW_TOL, SWEEP_PITCH_TOL, SWEEP_HOLD_S = 0.05, 0.1, 0.15
+
+BACK_TOL = 0.02
+BACK_VEL, BACK_ACCEL = 0.2, 0.1   # as the client / VR teleop; start poses come
+#                                   from the task registry (22D order below)
+POSE_TOL = 0.05
+# A client that was just activated may be busy connecting; don't call it gone
+# before this (its status is 1 Hz and activation can block it).
+ACTIVATE_GRACE_S = 10.0
+# (speed rad/s, accel rad/s^2, torque raw), as ab_trial.py
+ARM_CFG, GRIP_CFG, HEAD_CFG = (0.8, 3.0, 1000.0), (2.0, 8.0, 200.0), (1.0, 3.0, 500.0)
+
 
 class Body:
-    def __init__(self, node, *, announce, estopped, task_max_s=120.0,
-                 head_enabled=True):
+    def __init__(self, node, *, announce, estopped, head_enabled=True,
+                 pose_timeout_s=10.0):
         """``announce(text)`` speaks outside a turn; ``estopped()`` -> bool|None."""
         self.node = node
         self._announce = announce
         self._estopped = estopped
-        self.task_max_s = float(task_max_s)
+        self.pose_timeout_s = float(pose_timeout_s)
         self.head_enabled = head_enabled
         self._lock = threading.Lock()
 
@@ -70,8 +98,24 @@ class Body:
         self.activate_pub = node.create_publisher(Bool, 'groot_client/activate', ctl_qos)
         node.create_subscription(String, 'groot_client/status', self._on_groot, ctl_qos)
         self._groot = None            # (monotonic, status dict)
-        self._task = None             # {"description", "t0"} while the agent runs one
+        self._task = None             # the running skill (see run_skill), else None
+        self._last = None             # (monotonic, name, outcome) of the last one that ended
         node.create_timer(1.0, self._task_tick)
+        # VR operator took over a run (alfie_teleop_vr, latched): the client
+        # already stopped itself; cancel the task so a mission doesn't drive
+        # the start pose or activate the next stage under the operator.
+        node.create_subscription(
+            String, 'groot/takeover', self._on_takeover,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                       history=HistoryPolicy.KEEP_LAST,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        # Start pose for a skill, through GR00T's own mux inputs (as ab_trial.py)
+        self.pose_pubs = [
+            node.create_publisher(ArmCmd, 'cmd/left_arm/groot', state_qos),
+            node.create_publisher(ArmCmd, 'cmd/right_arm/groot', state_qos),
+            node.create_publisher(HeadCmd, 'cmd/head/groot', state_qos),
+            node.create_publisher(BackCmd, 'cmd/back/groot', state_qos),
+        ]
 
         # --- timers ---
         self._timers = {}             # label -> monotonic deadline
@@ -139,10 +183,99 @@ class Body:
         self._start_plan(frames, end, name)
         return {"ok": True, "gesture": name}
 
-    def _start_plan(self, frames, end, label):
+    def _start_plan(self, frames, end, label, quiet=False):
+        plan = (time.monotonic(), frames, end, label)
         with self._lock:
-            self._plan = (time.monotonic(), frames, end, label)
-        self.node.get_logger().info(f'head: {label} ({end:.1f}s)')
+            self._plan = plan
+        if not quiet:
+            self.node.get_logger().info(f'head: {label} ({end:.1f}s)')
+        return plan
+
+    def _plan_is(self, plan):
+        with self._lock:
+            return self._plan is plan
+
+    def _wait_head(self, plan, yaw, pitch, timeout_s):
+        """Wait for the head to hold (yaw, pitch). True once settled, False on
+        timeout, None if the plan was cancelled (stop word, e-stop, a task)."""
+        deadline = time.monotonic() + timeout_s
+        since = None
+        while True:
+            if not self._plan_is(plan):
+                return None
+            now = time.monotonic()
+            pose = self.head_pose()
+            if (pose is not None and abs(pose[0] - yaw) < SWEEP_YAW_TOL
+                    and abs(pose[1] - pitch) < SWEEP_PITCH_TOL):
+                since = since or now
+                if now - since >= SWEEP_HOLD_S:
+                    return True
+            else:
+                since = None
+            if now > deadline:
+                return False
+            time.sleep(0.02)
+
+    def sweep_head(self, yaws, at_stop, pitch=hm.SWEEP_PITCH, settle_s=0.3,
+                   stop_timeout_s=5.0):
+        """Turn the head through servo ``yaws`` (rad) at ``pitch``, calling
+        ``at_stop(yaw)`` once the head has settled at each stop (plus
+        ``settle_s`` for the camera to catch up). Blocks the caller (a tool
+        thread) for the whole sweep; the 20 Hz head tick does the publishing.
+
+        ``at_stop`` returning False ends the sweep early as a failure, "done"
+        ends it early as a success (``stops`` < ``of``). A stop the head
+        doesn't reach within ``stop_timeout_s`` is still captured and counted
+        in ``unsettled``. The head returns to centre afterwards, unless the
+        sweep was cancelled (stop word, e-stop, a task), when it is left be.
+        """
+        why = self._head_ready()
+        if why:
+            return {"error": f"can't move my head: {why}"}
+        log = self.node.get_logger()
+        log.info(f'head: room sweep, {len(yaws)} stops')
+        done, unsettled, plan, outcome = 0, 0, None, None
+        try:
+            for yaw in yaws:
+                cur = self.head_pose() or [yaw, pitch, 0.0]
+                frames, end = hm.look_plan(cur, (yaw, pitch, 0.0),
+                                           hold_s=stop_timeout_s + settle_s + 10.0)
+                target_yaw, target_pitch = frames[0][1], frames[0][2]
+                plan = self._start_plan(frames, end, "room sweep", quiet=True)
+                reached = self._wait_head(plan, target_yaw, target_pitch, stop_timeout_s)
+                if reached is None:
+                    outcome = "stopped"
+                    break
+                if not reached:
+                    unsettled += 1
+                    log.warn(f'room sweep: head did not settle at '
+                             f'{math.degrees(target_yaw):.0f} deg')
+                time.sleep(settle_s)
+                if not self._plan_is(plan):
+                    outcome = "stopped"
+                    break
+                got = at_stop(target_yaw)
+                if got is False:
+                    outcome = "aborted"
+                    break
+                done += 1
+                if got == "done":           # the caller has what it needs
+                    break
+                if not self._plan_is(plan):   # stopped while that view was taken
+                    outcome = "stopped"
+                    break
+        finally:
+            if plan is not None and self._plan_is(plan):
+                cur = self.head_pose() or [0.0, pitch, 0.0]
+                self._start_plan(*hm.look_plan(cur, (0.0, pitch, 0.0), hold_s=1.0),
+                                 "room sweep: centre", quiet=True)
+        res = {"ok": outcome is None, "stops": done, "of": len(yaws),
+               "unsettled": unsettled}
+        if outcome == "stopped":
+            res["error"] = "the sweep was stopped"
+        elif outcome == "aborted":
+            res["error"] = "the sweep was cut short"
+        return res
 
     def stop_head(self):
         with self._lock:
@@ -218,7 +351,7 @@ class Body:
     def _on_groot(self, msg):
         try:
             data = ast.literal_eval(msg.data)   # groot_client publishes str(dict)
-        except (ValueError, SyntaxError):
+        except (ValueError, SyntaxError, MemoryError, RecursionError):
             return
         if isinstance(data, dict):
             with self._lock:
@@ -228,10 +361,8 @@ class Body:
         with self._lock:
             return self._task is not None
 
-    def task_start(self, description):
-        description = " ".join((description or "").split())
-        if not description:
-            return {"error": "say what the task is, e.g. 'pick up the soda can'"}
+    def _start_refusal(self):
+        """Why a task can't start now, as an error dict, or None."""
         if self._estopped():
             return {"error": "the e-stop is engaged; it has to be cleared first"}
         with self._lock:
@@ -244,36 +375,50 @@ class Body:
             return {"error": f"already doing a task: {running['description']}"}
         if groot.get("state") not in ("IDLE",):
             return {"error": f"the policy client is {groot.get('state')}, not idle"}
-        self.stop_head()
-        self.task_pub.publish(String(data=description))
-        self.activate_pub.publish(Bool(data=True))
-        with self._lock:
-            self._task = {"description": description, "t0": time.monotonic()}
-        self.node.get_logger().warn(f'task started: "{description}"')
-        return {"ok": True, "started": description,
-                "limit_s": round(self.task_max_s)}
+        return None
 
     def task_stop(self, why="stopped"):
         with self._lock:
             task, self._task = self._task, None
+            if task is not None:
+                task["cancel"].set()   # under the lock: the worker publishes nothing after
+                self._last = (time.monotonic(), task["description"], why)
         self.activate_pub.publish(Bool(data=False))
         if task is None:
             return {"ok": True, "result": "no task was running"}
         self.node.get_logger().warn(f'task {why}: "{task["description"]}"')
         return {"ok": True, "result": f"stopped: {task['description']}"}
 
+    def _on_takeover(self, msg):
+        with self._lock:
+            task, self._task = self._task, None
+            if task is not None:
+                task["cancel"].set()
+                self._last = (time.monotonic(), task["description"],
+                              "handed to the VR operator")
+        if task is not None:
+            self.node.get_logger().warn(
+                f'task handed to the VR operator: "{task["description"]}"')
+
     def task_status(self):
         with self._lock:
             groot = self._groot[1] if self._fresh(self._groot) else None
-            task = self._task
+            task, last = self._task, self._last
         if groot is None:
-            return {"state": "policy client not running"}
-        out = {"state": groot.get("state", "unknown").lower(),
-               "active": bool(groot.get("active"))}
+            out = {"state": "policy client not running"}
+        else:
+            out = {"state": groot.get("state", "unknown").lower(),
+                   "active": bool(groot.get("active"))}
         if task is not None:
             out["task"] = task["description"]
             out["elapsed_s"] = round(time.monotonic() - task["t0"])
-            out["limit_s"] = round(self.task_max_s)
+            out["limit_s"] = round(task["limit_s"])
+            out["stage"] = task["stage"]
+            out["rounds_done"] = task["done"]
+            out["rounds"] = task["rounds"]
+        if last is not None:
+            out["last"] = {"task": last[1], "result": last[2],
+                           "ago_s": round(time.monotonic() - last[0])}
         return out
 
     def _task_tick(self):
@@ -281,19 +426,257 @@ class Body:
             task = self._task
         if task is None:
             return
-        if time.monotonic() - task["t0"] > self.task_max_s:
+        limit = task["limit_s"]
+        if time.monotonic() - task["t0"] > limit:
             self.task_stop("timed out")
             self._announce(f"I stopped {task['description']}; it took longer than "
-                           f"{round(self.task_max_s)} seconds.")
+                           f"{round(limit)} seconds.")
         elif self._estopped():
             self.task_stop("e-stopped")
 
+    # --- skills: plans of GR00T tasks ---------------------------------------------
+
+    def run_skill(self, plan):
+        """Start a plan from ``skills.resolve`` on a worker thread.
+
+        ``plan``: {"name", "title", "rounds", "say": {progress, done, failed},
+        "steps": [task-registry entries, each with "pose" (its start pose) and
+        optionally its own "failed" sentence]}.
+        """
+        rounds, steps = int(plan["rounds"]), plan["steps"]
+        if (refusal := self._start_refusal()):
+            return refusal
+        limit_s = rounds * sum(s["max_s"] * s["attempts"] + self.pose_timeout_s
+                               for s in steps) + 30.0
+        task = {"description": plan["title"], "t0": time.monotonic(),
+                "limit_s": limit_s, "cancel": threading.Event(),
+                "stage": "start pose", "rounds": rounds, "done": 0, "plan": plan}
+        with self._lock:
+            if self._task is not None:
+                return {"error": f"already doing a task: {self._task['description']}"}
+            self._task = task
+        self.stop_head()
+        threading.Thread(target=self._mission, args=(task,), name=plan["name"],
+                         daemon=True).start()
+        self.node.get_logger().warn(f'skill {plan["name"]} started: {rounds} round(s) of '
+                                    f'{[s["id"] for s in steps]}')
+        return {"ok": True, "started": plan["title"], "rounds": rounds,
+                "limit_s": round(limit_s)}
+
+    def _live(self, task, pub, msg):
+        """Publish for the mission only while it is still the running task."""
+        with self._lock:
+            if task["cancel"].is_set() or self._task is not task:
+                return False
+            pub.publish(msg)
+        return True
+
+    def _stage(self, task, name):
+        with self._lock:
+            task["stage"] = name
+        self.node.get_logger().warn(f'{task["description"]}: {name}')
+
+    def _state22(self):
+        """The measured joints in the policy's 22D order (base left at 0), or None."""
+        with self._lock:
+            low = self._low_state[1] if self._fresh(self._low_state) else None
+        if low is None:
+            return None
+        s = [0.0] * 22
+        s[6] = float(low.back_state.current_position)
+        s[7:13] = [float(low.servo_state[i].current_location) for i in range(6)]
+        s[13:19] = [float(low.servo_state[i].current_location) for i in range(6, 12)]
+        s[19:22] = [float(low.servo_state[i].current_location) for i in range(12, 15)]
+        return s
+
+    def _accepts_timeout(self, step):
+        """A timed-out step still counts when its accept_on_timeout clauses hold."""
+        clauses, state = step.get("accept_on_timeout"), self._state22()
+        return bool(clauses) and state is not None and \
+            task_registry.check(clauses, task_registry.state_getter(state))
+
+    def _pose_msgs(self, pose):
+        def arm(targets):
+            a = ArmCmd()
+            a.joint_cmd = [self._servo_cfg(t, GRIP_CFG if i == 5 else ARM_CFG)
+                           for i, t in enumerate(targets)]
+            return a
+        head = HeadCmd()
+        head.servos = [self._servo_cfg(t, HEAD_CFG) for t in pose["head"]]
+        head.eye_pwm = [0, 0]
+        back = BackCmd()
+        back.position, back.velocity, back.acceleration = \
+            float(pose["back"]), BACK_VEL, BACK_ACCEL
+        return [arm(pose["left_arm"]), arm(pose["right_arm"]), head, back]
+
+    @staticmethod
+    def _servo_cfg(target, cfg):
+        s = ServoCmd()
+        s.enabled = True
+        s.target_location = float(target)
+        s.target_speed, s.target_acceleration, s.target_torque = (float(v) for v in cfg)
+        return s
+
+    def _hold_pose(self, task, pose, seconds, until_settled):
+        """Publish a start pose at 50 Hz; False if cancelled."""
+        msgs = self._pose_msgs(pose)
+        target = list(pose["left_arm"]) + list(pose["right_arm"]) + list(pose["head"])
+        tol = [0.1 if i in (5, 11) else POSE_TOL for i in range(15)]
+        end = time.monotonic() + seconds
+        settled = None
+        while time.monotonic() < end:
+            for pub, msg in zip(self.pose_pubs, msgs):
+                if not self._live(task, pub, msg):
+                    return False
+            if until_settled:
+                with self._lock:
+                    low = self._low_state[1] if self._fresh(self._low_state) else None
+                if low is not None and all(
+                        abs(low.servo_state[i].current_location - target[i]) < tol[i]
+                        for i in range(15)) and abs(
+                        low.back_state.current_position - pose["back"]) < BACK_TOL:
+                    settled = settled or time.monotonic()
+                    if time.monotonic() - settled > 0.3:
+                        return True
+                else:
+                    settled = None
+            task["cancel"].wait(0.02)
+        return not task["cancel"].is_set()
+
+    def _pose_reset(self, task, pose):
+        """Deactivate the client and move back, arms and head to a start pose
+        (the back too: a stopped client used to drop it to 0)."""
+        self._stage(task, "start pose")
+        if not self._live(task, self.activate_pub, Bool(data=False)):
+            return False
+        task["cancel"].wait(0.3)
+        return self._hold_pose(task, pose, self.pose_timeout_s, until_settled=True)
+
+    def _run_stage(self, task, step, activate):
+        """Run one GR00T task until the client reports it done.
+
+        Returns "done", "timeout", "cancelled", or a failure reason."""
+        text, limit_s = step["text"], step["max_s"]
+        t0 = time.monotonic()
+        if not self._live(task, self.task_pub, String(data=text)):
+            return "cancelled"
+        if activate:
+            if not self._live(task, self.activate_pub, Bool(data=True)):
+                return "cancelled"
+            # Keep holding the start pose until the client publishes its own
+            if not self._hold_pose(task, step["pose"], 0.3, until_settled=False):
+                return "cancelled"
+        while True:
+            if task["cancel"].wait(0.1):
+                return "cancelled"
+            if self._estopped():
+                return "the e-stop engaged"
+            el = time.monotonic() - t0
+            with self._lock:
+                entry = self._groot if self._fresh(self._groot) else None
+            grace = ACTIVATE_GRACE_S if activate else STATE_STALE_S
+            if entry is None:
+                if el > grace:
+                    return "the policy client stopped reporting"
+            else:
+                recv, g = entry
+                state = g.get("state")
+                if el > grace and state != "ACTIVE":
+                    return f"the policy client went {str(state).lower()}"
+                # Only a status sent after the switch counts (it is published at 1 Hz)
+                if (el > 2.0 and recv > t0 + 1.5 and state == "ACTIVE"
+                        and g.get("task") == text and g.get("task_done")):
+                    return "done"
+            if el > limit_s:
+                return "timeout"
+
+    def _mission(self, task):
+        try:
+            msg = self._run_plan(task)
+        except Exception as e:   # noqa: BLE001 - never leave the client running
+            self.node.get_logger().error(f'{task["description"]} crashed: {e!r}')
+            msg = "Something went wrong, so I stopped."
+        if msg is None:          # cancelled: task_stop already deactivated
+            return
+        with self._lock:
+            if self._task is not task or task["cancel"].is_set():
+                return
+            task["cancel"].set()
+            self._task = None
+            self._last = (time.monotonic(), task["description"], msg)
+            self.activate_pub.publish(Bool(data=False))
+        self.node.get_logger().warn(f'{task["description"]} ended: {msg}')
+        self._announce(msg)
+
+    def _run_plan(self, task):
+        """The sequence; returns what to announce, or None if cancelled."""
+        log = self.node.get_logger()
+        plan = task["plan"]
+        rounds, steps, say = task["rounds"], plan["steps"], plan.get("say") or {}
+
+        def spoken(template, step=None, rnd=0):
+            return template.format(count=task["done"], round=rnd, rounds=rounds,
+                                   step=(step or {}).get("id", "").replace("_", " "))
+
+        if not self._pose_reset(task, steps[0]["pose"]):
+            return None
+        active = False
+        for rnd in range(1, rounds + 1):
+            for i, step in enumerate(steps):
+                last_step = rnd == rounds and i == len(steps) - 1
+                for attempt in range(1, step["attempts"] + 1):
+                    self._stage(task, f"round {rnd} of {rounds}: {step['id']} "
+                                      f"(attempt {attempt})")
+                    res = self._run_stage(task, step, activate=not active)
+                    active = True
+                    if res == "cancelled":
+                        return None
+                    if res == "done":
+                        break
+                    if res != "timeout":
+                        return f"I stopped {task['description']}: {res}."
+                    if self._accepts_timeout(step):
+                        log.warn(f"{step['id']} timed out but its accept_on_timeout "
+                                 "condition holds; counting it")
+                        if not step["holds_object"]:
+                            # Nothing in hand: safe to start the next step fresh
+                            if not last_step:
+                                nxt = steps[(i + 1) % len(steps)]
+                                if not self._pose_reset(task, nxt["pose"]):
+                                    return None
+                            active = False
+                        break
+                    if attempt == step["attempts"]:
+                        return spoken(step.get("failed") or say.get("failed")
+                                      or "I couldn't finish {step}, so I stopped.",
+                                      step, rnd)
+                    log.warn(f"{step['id']} timed out; resetting and retrying")
+                    if not self._pose_reset(task, step["pose"]):
+                        return None
+                    active = False
+            with self._lock:
+                task["done"] += 1
+            if rnd < rounds and say.get("progress"):
+                self._announce(spoken(say["progress"], rnd=rnd))
+        return spoken(say.get("done") or "Done.", rnd=rounds)
+
+    def groot_active(self):
+        """The policy client is running, whoever started it."""
+        with self._lock:
+            groot = self._groot[1] if self._fresh(self._groot) else None
+        return bool(groot) and (bool(groot.get("active"))
+                                or groot.get("state") in ("ACTIVE", "CONNECTING"))
+
     def stop_all(self):
-        """The hard-wired stop path: stop the task and any head motion. No LLM."""
+        """The hard-wired stop path: stop the task, any GR00T run and any head
+        motion. No LLM."""
         stopped = []
         if self.task_running():
             self.task_stop("stopped by voice")
             stopped.append("task")
+        elif self.groot_active():
+            self.activate_pub.publish(Bool(data=False))
+            stopped.append("policy")
         if self.stop_head():
             stopped.append("head")
         return stopped

@@ -1,29 +1,46 @@
 #!/usr/bin/env python3
 """
-ROS2 Bag to GR00T N1.6 Training Data Converter
+ROS2 Bag to GR00T Training Data Converter
 
-Converts ROS2 bag demonstrations (MCAP format) into the GR00T training format:
+Converts ROS2 bag demonstrations (MCAP format) into the GR00T-flavoured
+LeRobot v2 format (Isaac-GR00T getting_started/data_preparation.md):
 - Parquet files for state/action data
 - MP4 videos for camera observations
-- Updated meta files (info.json, episodes.jsonl, tasks.jsonl)
+- Meta files (info.json, modality.json, episodes.jsonl, tasks.jsonl)
+
+Recordings live under one data root, one folder per recording session:
+    <data_root>/<session>/demonstrations/   raw bags from data_recorder, each
+                                            with an episode.json of record-time facts
+    <data_root>/<session>/lerobot/          converted output (--dataset-path for GR00T)
+
+A bag is labelled with the task it was recorded for (episode.json task_id,
+looked up in the task registry config/tasks.yaml). Its record-time facts and
+the task's structured fields go into its meta/episodes.jsonl row: episode_uid,
+task_id, family, source, round, policy_ckpt, run_id, hw, operator, quality, ...
+A bag without a task (none chosen when recording) becomes an unlabelled
+episode (task_index -1), to be tagged in the episode manager; --task-id labels
+such bags instead.
 
 Usage:
-    python3 rosbag_to_groot.py [--demos-dir PATH] [--output-dir PATH] [--task-index N] [--fps N]
+    python3 rosbag_to_groot.py --dataset SESSION [--task-id ID] [--fps N]
 
-python3 rosbag_to_groot.py \
-    --demos-dir /home/alansrobotlab/Projects/alfiebot_ws/data/demonstrations \
-    --output-dir /home/alansrobotlab/Projects/alfiebot_ws/data/alfiebot.CanDoChallenge \
-    --task-index 0 \
-    --start-episode 0 \
-    --num-threads 32
+python3 rosbag_to_groot.py --dataset 2026-11-20_s02_hw2 --num-threads 8
+
+After converting, generate normalization stats (required by the trainer):
+    python gr00t/data/stats.py --dataset-path <data_root>/<dataset>/lerobot \
+        --embodiment-tag NEW_EMBODIMENT --modality-config-path <alfiebot_config.py>
 
 """
 
 import argparse
 import json
+import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zstandard as zstd
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -36,9 +53,11 @@ import cv2
 # ROS2 imports
 try:
     from rosbag2_py import SequentialReader, StorageOptions, ConverterOptions
+    from rosbag2_py import CompressionMode, CompressionOptions, SequentialCompressionWriter
     from rclpy.serialization import deserialize_message
     from sensor_msgs.msg import CompressedImage
     from geometry_msgs.msg import Twist
+    from std_msgs.msg import String
     # Import custom message types
     import importlib
     alfie_msgs = importlib.import_module('alfie_msgs.msg')
@@ -47,6 +66,98 @@ except ImportError as e:
     print(f"Error importing ROS2 modules: {e}")
     print("Make sure to source your ROS2 workspace: source install/setup.bash")
     sys.exit(1)
+
+# Dataset layout helper lives in the alfie_gr00t package; keep a fallback so
+# this script also runs with only ROS sourced.
+try:
+    from alfie_gr00t.dataset_paths import (
+        DEFAULT_DATA_ROOT, DEFAULT_DATASET, demos_dir as _demos_dir, lerobot_dir as _lerobot_dir,
+    )
+except ImportError:
+    DEFAULT_DATA_ROOT = '~/alfie_data/raw'
+    DEFAULT_DATASET = 'default'
+
+    def _demos_dir(dataset, root):
+        return Path(os.path.expanduser(root)) / dataset / 'demonstrations'
+
+    def _lerobot_dir(dataset, root):
+        return Path(os.path.expanduser(root)) / dataset / 'lerobot'
+
+# The task registry (config/tasks.yaml) turns a recorded task_id into the
+# training string and the structured task fields. Without the package the
+# converter still runs, labelling by --task-index only.
+try:
+    from alfie_gr00t import task_registry as _task_registry
+except ImportError:
+    _task_registry = None
+
+# Record-time facts written by data_recorder into each bag folder.
+EPISODE_FILE = 'episode.json'
+# Keys copied from episode.json into the episodes.jsonl row.
+RECORD_KEYS = ('task_id', 'source', 'round', 'policy_ckpt', 'run_id', 'instruction_sent',
+               'takeover_s', 'failure_mode', 'objects', 'surface', 'hw', 'operator',
+               'quality', 'notes', 'recorded_at', 'alfiebot_commit')
+# Copied too when episode.json has them: where a backfilled episode came from.
+OPTIONAL_RECORD_KEYS = ('legacy_dataset', 'legacy_episode_index')
+RECORD_DEFAULTS = {'source': 'demo', 'round': 0, 'objects': [], 'surface': '',
+                   'operator': '', 'quality': 'ok', 'notes': ''}
+# task_index of an episode that has not been given a task yet (parquet column
+# and episodes.jsonl). It is tagged in the episode manager; a session cannot
+# be closed while any remain.
+UNLABELLED = -1
+# Episodes shorter than one action chunk give training nothing.
+MIN_FRAMES = 16
+
+
+def episode_bag(ep: Dict) -> str:
+    """Bag folder an episodes.jsonl row came from.
+
+    Rows written before recording sessions keep it under ``source``; since
+    then ``source`` is demo / correction / ... and the bag is under ``bag``.
+    """
+    return ep.get('bag') or ep.get('source', '')
+
+
+# Joint names in state/action vector order (matches modality.json below and
+# the 22D layout in alfie_gr00t.core / alfiebot_config.py).
+STATE_ACTION_NAMES = [
+    'cmd_val_x', 'cmd_val_y', 'cmd_val_z', 'cmd_rot_x', 'cmd_rot_y', 'cmd_rot_z',
+    'back_joint',
+    'left_shoulder_yaw_joint', 'left_shoulder_pitch_joint', 'left_elbow_pitch_joint',
+    'left_wrist_pitch_joint', 'left_wrist_roll_joint', 'left_gripper_active_joint',
+    'right_shoulder_yaw_joint', 'right_shoulder_pitch_joint', 'right_elbow_pitch_joint',
+    'right_wrist_pitch_joint', 'right_wrist_roll_joint', 'right_gripper_active_joint',
+    'head_yaw_joint', 'head_pitch_joint', 'head_roll_joint',
+]
+
+CAMERA_KEYS = ['left_wide', 'right_wide', 'left_center', 'right_center']
+
+# Keys of the language annotation column; must match alfiebot_config.py
+# ("annotation." + this) and modality.json["annotation"].
+ANNOTATION_KEY = 'human.action.task_description'
+
+MODALITY_JSON = {
+    'state': {
+        'base': {'start': 0, 'end': 6},
+        'back': {'start': 6, 'end': 7},
+        'left_arm': {'start': 7, 'end': 12},
+        'left_hand': {'start': 12, 'end': 13},
+        'right_arm': {'start': 13, 'end': 18},
+        'right_hand': {'start': 18, 'end': 19},
+        'head': {'start': 19, 'end': 22},
+    },
+    'action': {
+        'base': {'start': 0, 'end': 6},
+        'back': {'start': 6, 'end': 7},
+        'left_arm': {'start': 7, 'end': 12},
+        'left_hand': {'start': 12, 'end': 13},
+        'right_arm': {'start': 13, 'end': 18},
+        'right_hand': {'start': 18, 'end': 19},
+        'head': {'start': 19, 'end': 22},
+    },
+    'video': {k: {'original_key': f'observation.images.{k}'} for k in CAMERA_KEYS},
+    'annotation': {ANNOTATION_KEY: {'original_key': 'task_index'}},
+}
 
 # Data processing imports
 import pandas as pd
@@ -85,6 +196,10 @@ class EpisodeData:
     states: List[np.ndarray] = field(default_factory=list)
     actions: List[np.ndarray] = field(default_factory=list)
     images: Dict[str, List[Tuple[float, np.ndarray]]] = field(default_factory=dict)
+    # VR takeover of a GR00T run ({stamp_ns, task}) when the bag is a correction
+    takeover: Optional[dict] = None
+    # Time of frame 0 (ns since epoch), for cutting the bag at a frame
+    start_ns: int = 0
 
     def __post_init__(self):
         # Initialize image lists for each camera
@@ -107,15 +222,43 @@ class RosbagToGrootConverter:
     VIDEO_WIDTH = 352
     VIDEO_HEIGHT = 256
 
+    # Recorder startup trimming (see read_rosbag): a gap longer than HOLE_NS
+    # in state or any camera counts as a hole; holes ending within
+    # STARTUP_WINDOW_NS of the first state message are startup and trimmed.
+    HOLE_NS = int(0.1e9)
+    STARTUP_WINDOW_NS = int(8e9)
+    # VR takeover bags (see alfie_teleop_vr): the takeover event is latched, so
+    # only one stamped this close before the bag's first state belongs to it.
+    TAKEOVER_TOPIC = '/alfie/groot/takeover'
+    TAKEOVER_WINDOW_NS = int(15e9)
+    # The robot is frozen from the takeover until the operator moves; keep at
+    # most this much of that still lead-in (demos also open with a short still).
+    TAKEOVER_LEAD_IN_NS = int(0.5e9)
+    MOTION_TOL = 0.01   # rad / m change in an action that counts as motion
+
     def __init__(
         self,
         demos_dir: str,
         output_dir: str,
-        fps: int = 10,
+        fps: int = 15,
         chunk_size: int = 1000,
         num_threads: int = 1,
         use_gpu: bool = False,
+        robot_type: str = 'alfiebot',
+        rebuild_all: bool = False,
+        tasks_yaml: Optional[str] = None,
+        trim_bags: bool = False,
     ):
+        self.rebuild_all = rebuild_all
+        self.trim_bags = trim_bags
+        self.registry = None
+        if _task_registry is not None:
+            try:
+                self.registry = _task_registry.load(tasks_yaml)
+            except Exception as e:   # noqa: BLE001
+                print(f"Warning: task registry not loaded ({e}); labelling by --task-index only")
+        else:
+            print("Warning: alfie_gr00t is not importable; labelling by --task-index only")
         self.demos_dir = Path(demos_dir)
         self.output_dir = Path(output_dir)
         self.fps = fps
@@ -132,14 +275,237 @@ class RosbagToGrootConverter:
         for d in [self.data_dir, self.videos_dir, self.meta_dir]:
             d.mkdir(parents=True, exist_ok=True)
 
+        self.robot_type = robot_type
+        self.ensure_meta_files()
+        self.tasks_map = self.load_tasks()
+
         # Episode metadata for newly added episodes
         self.episode_metadata = []
+        # Demo names that could not be converted (empty/short bags, missing topics).
+        self.failed_demos = []
         self.print_lock = Lock()
+        self.tasks_lock = Lock()
+        self.finished_count = 0   # episodes done or failed, under print_lock
+        # The session (or dataset) folder name: episode_uid is <session>/<index>.
+        self.session = self.output_dir.resolve().parent.name
+        try:
+            with open(self.output_dir.resolve().parent / 'session.json') as f:
+                self.session_hw = json.load(f).get('hw')
+        except (OSError, ValueError):
+            self.session_hw = None
 
         # Detect available GPU encoder
         self.gpu_encoder = None
         if self.use_gpu:
             self.gpu_encoder = self._detect_gpu_encoder()
+
+    # ------------------------------------------------------------------
+    # Meta files
+    # ------------------------------------------------------------------
+    def _video_feature(self) -> Dict:
+        return {
+            'dtype': 'video',
+            'shape': [self.VIDEO_HEIGHT, self.VIDEO_WIDTH, 3],
+            'names': ['height', 'width', 'channels'],
+            'info': {
+                'video.height': self.VIDEO_HEIGHT,
+                'video.width': self.VIDEO_WIDTH,
+                'video.codec': 'h264',
+                'video.pix_fmt': 'yuv420p',
+                'video.is_depth_map': False,
+                'video.fps': self.fps,
+                'video.channels': 3,
+                'has_audio': False,
+            },
+        }
+
+    def build_info_json(self) -> Dict:
+        """LeRobot v2.1 info.json for an empty dataset with our features."""
+        features = {
+            'action': {'dtype': 'float32', 'names': list(STATE_ACTION_NAMES),
+                       'shape': [len(STATE_ACTION_NAMES)]},
+            'observation.state': {'dtype': 'float32', 'names': list(STATE_ACTION_NAMES),
+                                  'shape': [len(STATE_ACTION_NAMES)]},
+        }
+        for cam in CAMERA_KEYS:
+            features[f'observation.images.{cam}'] = self._video_feature()
+        for name, dtype in [('timestamp', 'float32'), ('frame_index', 'int64'),
+                            ('episode_index', 'int64'), ('index', 'int64'),
+                            ('task_index', 'int64')]:
+            features[name] = {'dtype': dtype, 'shape': [1], 'names': None}
+        return {
+            'codebase_version': 'v2.1',
+            'robot_type': self.robot_type,
+            'total_episodes': 0,
+            'total_frames': 0,
+            'total_tasks': 0,
+            'total_videos': 0,
+            'total_chunks': 0,
+            'chunks_size': self.chunk_size,
+            'fps': self.fps,
+            'splits': {'train': '0:0'},
+            'data_path': 'data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet',
+            'video_path': 'videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4',
+            'features': features,
+        }
+
+    def ensure_meta_files(self) -> None:
+        """Create info.json / modality.json / tasks.jsonl for a new dataset."""
+        info_path = self.meta_dir / 'info.json'
+        if not info_path.exists():
+            with open(info_path, 'w') as f:
+                json.dump(self.build_info_json(), f, indent=4)
+            print(f"Created {info_path}")
+        modality_path = self.meta_dir / 'modality.json'
+        if not modality_path.exists():
+            with open(modality_path, 'w') as f:
+                json.dump(MODALITY_JSON, f, indent=4)
+            print(f"Created {modality_path}")
+        tasks_path = self.meta_dir / 'tasks.jsonl'
+        if not tasks_path.exists():
+            tasks_path.touch()
+            print(f"Created empty {tasks_path} (add tasks with --task-name)")
+
+    def load_tasks(self) -> Dict[int, str]:
+        """task_index -> task text from meta/tasks.jsonl."""
+        tasks = {}
+        tasks_path = self.meta_dir / 'tasks.jsonl'
+        if tasks_path.exists():
+            with open(tasks_path) as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        t = json.loads(line)
+                        tasks[int(t['task_index'])] = t['task']
+        return tasks
+
+    def register_task(self, task_index: int, task_name: str) -> None:
+        """Add or rename a task in meta/tasks.jsonl."""
+        current = self.tasks_map.get(task_index)
+        if current == task_name:
+            return
+        if current is not None:
+            print(f"Renaming task {task_index}: '{current}' -> '{task_name}'")
+        self.tasks_map[task_index] = task_name
+        with open(self.meta_dir / 'tasks.jsonl', 'w') as f:
+            for idx in sorted(self.tasks_map):
+                f.write(json.dumps({'task_index': idx, 'task': self.tasks_map[idx]}) + '\n')
+        print(f"Registered task {task_index}: '{task_name}'")
+
+    def task_index_for(self, text: str) -> int:
+        """Index of ``text`` in meta/tasks.jsonl, adding it when new (thread-safe)."""
+        with self.tasks_lock:
+            for idx, known in self.tasks_map.items():
+                if known == text:
+                    return idx
+            idx = max(self.tasks_map, default=-1) + 1
+            self.register_task(idx, text)
+            return idx
+
+    def read_episode_record(self, demo_dir: Path) -> Dict:
+        """episode.json of a bag ({} for bags recorded before it existed)."""
+        try:
+            with open(demo_dir / EPISODE_FILE) as f:
+                record = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        return record if isinstance(record, dict) else {}
+
+    def episode_frames(self, task_id: Optional[str], states: List[np.ndarray]) -> Dict:
+        """close_frame (the grasp) and done_frame of an episode; see
+        task_registry.TaskRegistry.episode_frames."""
+        if self.registry is None:
+            return {'close_frame': None, 'done_frame': None}
+        return self.registry.episode_frames(task_id, states, self.target_dt)
+
+    def close_frame(self, task_id: Optional[str], states: List[np.ndarray]) -> Optional[int]:
+        return self.episode_frames(task_id, states)['close_frame']
+
+    def trim_episode(self, episode: EpisodeData, task_id: Optional[str]) -> int:
+        """Cut the episode `close.keep_s` after its close_frame (tasks.yaml).
+
+        Returns the number of frames removed (0: the task does not trim, no
+        grasp was found, or the episode already ends there).
+        """
+        task = self.registry.by_id(task_id) if self.registry and task_id else None
+        keep_s = ((task or {}).get('close') or {}).get('keep_s')
+        if keep_s is None:
+            return 0
+        close = self.close_frame(task_id, episode.states)
+        if close is None:
+            print(f"  No grasp found (task {task_id}); episode not trimmed")
+            return 0
+        keep = close + round(keep_s * self.fps) + 1
+        removed = len(episode.states) - keep
+        if removed <= 0:
+            return 0
+        del episode.states[keep:], episode.actions[keep:], episode.timestamps[keep:]
+        for frames in episode.images.values():
+            del frames[keep:]
+        return removed
+
+    # Bag messages are stamped on receipt, a little after the header time the
+    # frames are cut by; keep this much past the last frame.
+    BAG_TRIM_MARGIN_NS = int(0.5e9)
+    UNTRIMMED_SUBDIR = 'demonstrations_untrimmed'
+
+    def trim_bag(self, demo_dir: Path, end_ns: int) -> Optional[str]:
+        """Rewrite a bag without the messages after ``end_ns``.
+
+        The original bag moves to <dataset>/demonstrations_untrimmed/<name>
+        (never deleted here). A bag whose original is already there is itself
+        a trimmed copy, and is replaced by the shorter one. Returns a one-line
+        result, or None when nothing was done.
+        """
+        keep_dir = demo_dir.parent.parent / self.UNTRIMMED_SUBDIR / demo_dir.name
+        mcap_files = list(demo_dir.glob('*.mcap')) or [
+            self.decompress_mcap(p) for p in demo_dir.glob('*.mcap.zstd')]
+        if not mcap_files:
+            return None
+        # Written under its final folder name, which rosbag2 also gives the file.
+        tmp_dir = demo_dir.parent / '.trim' / demo_dir.name
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir)
+        tmp_dir.parent.mkdir(exist_ok=True)
+        reader = SequentialReader()
+        reader.open(StorageOptions(uri=str(mcap_files[0]), storage_id='mcap'),
+                    ConverterOptions(input_serialization_format='cdr',
+                                     output_serialization_format='cdr'))
+        writer = SequentialCompressionWriter(CompressionOptions(
+            compression_format='zstd', compression_mode=CompressionMode.FILE))
+        writer.open(StorageOptions(uri=str(tmp_dir), storage_id='mcap'),
+                    ConverterOptions(input_serialization_format='cdr',
+                                     output_serialization_format='cdr'))
+        for topic in reader.get_all_topics_and_types():
+            writer.create_topic(topic)
+        kept = dropped = 0
+        while reader.has_next():
+            topic, data, stamp_ns = reader.read_next()
+            if stamp_ns <= end_ns:
+                writer.write(topic, data, stamp_ns)
+                kept += 1
+            else:
+                dropped += 1
+        del writer, reader          # closes the bag and writes metadata.yaml
+        if dropped == 0:
+            shutil.rmtree(tmp_dir)
+            return None
+        record = demo_dir / EPISODE_FILE
+        if record.exists():
+            shutil.copy2(record, tmp_dir / EPISODE_FILE)
+        if keep_dir.exists():
+            shutil.rmtree(demo_dir)         # an earlier trimmed copy; the original is kept
+            os.rename(tmp_dir, demo_dir)
+            return f"bag trimmed again: {dropped} of {kept + dropped} messages removed"
+        keep_dir.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(demo_dir, keep_dir)
+        os.rename(tmp_dir, demo_dir)
+        try:
+            tmp_dir.parent.rmdir()      # other threads may still be using it
+        except OSError:
+            pass
+        return (f"bag trimmed: {dropped} of {kept + dropped} messages removed; original in "
+                f"{self.UNTRIMMED_SUBDIR}/{demo_dir.name}")
 
     def _detect_gpu_encoder(self) -> Optional[str]:
         """Detect available GPU video encoder."""
@@ -179,6 +545,9 @@ class RosbagToGrootConverter:
 
     def find_demonstrations(self) -> List[Path]:
         """Find all demonstration directories."""
+        if not self.demos_dir.is_dir():
+            print(f"No demonstrations directory yet: {self.demos_dir}")
+            return []
         demos = sorted([
             d for d in self.demos_dir.iterdir()
             if d.is_dir() and d.name.startswith('demo_')
@@ -200,7 +569,7 @@ class RosbagToGrootConverter:
                 if not line:
                     continue
                 ep = json.loads(line)
-                source = ep.get('source', '')
+                source = episode_bag(ep)
                 if source:
                     existing[source] = ep
 
@@ -265,6 +634,35 @@ class RosbagToGrootConverter:
                 dctx.copy_stream(ifh, ofh)
         return mcap_path
 
+    @staticmethod
+    def _msg_time_ns(msg, bag_time_ns: int) -> int:
+        """Publish time of a message: its header stamp, else the bag's receive time.
+
+        The two normally agree to <1 ms, but while `ros2 bag record` is busy
+        (mostly during its startup) it stalls ~0.3 s and then receives the
+        queued messages in one burst, so receive times bunch up and no longer
+        say when the data was measured. Header stamps stay correct.
+        """
+        stamp = msg.header.stamp
+        stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+        return stamp_ns if stamp_ns > 0 else bag_time_ns
+
+    def _first_motion_ns(self, state_msgs, after_ns: int) -> Optional[int]:
+        """Time of the first state message after after_ns whose action differs
+        from the action at after_ns (or commands base velocity), else None."""
+        held = None
+        for ts, msg in state_msgs:
+            if ts < after_ns:
+                continue
+            action = self.extract_action(msg)
+            if held is None:
+                held = action
+                continue
+            if (np.abs(action[6:] - held[6:]).max() > self.MOTION_TOL
+                    or np.abs(action[:6]).max() > self.MOTION_TOL):
+                return ts
+        return None
+
     def read_rosbag(self, demo_dir: Path) -> Optional[EpisodeData]:
         """Read a ROS2 bag and extract all relevant data."""
         # Find the MCAP file
@@ -286,6 +684,7 @@ class RosbagToGrootConverter:
         # Raw data storage with timestamps
         state_msgs = []  # (timestamp_ns, RobotLowState)
         image_msgs = {k: [] for k in self.CAMERA_TOPICS.values()}  # camera_key -> [(ts_ns, image)]
+        takeovers = []  # parsed takeover events ({stamp_ns, task})
 
         # Read the bag
         storage_options = StorageOptions(uri=str(mcap_file), storage_id='mcap')
@@ -305,7 +704,14 @@ class RosbagToGrootConverter:
 
             if topic == '/alfie/robotlowstate':
                 msg = deserialize_message(data, RobotLowState)
-                state_msgs.append((timestamp_ns, msg))
+                state_msgs.append((self._msg_time_ns(msg, timestamp_ns), msg))
+            elif topic == self.TAKEOVER_TOPIC:
+                try:
+                    event = json.loads(deserialize_message(data, String).data)
+                    takeovers.append({**event, 'stamp_ns': int(event['stamp_ns']),
+                                      'task': str(event.get('task') or '')})
+                except (ValueError, KeyError, TypeError):
+                    print(f"  Warning: unreadable takeover event in {demo_dir.name}")
             elif topic in self.CAMERA_TOPICS:
                 msg = deserialize_message(data, CompressedImage)
                 cam_key = self.CAMERA_TOPICS[topic]
@@ -317,10 +723,14 @@ class RosbagToGrootConverter:
                     img = fit_image(img, self.VIDEO_WIDTH, self.VIDEO_HEIGHT)
                     # Convert BGR to RGB
                     img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-                    image_msgs[cam_key].append((timestamp_ns, img))
+                    image_msgs[cam_key].append((self._msg_time_ns(msg, timestamp_ns), img))
 
         if not state_msgs:
             print(f"  Warning: Missing state data in {demo_dir}")
+            return None
+        missing_cams = [k for k, v in image_msgs.items() if not v]
+        if missing_cams:
+            print(f"  Warning: No images from {', '.join(missing_cams)} in {demo_dir}")
             return None
 
         # Sort by timestamp
@@ -328,9 +738,47 @@ class RosbagToGrootConverter:
         for cam_key in image_msgs:
             image_msgs[cam_key].sort(key=lambda x: x[0])
 
-        # Determine time range from state messages
-        start_time_ns = state_msgs[0][0]
+        # Trim the recorder's startup. `ros2 bag record` subscribes to the
+        # topics one by one over its first seconds, so cameras show up after
+        # state, and messages can be dropped while it stalls. Start the
+        # episode once state and all cameras are flowing and the last startup
+        # hole (in publish time) has passed, otherwise the first frames pair
+        # moving state/action with a frozen (future) image.
+        streams = {'state': np.array([m[0] for m in state_msgs], dtype=np.int64)}
+        for cam_key, msgs in image_msgs.items():
+            streams[cam_key] = np.array([m[0] for m in msgs], dtype=np.int64)
+        first_state_ns = int(streams['state'][0])
+        start_time_ns = max(int(ts[0]) for ts in streams.values())
+        window_end_ns = first_state_ns + self.STARTUP_WINDOW_NS
+        late_holes = []
+        for name, ts in streams.items():
+            for i in np.flatnonzero(np.diff(ts) > self.HOLE_NS):
+                hole_end = int(ts[i + 1])
+                if hole_end <= window_end_ns:
+                    start_time_ns = max(start_time_ns, hole_end)
+                else:
+                    late_holes.append((name, (hole_end - first_state_ns) / 1e9,
+                                       int(ts[i + 1] - ts[i]) / 1e6))
         end_time_ns = state_msgs[-1][0]
+
+        # A takeover bag: the robot sat frozen through the recorder startup
+        # until the operator moved. Trim that still lead-in to TAKEOVER_LEAD_IN_NS.
+        own = [e for e in takeovers
+               if first_state_ns - self.TAKEOVER_WINDOW_NS <= e['stamp_ns'] <= end_time_ns]
+        if own:
+            episode.takeover = max(own, key=lambda e: e['stamp_ns'])
+            start_time_ns = max(start_time_ns, episode.takeover['stamp_ns'])
+            first_motion_ns = self._first_motion_ns(state_msgs, start_time_ns)
+            if first_motion_ns is not None:
+                start_time_ns = max(start_time_ns,
+                                    first_motion_ns - self.TAKEOVER_LEAD_IN_NS)
+        trimmed_s = (start_time_ns - first_state_ns) / 1e9
+        if trimmed_s > 0:
+            print(f"  Trimmed {trimmed_s:.2f}s of recorder startup from {demo_dir.name}")
+        for name, at_s, gap_ms in late_holes:
+            if at_s > trimmed_s:
+                print(f"  Warning: {gap_ms:.0f} ms recording hole in {name} at "
+                      f"{at_s:.1f}s of {demo_dir.name} (kept; review the episode)")
 
         # Generate target timestamps at desired FPS
         target_times_ns = []
@@ -340,8 +788,8 @@ class RosbagToGrootConverter:
             target_times_ns.append(t)
             t += dt_ns
 
-        if len(target_times_ns) < 5:
-            print(f"  Warning: Episode too short ({len(target_times_ns)} frames)")
+        if len(target_times_ns) < MIN_FRAMES:
+            print(f"  Warning: Episode too short ({len(target_times_ns)} frames) in {demo_dir}")
             return None
 
         # Helper to find nearest message
@@ -369,6 +817,7 @@ class RosbagToGrootConverter:
 
         # Interpolate data to target timestamps
         reference_time_ns = target_times_ns[0]
+        episode.start_ns = reference_time_ns
 
         for ts_ns in target_times_ns:
             # Get nearest state
@@ -659,17 +1108,87 @@ class RosbagToGrootConverter:
         task_index: int,
         demo_number: int,
         total_demos: int,
+        task_from_bag: bool = False,
+        previous: Optional[Dict] = None,
     ) -> Optional[Tuple[int, Dict]]:
-        """Process a single episode (thread-safe)."""
+        """Process a single episode (thread-safe).
+
+        task_index: the label for a bag that carries no task of its own (None =
+        such a bag is not converted).
+        task_from_bag: a new bag takes its task from its episode.json task_id,
+        and a takeover bag without one from the takeover event (the GR00T
+        run's task text).
+        previous: the existing episodes.jsonl row when rebuilding; its
+        record-time fields and review edits are kept.
+        """
+        started = time.monotonic()
         with self.print_lock:
-            print(f"\nProcessing {demo_dir.name} ({demo_number}/{total_demos})...")
+            print(f"\nStarting {demo_dir.name} -> episode_{episode_index:06d} "
+                  f"(queued {demo_number}/{total_demos})")
 
         episode = self.read_rosbag(demo_dir)
         if episode is None:
+            self._report_finished('Failed', demo_dir.name, total_demos, started,
+                                  'not converted, see warning above')
             return None
 
+        # Record-time facts: the existing row when rebuilding, else the bag's
+        # episode.json, else what the bag itself shows (a takeover event).
+        record = dict(RECORD_DEFAULTS)
+        if previous is not None and 'bag' in previous:
+            record.update({k: previous[k] for k in RECORD_KEYS if k in previous})
+        else:
+            sidecar = self.read_episode_record(demo_dir)
+            record.update({k: sidecar[k] for k in RECORD_KEYS + OPTIONAL_RECORD_KEYS
+                           if k in sidecar})
+            if episode.takeover is not None:
+                event = episode.takeover
+                record['source'] = 'correction'
+                record['round'] = record['round'] or 1
+                if not record.get('instruction_sent'):
+                    record['instruction_sent'] = event['task']
+                for key in ('policy_ckpt', 'run_id', 'takeover_s'):
+                    if record.get(key) is None:
+                        record[key] = event.get(key) or None
+        record.setdefault('hw', self.session_hw)
+
+        text = None
+        if task_from_bag and self.registry is not None:
+            task = self.registry.by_id(record.get('task_id') or '')
+            if task is None and episode.takeover is not None:
+                task = self.registry.by_text(episode.takeover['task'])
+            if task is not None:
+                record['task_id'] = task['id']
+                text = task['text']
+            elif record.get('task_id'):
+                print(f"  Warning: task '{record['task_id']}' of {demo_dir.name} is not "
+                      f"in the task registry")
+        if text is not None:
+            task_index = self.task_index_for(text)
+        elif task_index is None or task_index not in self.tasks_map:
+            # Nothing says what this is: converted unlabelled, tagged in review.
+            task_index = UNLABELLED
+            record['task_id'] = None
+        elif self.registry is not None:
+            # Labelled by index: recover the task ID from the string.
+            task = self.registry.by_text(self.tasks_map[task_index])
+            record['task_id'] = task['id'] if task else None
+
+        untrimmed = len(episode.states)
+        removed = self.trim_episode(episode, record.get('task_id'))
         with self.print_lock:
-            print(f"  Extracted {len(episode.states)} frames")
+            print(f"  Extracted {untrimmed} frames from {demo_dir.name}")
+            if removed:
+                print(f"  Trimmed {removed} frames after the grasp from {demo_dir.name} "
+                      f"({len(episode.states)} kept)")
+            if episode.takeover is not None:
+                print(f"  VR takeover episode (task {task_index})")
+            if task_index == UNLABELLED:
+                print(f"  {demo_dir.name} has no task: converted unlabelled")
+        if removed and len(episode.states) < MIN_FRAMES:
+            self._report_finished('Failed', demo_dir.name, total_demos, started,
+                                  f'only {len(episode.states)} frames up to the trim point')
+            return None
 
         # Save parquet
         parquet_path, num_frames = self.save_episode_parquet(
@@ -682,21 +1201,60 @@ class RosbagToGrootConverter:
         # Save videos
         video_paths = self.save_episode_videos(episode, episode_index)
 
-        with self.print_lock:
-            print(f"  Saved {len(video_paths)} videos")
+        self._report_finished('Done', demo_dir.name, total_demos, started,
+                              f'episode_{episode_index:06d}, {num_frames} frames, '
+                              f'{len(video_paths)} videos')
 
         # Return metadata for later collection
         metadata = {
             'episode_index': episode_index,
             'task_index': task_index,
+            'tasks': [self.tasks_map[task_index]] if task_index in self.tasks_map else [],
             'length': num_frames,
             'duration': episode.timestamps[-1] if episode.timestamps else 0,
-            'source': demo_dir.name,
+            'episode_uid': f'{self.session}/{episode_index:06d}',
+            'session': self.session,
+            'bag': demo_dir.name,
         }
+        metadata.update({k: record.get(k) for k in RECORD_KEYS})
+        metadata.update({k: record[k] for k in OPTIONAL_RECORD_KEYS if k in record})
+        task_id = record.get('task_id')
+        if self.registry is not None and self.registry.by_id(task_id or '') is not None:
+            metadata.update(self.registry.episode_fields(task_id))
+        metadata.update(self.episode_frames(task_id, episode.states))
+        # Frames recorded before the cut after the grasp (None = not trimmed).
+        # A bag that was trimmed too no longer shows it, so keep the first value.
+        metadata['untrimmed_length'] = ((previous or {}).get('untrimmed_length')
+                                        or (untrimmed if removed else None))
+        if self.trim_bags and removed:
+            try:
+                end_ns = (episode.start_ns + int(len(episode.states) * self.target_dt * 1e9)
+                          + self.BAG_TRIM_MARGIN_NS)
+                result = self.trim_bag(demo_dir, end_ns)
+            except Exception as e:   # noqa: BLE001 - the episode itself is converted
+                result = f"Warning: bag of {demo_dir.name} not trimmed: {e}"
+            if result:
+                with self.print_lock:
+                    print(f"  {demo_dir.name}: {result}")
+        if previous is not None:
+            # Anything else a row carries (e.g. legacy_episode_index) survives a rebuild.
+            for key, value in previous.items():
+                if key not in metadata and key not in ('source', 'origin', 'takeover_task',
+                                                       'grasp_frame'):
+                    metadata[key] = value
 
         return num_frames, metadata
 
-    def convert_all(self, task_index: int = 0) -> Tuple[int, int, int, int]:
+    def _report_finished(self, verb: str, name: str, total: int, started: float,
+                         detail: str) -> None:
+        """One line per finished episode. The episode manager keys its ROS log on
+        "Done "/"Failed " and the "(k/n complete)" counter, so keep the format."""
+        with self.print_lock:
+            self.finished_count += 1
+            print(f"{verb} {name}: {detail}, {time.monotonic() - started:.1f}s "
+                  f"({self.finished_count}/{total} complete)")
+
+    def convert_all(self, task_index: Optional[int] = None) -> Tuple[int, int, int, int]:
         """Incrementally sync demonstrations to GR00T format.
 
         Compares source demos against existing episodes.jsonl to determine
@@ -711,7 +1269,7 @@ class RosbagToGrootConverter:
 
         if not demos and not existing_episodes:
             print("No demonstrations found and no existing episodes!")
-            return (0, 0, 0)
+            return (0, 0, 0, 0)
 
         current_demo_names = {d.name for d in demos}
         existing_demo_names = set(existing_episodes.keys())
@@ -727,7 +1285,9 @@ class RosbagToGrootConverter:
         rebuild_names = set()
         for name in common_names:
             ep_meta = existing_episodes[name]
-            if self._episode_files_exist(ep_meta):
+            if self.rebuild_all:
+                rebuild_names.add(name)
+            elif self._episode_files_exist(ep_meta):
                 unchanged_names.add(name)
             else:
                 rebuild_names.add(name)
@@ -765,29 +1325,40 @@ class RosbagToGrootConverter:
             ]
             next_idx = (max(all_existing_indices) + 1) if all_existing_indices else 0
 
-            # Build list of (demo_dir, episode_index) pairs
-            # Rebuilds reuse their existing index; new demos get sequential indices
-            work_items = []  # (demo_dir, episode_index)
+            # Build list of (demo_dir, episode_index, task_index) items.
+            # Rebuilds reuse their existing index and task label (it may have
+            # been relabelled in the episode manager); new demos get
+            # sequential indices and the task given on the command line.
+            work_items = []
+            previous_rows = {}
             added_demos = sorted([demo_dir_map[n] for n in added_names], key=lambda d: d.name)
             new_idx_counter = next_idx
             for demo_dir in added_demos:
                 if demo_dir.name in rebuild_names:
-                    ep_idx = existing_episodes[demo_dir.name]['episode_index']
+                    ep_meta = existing_episodes[demo_dir.name]
+                    ep_idx = ep_meta['episode_index']
+                    ep_task = int(ep_meta.get('task_index', task_index))
+                    previous_rows[demo_dir.name] = ep_meta
                 else:
                     ep_idx = new_idx_counter
                     new_idx_counter += 1
-                work_items.append((demo_dir, ep_idx))
+                    ep_task = task_index
+                work_items.append((demo_dir, ep_idx, ep_task))
 
             total_to_process = len(work_items)
 
             if self.num_threads <= 1:
                 # Single-threaded
-                for i, (demo_dir, episode_index) in enumerate(work_items):
+                for i, (demo_dir, episode_index, ep_task) in enumerate(work_items):
                     is_rebuild = demo_dir.name in rebuild_names
                     result = self.process_single_episode(
-                        demo_dir, episode_index, task_index, i + 1, total_to_process
+                        demo_dir, episode_index, ep_task, i + 1, total_to_process,
+                        task_from_bag=not is_rebuild,
+                        previous=previous_rows.get(demo_dir.name),
                     )
-                    if result is not None:
+                    if result is None:
+                        self.failed_demos.append(demo_dir.name)
+                    else:
                         num_frames, metadata = result
                         self.episode_metadata.append(metadata)
                         if is_rebuild:
@@ -800,21 +1371,25 @@ class RosbagToGrootConverter:
                 # Multi-threaded
                 with ThreadPoolExecutor(max_workers=self.num_threads) as executor:
                     futures = {}
-                    for i, (demo_dir, episode_index) in enumerate(work_items):
+                    for i, (demo_dir, episode_index, ep_task) in enumerate(work_items):
                         future = executor.submit(
                             self.process_single_episode,
                             demo_dir,
                             episode_index,
-                            task_index,
+                            ep_task,
                             i + 1,
                             total_to_process,
+                            demo_dir.name not in rebuild_names,
+                            previous_rows.get(demo_dir.name),
                         )
                         futures[future] = i
 
                     completed_metadata = {}
                     for future in as_completed(futures):
                         result = future.result()
-                        if result is not None:
+                        if result is None:
+                            self.failed_demos.append(work_items[futures[future]][0].name)
+                        else:
                             num_frames, metadata = result
                             completed_metadata[futures[future]] = metadata
 
@@ -831,6 +1406,7 @@ class RosbagToGrootConverter:
                                 num_added += 1
 
         # Phase 6: Merge and save episodes metadata
+        print("\nWriting episode metadata...")
         all_episodes = list(existing_episodes.values()) + self.episode_metadata
         all_episodes.sort(key=lambda ep: ep['episode_index'])
 
@@ -942,7 +1518,8 @@ class RosbagToGrootConverter:
         info['total_episodes'] = num_episodes
         info['total_frames'] = total_frames
         info['total_chunks'] = (num_episodes + self.chunk_size - 1) // self.chunk_size
-        info['total_videos'] = num_episodes * 4  # 4 cameras per episode
+        info['total_videos'] = num_episodes * len(CAMERA_KEYS)
+        info['total_tasks'] = len(self.tasks_map)
         info['fps'] = self.fps
 
         # Update image feature shapes to match the encoded videos
@@ -969,22 +1546,30 @@ def print_usage_summary():
     """Print a friendly summary and argument reference."""
     print("""
 ============================================================
-  ROS2 Bag to GR00T N1.6 Training Data Converter
+  ROS2 Bag to GR00T Training Data Converter
 ============================================================
 
 Converts ROS2 bag demonstrations (MCAP format) into the
-GR00T training format: parquet files, MP4 videos, and
-meta files (info.json, episodes.jsonl, tasks.jsonl).
+GR00T LeRobot v2 format: parquet files, MP4 videos, and
+meta files (info.json, modality.json, episodes.jsonl, tasks.jsonl).
+
+Layout:  <data-root>/<dataset>/demonstrations/  (input bags)
+         <data-root>/<dataset>/lerobot/         (output dataset)
 
 Arguments:
-  --demos-dir DIR       Input directory containing demo_* folders
-                        (default: /home/alfie/alfiebot_ws/data/demonstrations)
-  --output-dir DIR      Output directory for GR00T format data
-                        (default: /home/alfie/alfiebot_ws/data/alfiebot.CanDoChallenge)
-  --task-index N        Task index for labeling (0=pick up can, 1=put can down)
-                        (default: 0)
+  --dataset NAME        Session folder name (default: $ALFIE_DATASET or 'default')
+  --data-root DIR       Data root (default: $ALFIE_DATA_ROOT or ~/alfie_data/raw)
+  --demos-dir DIR       Override input directory containing demo_* folders
+  --output-dir DIR      Override output directory for GR00T format data
+  --task-id ID          Registry task for new bags recorded without one
+                        (default: they are converted unlabelled)
+  --tasks-yaml FILE     Task registry (default: installed config/tasks.yaml)
+  --task-index N        Like --task-id, by index in meta/tasks.jsonl, for
+                        tasks that are not in the registry
+  --task-name TEXT      Language instruction for --task-index; written to
+                        meta/tasks.jsonl (required the first time an index is used)
   --fps N               Target frames per second for resampling; must match
-                        training_fps in groot_client.yaml (default: 10)
+                        training_fps in groot_client.yaml (default: 15)
   --start-episode N     Starting episode index, use to append to existing dataset
                         (default: 0)
   --num-threads N       Parallel threads for conversion
@@ -992,15 +1577,23 @@ Arguments:
   --use-gpu             Use GPU-accelerated video encoding (NVENC/AMF/QSV)
   --report              Show summary of available demos and existing output
                         data without converting anything
+  --rebuild-all         Reconvert every existing episode from its bag, keeping
+                        its episode index and task label
+  --trim-bags           Also cut the bag of every episode trimmed after the grasp
+                        (tasks.yaml close.keep_s); the original bag moves to
+                        <dataset>/demonstrations_untrimmed/
 
 Examples:
   # Check what demos and output data exist
   python3 rosbag_to_groot.py --report
 
-  # Convert all demos with defaults
-  python3 rosbag_to_groot.py
+  # Convert the new bags of a session
+  python3 rosbag_to_groot.py --dataset 2026-11-20_s02_hw2
 
-  # Convert with custom paths and multithreading
+  # ...labelling the ones recorded without a task
+  python3 rosbag_to_groot.py --dataset 2026-11-20_s02_hw2 --task-id pick_up_soda_can
+
+  # Convert with explicit paths and multithreading
   python3 rosbag_to_groot.py \\
       --demos-dir /path/to/demos \\
       --output-dir /path/to/output \\
@@ -1019,37 +1612,70 @@ def main():
         return
 
     parser = argparse.ArgumentParser(
-        description='ROS2 Bag to GR00T N1.6 Training Data Converter',
+        description='ROS2 Bag to GR00T Training Data Converter',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 examples:
-  %(prog)s --report
+  %(prog)s --dataset 2026-11-20_s02_hw2 --report
+  %(prog)s --dataset 2026-11-20_s02_hw2 --task-id pick_up_soda_can
   %(prog)s --demos-dir /path/to/demos --output-dir /path/to/output
-  %(prog)s --start-episode 50 --num-threads 8 --use-gpu
+  %(prog)s --dataset 2026-11-20_s02_hw2 --num-threads 8 --use-gpu
 """
+    )
+    parser.add_argument(
+        '--dataset',
+        type=str,
+        default=os.environ.get('ALFIE_DATASET', DEFAULT_DATASET),
+        help='Dataset name under --data-root (default: %(default)s)'
+    )
+    parser.add_argument(
+        '--data-root',
+        type=str,
+        default=os.environ.get('ALFIE_DATA_ROOT', DEFAULT_DATA_ROOT),
+        help='Root folder holding one sub-folder per dataset (default: %(default)s)'
     )
     parser.add_argument(
         '--demos-dir',
         type=str,
-        default='/home/alfie/alfiebot_ws/data/demonstrations',
-        help='Directory containing demonstration folders (default: %(default)s)'
+        default=None,
+        help='Directory containing demo_* folders (default: <data-root>/<dataset>/demonstrations)'
     )
     parser.add_argument(
         '--output-dir',
         type=str,
-        default='/home/alfie/alfiebot_ws/data/alfiebot.CanDoChallenge',
-        help='Output directory for GR00T format data (default: %(default)s)'
+        default=None,
+        help='Output directory for GR00T format data (default: <data-root>/<dataset>/lerobot)'
+    )
+    parser.add_argument(
+        '--task-id',
+        type=str,
+        default=None,
+        help='Registry task ID (config/tasks.yaml) for new bags that carry no '
+             'task of their own (recorded before episode.json, or with no task chosen)'
+    )
+    parser.add_argument(
+        '--tasks-yaml',
+        type=str,
+        default=None,
+        help='Task registry file (default: the installed alfie_gr00t config/tasks.yaml)'
     )
     parser.add_argument(
         '--task-index',
         type=int,
-        default=0,
-        help='Task index: 0=pick up can, 1=put can down (default: %(default)s)'
+        default=None,
+        help='Like --task-id, by index in meta/tasks.jsonl (datasets whose tasks '
+             'are not in the registry)'
+    )
+    parser.add_argument(
+        '--task-name',
+        type=str,
+        default=None,
+        help='Language instruction for --task-index; stored in meta/tasks.jsonl'
     )
     parser.add_argument(
         '--fps',
         type=int,
-        default=10,
+        default=15,
         help='Target frames per second (default: %(default)s)'
     )
     parser.add_argument(
@@ -1074,27 +1700,71 @@ examples:
         action='store_true',
         help='Report on available demos and existing output data without converting'
     )
+    parser.add_argument(
+        '--rebuild-all',
+        action='store_true',
+        help='Reconvert every existing episode from its bag, keeping its episode '
+             'index and task label (use after changing the converter)'
+    )
+
+    parser.add_argument(
+        '--trim-bags',
+        action='store_true',
+        help='Also cut the source bag of every episode that is trimmed after the grasp '
+             '(tasks.yaml close.keep_s). The original bag is moved to '
+             '<dataset>/demonstrations_untrimmed/, not deleted'
+    )
 
     args = parser.parse_args()
 
+    demos_dir = args.demos_dir or str(_demos_dir(args.dataset, args.data_root))
+    output_dir = args.output_dir or str(_lerobot_dir(args.dataset, args.data_root))
+
     converter = RosbagToGrootConverter(
-        demos_dir=args.demos_dir,
-        output_dir=args.output_dir,
+        demos_dir=demos_dir,
+        output_dir=output_dir,
         fps=args.fps,
         num_threads=args.num_threads,
         use_gpu=args.use_gpu,
+        # Every recording session shares one robot_type, so their schemas compare equal.
+        robot_type=('alfiebot' if re.match(r'^\d{4}-\d{2}-\d{2}_s\d{2,}_hw\d+$', args.dataset)
+                    else f'alfiebot_{args.dataset}'),
+        rebuild_all=args.rebuild_all,
+        tasks_yaml=args.tasks_yaml,
+        trim_bags=args.trim_bags,
     )
 
     if args.report:
         converter.report()
         return
 
+    if args.task_id:
+        task = converter.registry.by_id(args.task_id) if converter.registry else None
+        if task is None:
+            print(f"Error: task '{args.task_id}' is not in the task registry.")
+            sys.exit(1)
+        args.task_index = converter.task_index_for(task['text'])
+    elif args.task_name:
+        if args.task_index is None:
+            args.task_index = max(converter.tasks_map, default=-1) + 1
+        converter.register_task(args.task_index, args.task_name)
+    elif args.task_index is not None and args.task_index not in converter.tasks_map:
+        print(f"Error: task_index {args.task_index} is not in {converter.meta_dir / 'tasks.jsonl'}.")
+        print("       Pass --task-name \"<language instruction>\" to register it.")
+        sys.exit(1)
+
     print("="*60)
     print("ROS2 Bag to GR00T Converter (Incremental Sync)")
     print("="*60)
-    print(f"Demos directory: {args.demos_dir}")
-    print(f"Output directory: {args.output_dir}")
-    print(f"Task index: {args.task_index}")
+    print(f"Dataset: {args.dataset}")
+    print(f"Demos directory: {demos_dir}")
+    print(f"Output directory: {output_dir}")
+    if args.task_index is None:
+        print("Bags recorded without a task: converted unlabelled, tag them in the "
+              "episode manager")
+    else:
+        print(f"Unlabelled bags: task {args.task_index} "
+              f"('{converter.tasks_map[args.task_index]}')")
     print(f"Target FPS: {args.fps}")
     print(f"Number of threads: {args.num_threads}")
     print(f"GPU acceleration: {'Enabled' if args.use_gpu else 'Disabled'}")
@@ -1132,7 +1802,15 @@ examples:
     print(f"  Added:    {num_added}")
     print(f"  Total episodes: {total_episodes}")
     print(f"  Total frames:   {total_frames}")
+    if converter.failed_demos:
+        failed = sorted(converter.failed_demos)
+        print(f"  FAILED:   {len(failed)} (not converted; see warnings above)")
+        for name in failed:
+            print(f"    {name}")
+        print("  Delete or re-record these bags; they are retried on every run.")
     print("="*60)
+    if converter.failed_demos:
+        sys.exit(1)
 
 
 if __name__ == '__main__':
