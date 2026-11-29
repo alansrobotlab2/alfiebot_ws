@@ -88,6 +88,19 @@ class MLCLLMServeNode(Node):
             self.declare_parameter('max_num_sequence', 2).value)
         self.prefix_cache_recycling_seqs = int(
             self.declare_parameter('prefix_cache_recycling_seqs', 0).value)
+        # 2026-11-28: the "recycled prior turn preempts the pin-fork" slow path
+        # above was an engine bug (prefix_cache.cc only considered sequences that
+        # share the LONGEST common prefix; when none could be rolled back it went
+        # cold instead of falling back to the pin) and is fixed in ~/mlc-llm. With
+        # the fix, prefix_cache_recycling_seqs=1 is safe and is what lets a turn
+        # continue the previous turn's sequence. fork_recycled additionally makes
+        # that continuation a FORK rather than an in-place extension, so a turn
+        # aborted by a barge-in does not take the conversation's cache with it
+        # (measured: next turn 155 ms vs 1004 ms to first token). It needs
+        # max_num_sequence + recycling_seqs >= 3 slots: pin + parent + child.
+        # Pair with the agent's faithful_history / warm_episode parameters.
+        self.fork_recycled = bool(
+            self.declare_parameter('fork_recycled', False).value)
         self.gpu_memory_utilization = float(
             self.declare_parameter('gpu_memory_utilization', 0.5).value)
         # How long the server gets to answer /v1/models before we call it hung.
@@ -141,6 +154,7 @@ class MLCLLMServeNode(Node):
         # the engine (see the prefix-caching note in __init__).
         return (
             f'cd {self.mlc_dir} && source .envrc.local && '
+            f'MLC_PREFIX_CACHE_FORK_RECYCLED={1 if self.fork_recycled else 0} '
             f'exec .venv/bin/python -m mlc_llm serve {self.model} '
             f'--model-lib {self.model_lib} --device {self.device} '
             f'--mode {self.mode} --host {self.host} --port {self.port} '

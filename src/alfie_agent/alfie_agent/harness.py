@@ -200,6 +200,21 @@ def budget_trim(turns, max_tokens):
     return turns
 
 
+def budget_trim_groups(groups, max_tokens):
+    """
+    ``budget_trim`` for faithful history: ``groups`` is a list of per-turn message
+    lists (a turn with tool calls is more than one pair), dropped whole from the
+    front so a tool response is never left without the call that produced it.
+    """
+    groups = list(groups)
+    size = [sum(approx_tokens(m.get("content", "")) for m in g) for g in groups]
+    total = sum(size)
+    while total > max_tokens and len(groups) > 1:
+        groups.pop(0)
+        total -= size.pop(0)
+    return groups
+
+
 # --- episode summarisation (idle compaction; see agent_node) ------------------
 
 _SUMMARIZER_SYS = (
@@ -288,7 +303,7 @@ def summarize(turns, llm, *, max_tokens=256, speakers=()):
 def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
              logger=None, max_tool_iters=4, max_tokens=None, on_text=None,
              on_tool=None, on_first_delta=None, taint_tools=frozenset(),
-             motion_tools=frozenset()):
+             motion_tools=frozenset(), trace=None):
     """
     Run one conversational turn, resolving any tool calls.
 
@@ -308,11 +323,19 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
     relayed answers) has returned in this turn, tools in ``motion_tools`` are
     refused for the rest of it — a page saying "start the task" must not move
     the robot. The user can simply ask again in a new turn.
+
+    ``trace``, if given, is a dict filled on a completed turn with ``messages``
+    (the messages this turn added after ``history`` — the user turn and any tool
+    exchange, as the model saw them — plus its final raw reply) and ``tainted`` (whether a ``taint_tools`` result
+    entered the turn). ``history`` + these is exactly the token stream the server
+    now holds, so a caller that appends them to its history lets the next request extend the cached
+    sequence instead of diverging from it (see agent_node ``faithful_history``).
     """
     messages = ([{"role": "system", "content": system_prompt}]
                 + list(history)
                 + [{"role": "user", "content": user_text}])
 
+    first_new = 1 + len(history)    # index of this turn's first message
     first = {"seen": False}
 
     def generate():
@@ -342,6 +365,12 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
 
     turn_t0 = time.monotonic()
     tainted = False
+
+    def record(raw):
+        if trace is not None:
+            trace["messages"] = ([dict(m) for m in messages[first_new:]]
+                                 + [{"role": "assistant", "content": raw}])
+            trace["tainted"] = tainted
     for gen in range(max_tool_iters):
         if not is_current():
             return None
@@ -362,6 +391,7 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
                        f"({gen + 1} generation(s), no tool)" if gen == 0 else
                        f"turn done in {time.monotonic() - turn_t0:.2f}s "
                        f"({gen + 1} generation(s))")
+            record(raw)
             return strip_markup(raw)
 
         # Record the model's tool-call turn, then run the tools and feed the
@@ -409,4 +439,5 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
     if logger:
         logger(f"turn done in {time.monotonic() - turn_t0:.2f}s "
                f"(hit max_tool_iters={max_tool_iters})")
+    record(raw)
     return strip_markup(raw)

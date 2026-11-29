@@ -14,12 +14,13 @@ from launch import LaunchDescription
 from launch_ros.actions import Node
 
 
-def voice_node(package, executable, name):
+def voice_node(package, executable, name, parameters=None):
     return Node(
         package=package,
         namespace='alfie',
         executable=executable,
         name=name,
+        parameters=parameters or [],
         output='screen',
         emulate_tty=True,
         sigterm_timeout='5',
@@ -32,7 +33,12 @@ def generate_launch_description():
     return LaunchDescription([
         # Local LLM server (custom mlc_llm build, Qwen3.6 35B-A3B). Takes ~30 s to
         # load; publishes /alfie/llm/ready when the endpoint is up.
-        voice_node('alfie_llm', 'mlc_llm_serve_node', 'mlc_llm_node'),
+        # Prefix-cache settings: a turn continues the previous turn's cached
+        # sequence (by fork, so a barge-in does not destroy it). Pairs with the
+        # agent's faithful_history / warm_episode below; set all four together.
+        voice_node('alfie_llm', 'mlc_llm_serve_node', 'mlc_llm_node',
+                   parameters=[{'prefix_cache_recycling_seqs': 1,
+                                'fork_recycled': True}]),
 
         # Audio capture + reSpeaker USB control (DOA / LEDs) + LED behaviour.
         voice_node('alfie_mic', 'audio_publisher', 'audio_publisher_node'),
@@ -49,5 +55,7 @@ def generate_launch_description():
         voice_node('alfie_tts', 'alfietts', 'tts_node'),
 
         # Conversation bridge: asrresult -> LLM -> speechrequest.
-        voice_node('alfie_agent', 'agent_node', 'agent_node'),
+        voice_node('alfie_agent', 'agent_node', 'agent_node',
+                   parameters=[{'faithful_history': True,
+                                'warm_episode': True}]),
     ])

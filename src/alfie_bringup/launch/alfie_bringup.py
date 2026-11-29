@@ -351,6 +351,11 @@ def generate_launch_description():
             namespace='alfie',
             executable='mlc_llm_serve_node',
             name='mlc_llm_node',
+            # Prefix-cache settings: a turn continues the previous turn's cached
+            # sequence (by fork, so a barge-in does not destroy it). Pairs with
+            # the agent's faithful_history / warm_episode; set all four together.
+            parameters=[{'prefix_cache_recycling_seqs': 1,
+                         'fork_recycled': True}],
             output='screen',
             emulate_tty=True,
             sigterm_timeout='5',  # Wait 5 seconds for graceful shutdown
@@ -369,7 +374,9 @@ def generate_launch_description():
             executable='agent_node',
             name='agent_node',
             # Whose facts a first-person question ("what's my...") loads.
-            parameters=[{'primary_user': 'Alan'}],
+            parameters=[{'primary_user': 'Alan',
+                         'faithful_history': True,
+                         'warm_episode': True}],
             output='screen',
             emulate_tty=True,
             sigterm_timeout='5',  # Wait 5 seconds for graceful shutdown

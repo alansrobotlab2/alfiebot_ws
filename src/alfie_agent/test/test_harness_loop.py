@@ -114,3 +114,45 @@ def test_motion_tools_refused_after_tainting_tool():
                      taint_tools=frozenset({"web_fetch"}),
                      motion_tools=frozenset({"task"}))
     assert ran == ["web_fetch"]
+
+
+def test_trace_records_what_the_model_saw():
+    raw_call = '<tool_call>{"name": "vault_read", "arguments": {"path": "a.md"}}</tool_call>'
+    llm = FakeLLM([raw_call, "It says hello."])
+    trace = {}
+    harness.run_turn("read a.md", [{"role": "user", "content": "hi"},
+                                   {"role": "assistant", "content": "Hello."}],
+                     system_prompt="SYS", llm=llm,
+                     call_tool=lambda n, a: {"text": "hello"},
+                     is_current=_always_current, trace=trace)
+    msgs = trace["messages"]
+    # Everything after the system prompt, in order, ending with the raw reply:
+    # replayed as history it is a strict extension of the last request.
+    # Only what this turn added (the two history messages are not repeated),
+    # so history + msgs is a strict extension of the last request.
+    assert msgs[:-1] == llm.calls[-1][3:]
+    assert [m["role"] for m in msgs] == ["user", "assistant", "user", "assistant"]
+    assert msgs[0]["content"] == "read a.md"
+    assert msgs[1]["content"] == raw_call
+    assert msgs[-1]["content"] == "It says hello."
+    assert trace["tainted"] is False
+
+
+def test_trace_flags_tainted_turns():
+    llm = FakeLLM(['<tool_call>{"name": "web", "arguments": {}}</tool_call>', "Done."])
+    trace = {}
+    harness.run_turn("look it up", [], system_prompt="SYS", llm=llm,
+                     call_tool=lambda n, a: {"text": "page"},
+                     is_current=_always_current, taint_tools=frozenset({"web"}),
+                     trace=trace)
+    assert trace["tainted"] is True
+
+
+def test_budget_trim_groups_drops_whole_turns():
+    big = "x" * 400  # ~100 tokens
+    groups = [[{"role": "user", "content": big}, {"role": "assistant", "content": big},
+               {"role": "user", "content": big}, {"role": "assistant", "content": big}],
+              [{"role": "user", "content": big}, {"role": "assistant", "content": big}]]
+    assert harness.budget_trim_groups(groups, 250) == groups[1:]
+    assert harness.budget_trim_groups(groups, 10) == groups[1:]  # always keeps the last
+    assert harness.budget_trim_groups(groups, 10000) == groups

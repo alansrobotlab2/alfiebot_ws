@@ -157,6 +157,25 @@ class AgentNode(Node):
         # wake injects a window of recent-interaction summaries.
         self.active_token_budget = int(
             self.declare_parameter('active_token_budget', 2000).value)
+        # PREFIX-CACHE CONTINUATION (2026-11-28; needs the engine side, see
+        # mlc_llm_serve_node `prefix_cache_recycling_seqs` / `fork_recycled`).
+        # faithful_history: prompt each turn with exactly what the model saw and
+        #   generated on earlier turns (speaker note, <context> block, tool
+        #   exchange, raw reply) instead of the cleaned transcript. The request
+        #   then *extends* the sequence the server kept from the previous turn, so
+        #   it prefills only the new user message (~30-120 tokens) rather than
+        #   everything past the pinned base prompt (~350-600). `_episode_turns`
+        #   stays the clean transcript — that is what gets summarised to memory.
+        #   A turn that read tainted (web / relayed) content is stored clean, so
+        #   untrusted text never rides into a later turn where motion is allowed;
+        #   that one following turn falls back to the pin.
+        # warm_episode: at a fresh wake, prefill the episode prompt (base + memory)
+        #   in the background so the first turn is a cache hit too.
+        # Both default off: with the server at recycling_seqs=0 they change nothing.
+        self.faithful_history = bool(
+            self.declare_parameter('faithful_history', False).value)
+        self.warm_episode = bool(
+            self.declare_parameter('warm_episode', False).value)
         self.recent_window_min = int(
             self.declare_parameter('recent_window_min', 30).value)
         self.recent_max_items = int(
@@ -283,6 +302,8 @@ class AgentNode(Node):
         self._turn = int(time.time())
         # Active context for the *live* episode only (reset on idle compaction).
         self._episode_turns = []    # list of {"role", "content"}
+        # Faithful history (see the parameter): one list of messages per turn.
+        self._episode_model_groups = []
         self._episode_speakers = set()  # voices recognized this episode
         self._heard_speaker = ''    # speaker of the transcript being handled
         # System prompt for the live episode: the base prompt, or (on a fresh
@@ -376,7 +397,11 @@ class AgentNode(Node):
                 profile=profile)
             with self._lock:
                 self._episode_turns = []
+                self._episode_model_groups = []
                 self._episode_system_prompt = episode_prompt
+            if self.warm_episode:
+                threading.Thread(target=self._warm_episode_prefix,
+                                 args=(episode_prompt,), daemon=True).start()
             self.prefetcher.reset()
             lloyd_tool.reset_session()
             loaded = [n for n, v in (('memory', profile), ('recent', preamble)) if v]
@@ -697,6 +722,9 @@ class AgentNode(Node):
                     self._episode_turns.append({"role": "user", "content": text})
                     self._episode_turns.append(
                         {"role": "assistant", "content": heard + '—'})
+                    self._episode_model_groups.append([
+                        {"role": "user", "content": text},
+                        {"role": "assistant", "content": heard + '—'}])
         self.get_logger().info(f'Turn {turn_id} cancelled ({why}); heard: {heard!r}')
         self._active_turn = 0
         self._turn_running = False
@@ -757,8 +785,12 @@ class AgentNode(Node):
     def _run_turn(self, text, my_turn, note, tl, speaker=''):
         self.publish_generating(True)
         with self._lock:
-            history = list(self._episode_turns)
+            if self.faithful_history:
+                history = [m for g in self._episode_model_groups for m in g]
+            else:
+                history = list(self._episode_turns)
             system_prompt = self._episode_system_prompt
+        trace = {}
         # The interruption note and the prefetched <context> block ride in the
         # model's copy of the user message only (the prompt's tail, so the
         # cached prefix is untouched); history keeps exactly what was said.
@@ -822,6 +854,7 @@ class AgentNode(Node):
                 on_first_delta=lambda: tl.mark('first_delta'),
                 taint_tools=tools.TAINTING_TOOLS,
                 motion_tools=tools.MOTION_TOOLS,
+                trace=trace,
             )
             if reply is not None:
                 say_all(clauses.flush())
@@ -847,6 +880,13 @@ class AgentNode(Node):
                 # Bound active depth by tokens, not a fixed pair count.
                 self._episode_turns = harness.budget_trim(
                     self._episode_turns, self.active_token_budget)
+                if trace.get("messages") and not trace.get("tainted"):
+                    group = trace["messages"]
+                else:
+                    group = [{"role": "user", "content": model_text},
+                             {"role": "assistant", "content": said}]
+                self._episode_model_groups = harness.budget_trim_groups(
+                    self._episode_model_groups + [group], self.active_token_budget)
             self.get_logger().info(f'Reply: {said}')
         self._maybe_log_timeline(final=not self._said_any)
 
@@ -994,6 +1034,7 @@ class AgentNode(Node):
             turns = self._episode_turns
             speakers = sorted(self._episode_speakers)
             self._episode_turns = []        # hard reset of active context
+            self._episode_model_groups = []
             self._episode_speakers = set()
             self._episode_system_prompt = self.system_prompt
             self._interrupt_note = None
@@ -1021,6 +1062,25 @@ class AgentNode(Node):
         # No re-warm: summarize() ran with a different system prompt, but the pinned
         # BASE prompt is stable and still resident, so the next wake's first turn
         # forks from it regardless. (The pin outlives summarize's transient sequence.)
+
+    def _warm_episode_prefix(self, episode_prompt):
+        """Prefill the episode prompt at wake, before the user finishes speaking.
+
+        One ``max_tokens=1`` completion on ``[episode_prompt, 'hi']``, NOT pinned:
+        the server keeps it as its recycled sequence and the first real turn
+        forks from it at the system-prompt boundary. Skipped when the episode
+        prompt is just the pinned base. Best-effort; requests are serialized by
+        the client, so a turn that arrives first simply waits out the ~0.5 s.
+        """
+        if episode_prompt == self.system_prompt or self._generating:
+            return
+        try:
+            self.llm.stream_completion(
+                [{"role": "system", "content": episode_prompt},
+                 {"role": "user", "content": "hi"}],
+                is_current=lambda: True, max_tokens=1)
+        except Exception as e:
+            self.get_logger().warn(f'episode warm-up failed: {e}')
 
     def _pin_base_prefix(self):
         """Pin the constant BASE system prompt resident for fast first turns.
