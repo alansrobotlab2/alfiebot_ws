@@ -1,47 +1,41 @@
 # Stereo calibration (F1)
 
-Real intrinsics/extrinsics for the ELP H120 `left_wide` / `right_wide` streams. The
-GStreamer camera node ships a *fabricated* CameraInfo (fx = width); the metric nav
-pipeline uses the calibrated YAMLs here instead, published by `stereo_camera_info_pub`.
+Intrinsics/extrinsics for the ELP H120 `left_wide` / `right_wide` streams, as
+`left.yaml` / `right.yaml` in this directory. The GStreamer camera node ships a
+*fabricated* CameraInfo (fx = width); the depth pipeline (`alfie_depth`) uses these.
 
 ## Important
 
-- **Calibrate at the exact resolution nav mode runs.** For nav we recommend running the
-  wide streams at **640×480** (`output_width:=640 output_height:=480` on the camera
-  node). If you change that resolution, **recalibrate**.
-- The two eyes are **swapped** in the sensor frame (left eye = right half of the raw
-  image); the camera node already de-swaps them into `left_wide` / `right_wide`, so
-  calibrate the published topics, not the raw device.
-- These are downsampled full-FOV streams — fine for room-scale stereo; ESS resizes
-  internally. JPEG artifacts are assessed at the "USB-stereo quality gate".
+- **Calibrate at the resolution the pipeline runs at: 352x256** (what bringup and
+  GR00T use). If the camera node's output size changes, recalibrate.
+- The eyes are swapped in the raw sensor frame; the camera node already de-swaps
+  them, so calibrate the published topics, not the raw device.
 
-## Procedure
+## Procedure (headless)
 
-1. Decode the wide streams to raw (calibration tools want `sensor_msgs/Image`):
-
-   ```bash
-   ros2 run image_transport republish compressed raw \
-     --ros-args -r in/compressed:=/alfie/stereo_camera/left_wide/image_raw/compressed \
-                -r out:=/alfie/stereo_camera/left_wide/image_raw
-   # ...and the same for right_wide
-   ```
-
-2. Run the stereo calibrator with your checkerboard (adjust `--size` / `--square`):
+1. Print `chessboard_letter.pdf` on US Letter at **100% / Actual size** (made by
+   `alfie_depth/scripts/make_chessboard.py`: 9x6 squares, 27 mm, 8x5 inner corners).
+   Glue it FLAT to something stiff.
+2. Measure the printed pattern with calipers or a good ruler, outer edge to outer
+   edge (nominal 243 x 162 mm). The checks cannot catch a wrong measurement: depth
+   scales with it.
+3. With bringup running:
 
    ```bash
-   ros2 run camera_calibration cameracalibrator \
-     --size 8x6 --square 0.025 --approximate 0.1 \
-     --ros-args \
-       -r left:=/alfie/stereo_camera/left_wide/image_raw \
-       -r right:=/alfie/stereo_camera/right_wide/image_raw \
-       -r left_camera:=/alfie/stereo_camera/left \
-       -r right_camera:=/alfie/stereo_camera/right
+   ros2 run alfie_depth stereo_calibrate --ros-args \
+     -p board_width_mm:=243.0 -p board_height_mm:=162.0 -p hold_head:=true
    ```
 
-3. Move the board through the frame (near/far, tilts, corners) until X/Y/Size/Skew bars
-   fill, then **Calibrate** → **Save**. Extract `left.yaml` and `right.yaml` from the
-   tarball and drop them here.
+   Alfie says where to put the board (from his point of view). Hold still; each
+   accepted view is counted aloud. The whole pattern must be visible to both eyes.
+   Live view: `/alfie/depth/stereo_calibrate/preview/compressed` in Foxglove.
+   `~/undo` and `~/solve` (std_srvs/Trigger) drop the last view / solve early.
+4. It solves (about a minute), prints the checks and, if all pass, writes the YAMLs here (old
+   ones kept as `.bak`). Limits: stereo RMS 0.5 px, held-out row misalignment 0.4 px,
+   held-out scale 1.5%, baseline 30-150 mm, boards reaching 60% of the image (a fit
+   from boards in the middle only looks perfect and is wrong at the edges).
+5. `colcon build --packages-select alfie_bringup` (the YAMLs are read from install/),
+   and set the baseline in `alfie_urdf/urdf/alfiebot.urdf` (optical frames, +/- half).
 
-4. Verify: stereo RMS < ~0.5 px; the calibrated `right.yaml` `projection_matrix` P[0][3]
-   encodes the baseline (`Tx = -fx * baseline`). Point `stereo_camera_info_pub` at these
-   files (defaults: `left.yaml` / `right.yaml` in this directory).
+Pairs are saved in `data/stereo_calibration/<session>/`; re-solve one with
+`ros2 run alfie_depth stereo_calibrate --solve <session dir>`.

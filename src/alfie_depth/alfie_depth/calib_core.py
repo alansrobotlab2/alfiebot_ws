@@ -1,0 +1,277 @@
+"""
+Stereo calibration maths: board detection, solve, checks, YAML (no ROS here).
+
+The board is an 8x5 inner-corner chessboard (9x6 squares, 27 mm, see
+``scripts/make_chessboard.py``). The printed size is measured, not trusted: the
+pitch is given separately for the long and short side because laser printers
+scale the two axes slightly differently.
+"""
+import cv2
+import numpy as np
+
+COLS, ROWS = 8, 5               # inner corners
+NOMINAL_MM = 27.0
+SQUARES_X, SQUARES_Y = COLS + 1, ROWS + 1
+UPSCALE = 2                     # corners are ~7-15 px apart at 352x256
+
+# A result is installed only if it meets all of these.
+LIMITS = {'views': 20, 'rms_px': 0.5, 'epipolar_px': 0.4, 'scale_pct': 1.5, 'edge_pct': 6.0,
+          'reach': 0.60,
+          'baseline_m': (0.03, 0.15)}
+
+
+def object_points(pitch_x, pitch_y):
+    grid = np.zeros((ROWS * COLS, 3), np.float32)
+    grid[:, :2] = np.mgrid[0:COLS, 0:ROWS].T.reshape(-1, 2)
+    grid[:, 0] *= pitch_x
+    grid[:, 1] *= pitch_y
+    return grid
+
+
+def detect(gray):
+    """Inner corners as (ROWS*COLS, 2) float32 pixel coordinates, or None."""
+    big = cv2.resize(gray, None, fx=UPSCALE, fy=UPSCALE, interpolation=cv2.INTER_CUBIC)
+    ok, pts = cv2.findChessboardCornersSB(
+        big, (COLS, ROWS), flags=cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_ACCURACY)
+    if not ok:
+        return None
+    # cv2.resize aligns pixel edges, so centres map as x = (X + 0.5) / s - 0.5
+    return ((pts.reshape(-1, 2) + 0.5) / UPSCALE - 0.5).astype(np.float32)
+
+
+def match_order(left, right):
+    """Return ``right`` in the same corner order as ``left``.
+
+    The detector may start from either end of the board; the eyes are nearly
+    parallel, so the order whose long axis points the same way is the match.
+    """
+    axis = left[COLS - 1] - left[0]
+    return right if np.dot(axis, right[COLS - 1] - right[0]) > 0 else right[::-1].copy()
+
+
+def _rms(err):
+    return float(np.sqrt(np.mean(np.square(err))))
+
+
+def _fit(obj, lefts, rights, size, rational):
+    n = len(lefts)
+    objs = [obj] * n
+    flags = cv2.CALIB_RATIONAL_MODEL if rational else 0
+    _, k1, d1, _, _ = cv2.calibrateCamera(objs, lefts, size, None, None, flags=flags)
+    _, k2, d2, _, _ = cv2.calibrateCamera(objs, rights, size, None, None, flags=flags)
+    out = cv2.stereoCalibrateExtended(
+        objs, lefts, rights, k1, d1, k2, d2, size, np.eye(3), np.zeros((3, 1)),
+        flags=flags | cv2.CALIB_USE_INTRINSIC_GUESS,
+        criteria=(cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 200, 1e-7))
+    rms, k1, d1, k2, d2, r, t = out[:7]
+    per_view = np.asarray(out[-1]).reshape(n, -1).max(axis=1)
+    nd = 8 if rational else 5
+    d1, d2 = d1.reshape(-1)[:nd], d2.reshape(-1)[:nd]
+    r1, r2, p1, p2, _, _, _ = cv2.stereoRectify(
+        k1, d1, k2, d2, size, r, t, flags=cv2.CALIB_ZERO_DISPARITY, alpha=0)
+    return {'rms': float(rms), 'per_view': per_view, 'k1': k1, 'd1': d1, 'k2': k2,
+            'd2': d2, 'r': r, 't': t, 'r1': r1, 'r2': r2, 'p1': p1, 'p2': p2,
+            'model': 'rational_polynomial' if rational else 'plumb_bob'}
+
+
+def check(cal, obj, lefts, rights):
+    """(epipolar rms px, scale error %) of a calibration on the given views."""
+    dy, ratio = [], []
+    for a, b in zip(lefts, rights):
+        ra = cv2.undistortPoints(a.reshape(-1, 1, 2), cal['k1'], cal['d1'], R=cal['r1'],
+                                 P=cal['p1']).reshape(-1, 2)
+        rb = cv2.undistortPoints(b.reshape(-1, 1, 2), cal['k2'], cal['d2'], R=cal['r2'],
+                                 P=cal['p2']).reshape(-1, 2)
+        dy.append(ra[:, 1] - rb[:, 1])
+        h = cv2.triangulatePoints(cal['p1'], cal['p2'], ra.T.astype(float),
+                                  rb.T.astype(float))
+        xyz = (h[:3] / h[3]).T
+        # corner to corner across the whole board, both diagonals
+        for i, j in ((0, ROWS * COLS - 1), (COLS - 1, (ROWS - 1) * COLS)):
+            ratio.append(np.linalg.norm(xyz[i] - xyz[j])
+                         / np.linalg.norm(obj[i] - obj[j]))
+    return _rms(np.concatenate(dy)), float((np.mean(ratio) - 1.0) * 100.0)
+
+
+def solve(lefts, rights, size, pitch_x, pitch_y):
+    """Calibrate from matched corner lists; returns the result with its checks.
+
+    Every fifth view is held out and the checks are measured on those, from a
+    fit that never saw them. The 8-coefficient model is used only when it is
+    clearly better on the held-out views.
+    """
+    obj = object_points(pitch_x, pitch_y)
+    lefts = [np.asarray(x, np.float32) for x in lefts]
+    rights = [np.asarray(x, np.float32) for x in rights]
+    keep = list(range(len(lefts)))
+    for _ in range(3):              # drop views that don't fit the rest
+        cal = _fit(obj, [lefts[i] for i in keep], [rights[i] for i in keep], size, False)
+        limit = max(0.25, 2.5 * float(np.median(cal['per_view'])))
+        good = [i for i, e in zip(keep, cal['per_view']) if e <= limit]
+        if len(good) == len(keep) or len(good) < 12:
+            break
+        keep = good
+    hold = keep[::5]
+    train = [i for i in keep if i not in hold]
+
+    def held_out(rational):
+        c = _fit(obj, [lefts[i] for i in train], [rights[i] for i in train], size, rational)
+        return check(c, obj, [lefts[i] for i in hold], [rights[i] for i in hold])
+
+    plumb = held_out(False)
+    rational = held_out(True)
+    use_rational = rational[0] < 0.85 * plumb[0] and abs(rational[1]) <= abs(plumb[1]) + 0.2
+    epi, scale = rational if use_rational else plumb
+    cal = _fit(obj, [lefts[i] for i in keep], [rights[i] for i in keep], size, use_rational)
+    # Rectification depends on the model at the image corners. Two fits on
+    # disjoint halves of the views must agree there, or it is extrapolating.
+    halves = [_fit(obj, [lefts[i] for i in keep[h::2]], [rights[i] for i in keep[h::2]],
+                   size, use_rational)['p1'][0, 0] for h in (0, 1)]
+    cal['edge'] = float(abs(halves[0] - halves[1]) / cal['p1'][0, 0] * 100.0)
+    cal['reach'] = min(reach([v[i] for i in keep], size) for v in (lefts, rights))
+    cal.update(views=len(keep), dropped=len(lefts) - len(keep), epipolar=epi, scale=scale,
+               size=size, baseline=float(-cal['p2'][0, 3] / cal['p2'][0, 0]),
+               epipolar_plumb=plumb[0], epipolar_rational=rational[0])
+    cal['problems'] = problems(cal)
+    return cal
+
+
+def reach(views, size):
+    """Fraction of the image inside the hull of every corner seen."""
+    hull = cv2.convexHull(np.concatenate(views).reshape(-1, 1, 2))
+    return float(cv2.contourArea(hull) / (size[0] * size[1]))
+
+
+def problems(cal):
+    out = []
+    if cal['views'] < LIMITS['views']:
+        out.append(f"only {cal['views']} usable views (need {LIMITS['views']})")
+    if not cal['rms'] < LIMITS['rms_px']:
+        out.append(f"stereo RMS {cal['rms']:.2f} px (limit {LIMITS['rms_px']})")
+    if not cal['epipolar'] < LIMITS['epipolar_px']:
+        out.append(f"row misalignment {cal['epipolar']:.2f} px (limit {LIMITS['epipolar_px']})")
+    if not abs(cal['scale']) < LIMITS['scale_pct']:
+        out.append(f"scale error {cal['scale']:+.1f}% (limit {LIMITS['scale_pct']}%)")
+    if not cal['edge'] < LIMITS['edge_pct']:
+        out.append(f"image edges poorly covered: rectified focal length varies "
+                   f"{cal['edge']:.0f}% between halves of the views "
+                   f"(limit {LIMITS['edge_pct']:.0f}%); get the board into the corners")
+    if cal['reach'] < LIMITS['reach']:
+        out.append(f"the boards covered only {cal['reach'] * 100:.0f}% of the image "
+                   f"(need {LIMITS['reach'] * 100:.0f}%); get closer to the edges and corners")
+    lo, hi = LIMITS['baseline_m']
+    if cal['baseline'] < 0:
+        out.append('negative baseline: the left and right eyes are swapped')
+    elif not lo < cal['baseline'] < hi:
+        out.append(f"baseline {cal['baseline'] * 1000:.0f} mm is implausible")
+    return out
+
+
+def report(cal):
+    w = cal['size'][0]
+    hfov = 2 * np.degrees(np.arctan(w / 2 / cal['p1'][0, 0]))
+    lines = [
+        f"views {cal['views']} (dropped {cal['dropped']}), model {cal['model']}",
+        f"stereo RMS {cal['rms']:.3f} px; held-out row misalignment {cal['epipolar']:.3f} px "
+        f"(5-coef {cal['epipolar_plumb']:.3f}, 8-coef {cal['epipolar_rational']:.3f}); "
+        f"held-out scale error {cal['scale']:+.2f}%",
+        f"baseline {cal['baseline'] * 1000:.2f} mm; left fx {cal['k1'][0, 0]:.1f}, "
+        f"right fx {cal['k2'][0, 0]:.1f}; rectified fx {cal['p1'][0, 0]:.1f} "
+        f"(hfov {hfov:.0f} deg, varies {cal['edge']:.1f}% between halves); boards reached "
+        f"{cal['reach'] * 100:.0f}% of the image"]
+    lines += [f'PROBLEM: {p}' for p in cal['problems']] or ['all checks passed']
+    return '\n'.join(lines)
+
+
+def to_yaml(cal, side):
+    """camera_calibration-style YAML dict for one eye."""
+    i = '1' if side == 'left' else '2'
+
+    def mat(m, rows, cols):
+        return {'rows': rows, 'cols': cols,
+                'data': [float(x) for x in np.asarray(m).reshape(-1)]}
+    d = cal[f'd{i}']
+    return {'image_width': int(cal['size'][0]), 'image_height': int(cal['size'][1]),
+            'camera_name': f'{side}_wide',
+            'camera_matrix': mat(cal[f'k{i}'], 3, 3),
+            'distortion_model': cal['model'],
+            'distortion_coefficients': mat(d, 1, len(d)),
+            'rectification_matrix': mat(cal[f'r{i}'], 3, 3),
+            'projection_matrix': mat(cal[f'p{i}'], 3, 4)}
+
+
+class Coverage:
+    """Which parts of the view the accepted boards have covered, and what to
+    ask for next (directions are from the robot's point of view)."""
+
+    GX, GY = 5, 4
+    CELL_MIN = 4
+    TILT_DEG, TILT_MIN = 18.0, 3
+    NEAR_M, FAR_M, DIST_MIN = 0.35, 0.55, 3
+
+    def __init__(self, size, pitch_x, pitch_y, min_views=35):
+        self.size, self.min_views = size, min_views
+        self.obj = object_points(pitch_x, pitch_y)
+        f = size[0] / 2 / np.tan(np.radians(52.0))      # nominal, only for guidance
+        self.k = np.array([[f, 0, size[0] / 2], [0, f, size[1] / 2], [0, 0, 1]])
+        self.cells = np.zeros((2, self.GY, self.GX), int)
+        self.tilt = {'left': 0, 'right': 0, 'up': 0, 'down': 0}
+        self.near = self.far = 0
+        self.views = []             # (centre px, distance, normal)
+
+    def pose(self, pts):
+        ok, rv, tv = cv2.solvePnP(self.obj, pts.astype(np.float64), self.k, None)
+        n = cv2.Rodrigues(rv)[0][:, 2]
+        n = n if n[2] < 0 else -n    # facing the camera
+        return pts.mean(0), float(np.linalg.norm(tv)), n
+
+    def is_new(self, pts):
+        c, dist, n = self.pose(pts)
+        for c0, d0, n0 in self.views:
+            angle = np.degrees(np.arccos(np.clip(np.dot(n, n0), -1, 1)))
+            if (np.linalg.norm(c - c0) < 25 and abs(dist / d0 - 1) < 0.15 and angle < 10):
+                return False
+        return True
+
+    def add(self, left, right):
+        c, dist, n = self.pose(left)
+        self.views.append((c, dist, n))
+        for e, pts in enumerate((left, right)):
+            gx = np.clip((pts[:, 0] / self.size[0] * self.GX).astype(int), 0, self.GX - 1)
+            gy = np.clip((pts[:, 1] / self.size[1] * self.GY).astype(int), 0, self.GY - 1)
+            np.add.at(self.cells[e], (gy, gx), 1)
+        s = np.sin(np.radians(self.TILT_DEG))
+        self.tilt['right'] += n[0] > s
+        self.tilt['left'] += n[0] < -s
+        self.tilt['down'] += n[1] > s
+        self.tilt['up'] += n[1] < -s
+        self.near += dist < self.NEAR_M
+        self.far += dist > self.FAR_M
+
+    def next_request(self):
+        """A spoken instruction for what is missing, or None when done."""
+        cells = self.cells.min(axis=0)
+        if (cells < self.CELL_MIN).any():
+            # corners of the image last: they need the board close
+            order = sorted(((int(cells[y, x]), x, y) for y in range(self.GY)
+                            for x in range(self.GX) if cells[y, x] < self.CELL_MIN),
+                           key=lambda c: (abs(c[1] - 2) + abs(c[2] - 1.5), c[0]))
+            _, x, y = order[0]
+            col = ('far left', 'left', 'middle', 'right', 'far right')[x]
+            row = ('top', 'upper middle', 'lower middle', 'bottom')[y]
+            return f'Board to the {row}, {col}, of my view.'
+        for side, count in self.tilt.items():
+            if count < self.TILT_MIN:
+                return f'Tilt the board to face {side}.'
+        if self.near < self.DIST_MIN:
+            return 'Bring the board closer.'
+        if self.far < self.DIST_MIN:
+            return 'Move the board farther away.'
+        if len(self.views) < self.min_views:
+            return 'Keep going, any new position.'
+        return None
+
+    def summary(self):
+        done = int((self.cells.min(axis=0) >= self.CELL_MIN).sum())
+        return (f'{len(self.views)} views, coverage {done}/{self.GX * self.GY}, tilts '
+                f'{self.tilt}, near {self.near}, far {self.far}')
