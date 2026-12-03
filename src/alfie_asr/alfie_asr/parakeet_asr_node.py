@@ -60,10 +60,19 @@ _speaker_model_path = ensure_speaker_model()
 ort.set_default_logger_severity(3)
 _sess_options = ort.SessionOptions()
 _sess_options.intra_op_num_threads = 4
-_sess_options.inter_op_num_threads = 4
+_sess_options.inter_op_num_threads = 1
 _sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
 _sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-_providers = ['CUDAExecutionProvider', 'CPUExecutionProvider']
+# CPU only, no memory arena. The int8 model is dynamically quantized
+# (DynamicQuantizeLinear / MatMulInteger / ConvInteger), which the CUDA EP can't
+# run: with CUDA, onnxruntime splits the graph with 742 CPU<->GPU copies, and the
+# CUDA context plus both arenas grew the node to ~9 GB over days of uptime.
+# Measured on the Orin (2026-12-02, same clips): CPU is as fast for 1-6 s turns
+# (1.2 s: 129 vs 153 ms, 4.7 s: ~380 ms both), slower only on rare long ones
+# (30 s: 2.65 vs 2.09 s), and stays flat at ~1.0 GB. The arena would grow to the
+# longest utterance and never shrink.
+_sess_options.enable_cpu_mem_arena = False
+_providers = ['CPUExecutionProvider']
 _asr_model = onnx_asr.load_model(
     "istupakov/parakeet-tdt-0.6b-v2-onnx",
     path=str(_asr_model_dir),
