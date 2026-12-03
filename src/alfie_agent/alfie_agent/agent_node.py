@@ -67,7 +67,7 @@ from alfie_agent.body import Body
 from alfie_agent.prefetch import Prefetcher
 from alfie_agent.skills import SkillRegistry
 from alfie_agent.llm_client import LLMClient
-from alfie_agent.speakable import ClauseStream
+from alfie_agent.speakable import ClauseStream, strip_voice_tags, take_style
 from alfie_agent.tools import lloyd as lloyd_tool
 from alfie_agent.timeline import TurnTimeline
 
@@ -703,8 +703,9 @@ class AgentNode(Node):
         self._timeline = None
         self.publish_generating(False)
 
-    def _say(self, clause, turn_id, filler=False):
-        """Publish one clause of ``turn_id``'s reply to TTS."""
+    def _say(self, clause, turn_id, filler=False, style=''):
+        """Publish one clause of ``turn_id``'s reply to TTS, in ``style`` (the
+        reply's <style:...>, '' = the normal voice)."""
         if not clause or not self._is_current(turn_id):
             return
         if self._timeline is not None and self._active_turn == turn_id:
@@ -717,13 +718,14 @@ class AgentNode(Node):
         out.volume = SPEAK_VOLUME
         out.turn_id = turn_id
         out.more_follows = True
+        out.style = style
         self.speech_pub.publish(out)
         now = time.monotonic()
         self._said_any = True
         self._last_said = now
         if filler:
             self._fillers += 1
-        self._reply_said.append(clause)
+        self._reply_said.append(strip_voice_tags(clause))
 
     def _announce(self, text):
         """Queue something to say unprompted (any thread); spoken from _on_tick."""
@@ -789,11 +791,17 @@ class AgentNode(Node):
             model_text = f'{context}\n\n{model_text}'
         clauses = ClauseStream()
         spoken = []
+        style = ['']   # set by a <style:...> marker, kept for the rest of the reply
 
         def say_all(cs):
             for c in cs:
+                st, c = take_style(c)
+                if st is not None:
+                    style[0] = st
+                if not c:
+                    continue
                 spoken.append(c)
-                self._say(c, my_turn)
+                self._say(c, my_turn, style=style[0])
 
         def on_text(t):
             self._in_tools = False
@@ -838,7 +846,10 @@ class AgentNode(Node):
         self._turn_running = False
         self._in_tools = False
         self.publish_generating(False)
-        said = ' '.join(spoken).strip() or (reply or '').strip()
+        raw = ' '.join(spoken).strip() or (reply or '').strip()
+        # History holds what was heard: the model copies its own past turns, and
+        # tags left there multiply.
+        said = strip_voice_tags(take_style(raw)[1])
         if said:
             self._last_reply = said
             with self._lock:
@@ -847,7 +858,7 @@ class AgentNode(Node):
                 # Bound active depth by tokens, not a fixed pair count.
                 self._episode_turns = harness.budget_trim(
                     self._episode_turns, self.active_token_budget)
-            self.get_logger().info(f'Reply: {said}')
+            self.get_logger().info(f'Reply: {raw}')
         self._maybe_log_timeline(final=not self._said_any)
 
         # No re-warm needed: the base system prompt is pinned once at startup and

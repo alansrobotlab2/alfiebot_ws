@@ -1,5 +1,21 @@
 """
-tts_node — Piper speech out of the reSpeaker, one reply streamed as clauses.
+tts_node — speech out of the reSpeaker, one reply streamed as clauses.
+
+Voice: Libra TTS (0.3B, GPU, ``libra_voice``, default sam), streamed so a clause
+starts playing ~0.15 s after it arrives (libra_stream.py). PyTorch and libra_tts
+live in the ~/libra-tts venv; started under any other python, the node re-executes
+itself with that venv's interpreter (``main``), so plain `ros2 run` and a respawn
+under an old launch both work.
+
+Per request: ``style`` (SpeechRequest.style, "excited" or "calm slow"; '' = the
+node's ``libra_style``) and inline sound tags in the text (<laugh>, <sigh>, ...).
+Tags Libra was not trained on are dropped rather than read out, and tags never
+appear on ``tts/spoken``.
+
+Libra's voice is reshaped on the way out by sox (``tempo -s`` = WSOLA time
+stretch tuned for speech, then ``pitch``): ``libra_tempo`` 1.10 and
+``libra_pitch`` +0.5 semitone make Sam a little quicker and younger for a small
+robot. One sox process per clause, fed chunk by chunk (~3 ms added).
 
 The agent publishes a reply as a run of `speechrequest`s while the model is
 still writing it: each carries one clause, its `turn_id`, and
@@ -30,21 +46,21 @@ Out:
 """
 import os
 import queue
+import re
+import shutil
 import subprocess
+import sys
 import threading
 import time
 
 import numpy as np
 import sounddevice as sd
-from piper.voice import PiperVoice
-from piper.config import SynthesisConfig
 
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
-from ament_index_python.packages import get_package_share_directory
 
 from std_msgs.msg import Bool, Empty, Float32, String
 from alfie_msgs.msg import SpeechRequest
@@ -80,24 +96,27 @@ MAX_PAUSE_S = 15.0
 SINK_CHECK_S = 2.0
 
 
+TAG = re.compile(r"<[^<>]{1,40}>")
+
+
+def without_tags(text):
+    """Text as heard: sound tags removed, spaces tidied."""
+    return re.sub(r"\s+", " ", TAG.sub(" ", text)).strip()
+
+
 class AlfieTTS(Node):
     def __init__(self):
 
         super().__init__('alfie_speech')
 
-        # Get package voices directory
-        package_share_directory = get_package_share_directory('alfie_tts')
-        voices_dir = os.path.join(package_share_directory, 'voices')
-
-        self.model_path = os.path.join(voices_dir, 'en_US-libritts_r-medium.onnx')
-        self.config_path = os.path.join(voices_dir, 'en_US-libritts_r-medium.onnx.json')
-        self.speaker_id = 623
-        #candidates = [65, 66, 67, 76, 515, 617, 623, 903 ]
-        self.length_scale = 0.95  # >1.0 slows down speech (1.1 = 10% slower)
-        self.noise_scale = 0.667  # controls pitch variation
-        self.noise_w = 0.8  # controls phoneme duration variation
-        self.playback_rate_scale = 0.95  # <1.0 lowers pitch, >1.0 raises pitch
-        self.use_cuda = False
+        self.libra_model_dir = os.path.expanduser(
+            self.declare_parameter('libra_model_dir', '~/libra-tts/model').value)
+        self.libra_voice = self.declare_parameter('libra_voice', 'sam').value
+        self.libra_style = self.declare_parameter('libra_style', '').value or None
+        self.libra_tempo = float(self.declare_parameter('libra_tempo', 1.10).value)
+        self.libra_pitch = float(self.declare_parameter('libra_pitch', 0.5).value)  # semitones
+        self._fx_cmd = None
+        self.libra = None
         self.latency = 0.15
         self.speaking = False
 
@@ -113,7 +132,7 @@ class AlfieTTS(Node):
         self._volume = None
 
         # Resolve and select the reSpeaker sink as the default PulseAudio sink.
-        # (PulseAudio resamples our 22.05 kHz synthesis to the reSpeaker's 16 kHz.)
+        # (PulseAudio resamples our 24 kHz synthesis to the reSpeaker's 16 kHz.)
         # The sink can be missing at startup (PipeWire hasn't registered it yet,
         # or the board is mid re-enumeration), and when the board drops off USB
         # and comes back it re-registers under a new name while WirePlumber
@@ -141,14 +160,7 @@ class AlfieTTS(Node):
         self.level_pub = self.create_publisher(Float32, 'tts/level', best_effort)
         self.spoken_pub = self.create_publisher(String, 'tts/spoken', reliable)
 
-        self.voice = PiperVoice.load(self.model_path, self.config_path, use_cuda=self.use_cuda)
-        self.out_rate = int(self.voice.config.sample_rate * self.playback_rate_scale)
-        self.syn_config = SynthesisConfig(
-            speaker_id=self.speaker_id,
-            length_scale=self.length_scale,
-            noise_scale=self.noise_scale,
-            noise_w_scale=self.noise_w,
-        )
+        self._load_libra()
 
         # Callbacks only enqueue or flip flags; the blocking work lives on the two
         # threads below. Speech requests get their own mutually exclusive group so
@@ -172,6 +184,35 @@ class AlfieTTS(Node):
 
         # Publish initial state (not speaking)
         self.publish_speaking(False)
+
+    def _load_libra(self):
+        from alfie_tts.libra_stream import LibraStream
+        t = time.monotonic()
+        self.libra = LibraStream(self.libra_model_dir, voice=self.libra_voice,
+                                 style=self.libra_style)
+        self.libra.warm_up()
+        self.out_rate = self.libra.sample_rate
+        self._fx_cmd = self._sox_command(self.out_rate)
+        self.get_logger().info(
+            f"Libra TTS ready: voice {self.libra_voice}, style {self.libra_style or '-'}, "
+            f"{self.out_rate} Hz ({time.monotonic() - t:.1f} s to load and warm up)")
+
+    def _sox_command(self, rate):
+        """sox pipeline for libra_tempo / libra_pitch, or None when both are neutral
+        (or sox is missing)."""
+        fx = []
+        if abs(self.libra_tempo - 1.0) > 1e-3:
+            fx += ['tempo', '-s', f'{self.libra_tempo:g}']
+        if abs(self.libra_pitch) > 1e-3:
+            fx += ['pitch', f'{self.libra_pitch * 100:g}']
+        if not fx:
+            return None
+        if shutil.which('sox') is None:
+            self.get_logger().error("sox not found: libra_tempo / libra_pitch ignored")
+            return None
+        raw = ['-t', 'raw', '-r', str(rate), '-e', 'signed', '-b', '16', '-c', '1', '-']
+        self.get_logger().info(f"Voice effects: {' '.join(fx)}")
+        return ['sox', '--buffer', '1024', '-q'] + raw + raw + fx
 
     def _select_respeaker_sink(self):
         """Find the reSpeaker sink and make it the default. Returns True if found."""
@@ -273,7 +314,8 @@ class AlfieTTS(Node):
         self._max_turn_seen = max(self._max_turn_seen, msg.turn_id)
         if msg.text:
             self.get_logger().info(f"Speech request [{msg.turn_id}]: {msg.text}")
-        self._requests.put((self._gen, msg.text, msg.turn_id, msg.more_follows, msg.volume))
+        self._requests.put((self._gen, msg.text, msg.turn_id, msg.more_follows, msg.volume,
+                            msg.style))
 
     def stop_callback(self, msg):
         # User started talking over the robot, or the agent superseded the
@@ -311,25 +353,87 @@ class AlfieTTS(Node):
 
     def _synth_loop(self):
         while rclpy.ok():
-            gen, text, turn_id, more, volume = self._requests.get()
+            gen, text, turn_id, more, volume, style = self._requests.get()
             if gen != self._gen:
                 continue
-            audio = None
-            if text.strip():
-                parts = []
-                try:
-                    for chunk in self.voice.synthesize(text, self.syn_config):
-                        if gen != self._gen:
-                            break
-                        parts.append(np.frombuffer(chunk.audio_int16_bytes, dtype=np.int16))
-                except Exception as e:
-                    self.get_logger().error(f"Synthesis failed: {e}")
-                if gen != self._gen:
-                    continue
-                audio = np.concatenate(parts) if parts else None
-                if audio is None:
-                    continue
-            self._audio.put((gen, text, audio, more, volume))
+            if not text.strip():
+                self._audio.put((gen, text, None, more, volume, True))  # end-of-reply marker
+                continue
+            try:
+                self._synth_libra(gen, text, more, volume, style)
+            except Exception as e:
+                self.get_logger().error(f"Synthesis failed: {e}")
+
+    def _style(self, request_style):
+        """(style, pace) for a request: its own if Libra knows it, else the default."""
+        words = (request_style or '').lower().replace(',', ' ').split()
+        if not words:
+            return None, None
+        pace = words.pop() if words[-1] in ('slow', 'fast') else None
+        style = ' '.join(words) or self.libra_style or 'calm'
+        if style not in self.libra.styles:
+            self.get_logger().warn(f"unknown style {request_style!r}; using the normal voice")
+            return None, None
+        return style, pace
+
+    def _clean_tags(self, text):
+        """Keep the sound tags Libra was trained on; drop any other <...>."""
+        known = set(self.libra.tags)
+        return re.sub(r"\s+", " ", TAG.sub(lambda m: m.group(0) if m.group(0) in known else " ",
+                                           text)).strip()
+
+    def _synth_libra(self, gen, text, more, volume, request_style=''):
+        """Queue each chunk the moment it is made (more=True keeps the stream open
+        between chunks), then an empty `final` item carrying the request's `more`:
+        the clause is published on tts/spoken once that is reached. With voice
+        effects the chunks go through one sox process and are queued as sox
+        returns them."""
+        def put(pcm):
+            if len(pcm) and gen == self._gen:
+                self._audio.put((gen, heard, pcm, True, volume, False))
+
+        style, pace = self._style(request_style)
+        speak = self._clean_tags(text)
+        heard = without_tags(text)
+        if not re.search(r"\w", without_tags(speak)) and not TAG.search(speak):
+            self._audio.put((gen, heard, np.zeros(0, np.int16), more, volume, True))
+            return
+        chunks = self.libra.stream(speak, cancelled=lambda: gen != self._gen,
+                                   style=style, pace=pace)
+        to_pcm = lambda c: (np.clip(c, -1.0, 1.0) * 32767).astype(np.int16)  # noqa: E731
+        if self._fx_cmd is None:
+            for chunk in chunks:
+                put(to_pcm(chunk))
+        else:
+            proc = subprocess.Popen(self._fx_cmd, stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, bufsize=0)
+
+            def read():
+                carry = b''
+                while True:
+                    data = os.read(proc.stdout.fileno(), 8192)
+                    if not data:
+                        return
+                    data, carry = carry + data, b''
+                    if len(data) % 2:
+                        data, carry = data[:-1], data[-1:]
+                    put(np.frombuffer(data, np.int16))
+
+            reader = threading.Thread(target=read, daemon=True)
+            reader.start()
+            try:
+                for chunk in chunks:
+                    if gen != self._gen:
+                        break
+                    proc.stdin.write(to_pcm(chunk).tobytes())
+                proc.stdin.close()      # flush sox's tail
+                reader.join(timeout=5.0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+        if gen == self._gen:
+            self._audio.put((gen, heard, np.zeros(0, np.int16), more, volume, True))
 
     # --- playback thread ---
 
@@ -383,7 +487,7 @@ class AlfieTTS(Node):
                 self.publish_speaking(False)
                 continue
 
-            item_gen, text, audio, more, volume = item
+            item_gen, text, audio, more, volume, final = item
             if item_gen != self._gen:
                 continue
             gen = item_gen
@@ -391,6 +495,8 @@ class AlfieTTS(Node):
             more_deadline = time.monotonic() + MORE_FOLLOWS_TIMEOUT_S
             if audio is None:
                 continue  # end-of-reply marker
+            if stream is None and not len(audio):
+                continue  # a clause's done marker after a stop: nothing to open for
             if stream is None:
                 self.set_volume(volume)
                 try:
@@ -399,7 +505,7 @@ class AlfieTTS(Node):
                     self.get_logger().error(f"Could not open output stream: {e}")
                     continue
                 self.publish_speaking(True)
-            if self._play_clause(stream, audio, gen):
+            if self._play_clause(stream, audio, gen) and final:
                 m = String()
                 m.data = text
                 self.spoken_pub.publish(m)
@@ -432,7 +538,26 @@ class AlfieTTS(Node):
         return gen == self._gen
 
 
+LIBRA_PYTHON = os.path.expanduser('~/libra-tts/.venv/bin/python')
+
+
+def _ensure_libra_python():
+    """Re-exec under the Libra venv when libra_tts isn't importable here (system
+    python, or a respawn under a launch that predates the switch)."""
+    try:
+        import libra_tts  # noqa: F401
+        return
+    except ImportError:
+        pass
+    if os.environ.get('ALFIE_TTS_REEXEC') or not os.path.exists(LIBRA_PYTHON):
+        raise SystemExit(f"libra_tts is not importable and {LIBRA_PYTHON} can't provide it; "
+                         "set up ~/libra-tts (alfie_tts/libra_stream.py)")
+    os.environ['ALFIE_TTS_REEXEC'] = '1'
+    os.execv(LIBRA_PYTHON, [LIBRA_PYTHON] + sys.argv)
+
+
 def main(args=None):
+    _ensure_libra_python()
     rclpy.init(args=args)
     alfietts = AlfieTTS()
 

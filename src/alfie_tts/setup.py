@@ -1,5 +1,4 @@
 from setuptools import find_packages, setup
-from glob import glob
 
 package_name = 'alfie_tts'
 
@@ -11,9 +10,8 @@ setup(
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
-        ('share/' + package_name + '/voices', glob('voices/*')),
     ],
-    install_requires=['setuptools', 'piper-tts', 'sounddevice'],
+    install_requires=['setuptools', 'sounddevice'],
     zip_safe=True,
     maintainer='alfie',
     maintainer_email='alansrobotlab@gmail.com',

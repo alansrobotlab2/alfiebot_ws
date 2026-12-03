@@ -67,6 +67,9 @@ def generate_launch_description():
     return LaunchDescription([
 
         DeclareLaunchArgument(
+            'tts_voice', default_value='sam',
+            description='Libra voice: nina sofia aliya maya omar jon bob sam'),
+        DeclareLaunchArgument(
             'launch_init', default_value='true',
             description='Run robot_init at startup (head zero, arm tuck, back calibration)'),
 
@@ -274,11 +277,16 @@ def generate_launch_description():
             respawn=True
         ),
 
+        # TTS: Libra TTS on the GPU (alfie_tts); the node runs itself on the
+        # ~/libra-tts venv's interpreter, where PyTorch and libra_tts live.
         Node(
             package='alfie_tts',
             namespace='alfie',
             executable='alfietts',
             name='tts_node',
+            # Sam a little quicker and younger for a small robot (sox tempo + pitch)
+            parameters=[{'libra_voice': LaunchConfiguration('tts_voice'),
+                         'libra_tempo': 1.10, 'libra_pitch': 0.5}],
             output='screen',
             emulate_tty=True,
             sigterm_timeout='5',  # Wait 5 seconds for graceful shutdown
