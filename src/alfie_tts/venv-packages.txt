@@ -1,0 +1,12 @@
+# The alfie_tts node's venv: `ros2 run alfie_tts setup_venv` builds it.
+# One package per line, "name==version [index-url]". torch / triton come from the
+# PyTorch CUDA 13.2 index (Jetson AGX Orin, JetPack 7.2; the build the Isaac-GR00T
+# venv uses), the rest from PyPI. numpy stays on 1.x: ROS Jazzy's generated
+# message modules are built against it.
+torch==2.13.0       https://download.pytorch.org/whl/cu132
+triton==3.7.1       https://download.pytorch.org/whl/cu132
+numpy==1.26.4
+tokenizers==0.23.3
+safetensors==0.8.0
+huggingface-hub==2.5.0
+sounddevice==0.5.6

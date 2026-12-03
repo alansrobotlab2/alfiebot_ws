@@ -2,10 +2,12 @@
 tts_node — speech out of the reSpeaker, one reply streamed as clauses.
 
 Voice: Libra TTS (0.3B, GPU, ``libra_voice``, default sam), streamed so a clause
-starts playing ~0.15 s after it arrives (libra_stream.py). PyTorch and libra_tts
-live in the ~/libra-tts venv; started under any other python, the node re-executes
-itself with that venv's interpreter (``main``), so plain `ros2 run` and a respawn
-under an old launch both work.
+starts playing ~0.15 s after it arrives (libra_stream.py). The Libra code is
+vendored (alfie_tts/libra_tts); PyTorch lives in the package's venv
+(~/.alfie_tts/venv, built by `ros2 run alfie_tts setup_venv`) and the weights are
+fetched on the first start (model_manager.py). Started under any other python,
+the node re-executes itself with the venv's interpreter (``main``), so plain
+`ros2 run` and a respawn under an old launch both work.
 
 Per request: ``style`` (SpeechRequest.style, "excited" or "calm slow"; '' = the
 node's ``libra_style``) and inline sound tags in the text (<laugh>, <sigh>, ...).
@@ -109,8 +111,8 @@ class AlfieTTS(Node):
 
         super().__init__('alfie_speech')
 
-        self.libra_model_dir = os.path.expanduser(
-            self.declare_parameter('libra_model_dir', '~/libra-tts/model').value)
+        # '' = ~/.alfie_tts/models/libra-tts, downloaded on the first start
+        self.libra_model_dir = self.declare_parameter('libra_model_dir', '').value
         self.libra_voice = self.declare_parameter('libra_voice', 'sam').value
         self.libra_style = self.declare_parameter('libra_style', '').value or None
         self.libra_tempo = float(self.declare_parameter('libra_tempo', 1.10).value)
@@ -187,8 +189,10 @@ class AlfieTTS(Node):
 
     def _load_libra(self):
         from alfie_tts.libra_stream import LibraStream
+        from alfie_tts.model_manager import ensure_model
         t = time.monotonic()
-        self.libra = LibraStream(self.libra_model_dir, voice=self.libra_voice,
+        model = ensure_model(self.libra_model_dir or None, log=self.get_logger().info)
+        self.libra = LibraStream(str(model), voice=self.libra_voice,
                                  style=self.libra_style)
         self.libra.warm_up()
         self.out_rate = self.libra.sample_rate
@@ -538,26 +542,24 @@ class AlfieTTS(Node):
         return gen == self._gen
 
 
-LIBRA_PYTHON = os.path.expanduser('~/libra-tts/.venv/bin/python')
-
-
-def _ensure_libra_python():
-    """Re-exec under the Libra venv when libra_tts isn't importable here (system
-    python, or a respawn under a launch that predates the switch)."""
-    try:
-        import libra_tts  # noqa: F401
+def _ensure_venv_python():
+    """Re-exec under the package's venv unless already running on it (started by
+    system python, or respawned under a launch that predates the switch). Checked
+    by prefix, not by `import torch`: ~/.local may hold some other PyTorch."""
+    from alfie_tts.model_manager import venv_python
+    py = str(venv_python())
+    venv = os.path.realpath(os.path.dirname(os.path.dirname(py)))
+    if os.path.realpath(sys.prefix) == venv:
         return
-    except ImportError:
-        pass
-    if os.environ.get('ALFIE_TTS_REEXEC') or not os.path.exists(LIBRA_PYTHON):
-        raise SystemExit(f"libra_tts is not importable and {LIBRA_PYTHON} can't provide it; "
-                         "set up ~/libra-tts (alfie_tts/libra_stream.py)")
+    if os.environ.get('ALFIE_TTS_REEXEC') or not os.path.exists(py):
+        raise SystemExit(f"PyTorch is not importable and there is no venv at {py}: "
+                         "run `ros2 run alfie_tts setup_venv` once on this machine")
     os.environ['ALFIE_TTS_REEXEC'] = '1'
-    os.execv(LIBRA_PYTHON, [LIBRA_PYTHON] + sys.argv)
+    os.execv(py, [py] + sys.argv)
 
 
 def main(args=None):
-    _ensure_libra_python()
+    _ensure_venv_python()
     rclpy.init(args=args)
     alfietts = AlfieTTS()
 

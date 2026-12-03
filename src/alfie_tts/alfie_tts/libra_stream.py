@@ -10,8 +10,9 @@ then every ``chunk_frames``: speech starts after ~0.1-0.2 s and, generating
 
 It re-implements ``TorchBackend.generate`` for a single utterance and calls
 ``CodecDecoder`` one chunk at a time, so it depends on Libra's internals: it is
-written against the snapshot installed in ~/libra-tts (libra-tts 0.1.1,
-weights Ekam/Libra-TTS@a29b9e6) and checks for the pieces it uses at load.
+written against the copy vendored in ``alfie_tts/libra_tts`` (libra-tts 0.1.1,
+see VENDORED.md; weights Ekam/Libra-TTS@a29b9e6) and checks for the pieces it
+uses at load.
 Same prompt, sampling and seeds as ``synthesize``, so the speech matches it
 apart from the end-of-utterance trim (``end_run_on``), done here on the fly.
 """
@@ -27,8 +28,8 @@ class LibraStream:
     def __init__(self, model_dir, voice='sam', style=None, pace=None, seed=0,
                  first_frames=3, chunk_frames=6, compile=False, cache_frames=512):
         import torch
-        from libra_tts import LibraTTS
-        from libra_tts.torch_backend import CodecDecoder, _decode_step, _rms  # noqa: F401
+        from alfie_tts.libra_tts import LibraTTS
+        from alfie_tts.libra_tts.torch_backend import CodecDecoder, _decode_step, _rms  # noqa: F401
         self.torch = torch
         self.tts = LibraTTS(model_dir, backend='cuda', compile=compile)
         self.be = self.tts.backend
@@ -69,8 +70,8 @@ class LibraStream:
         return self.tts.tags
 
     def _prompts(self, text, lang, style, pace):
-        from libra_tts.frontend import language_runs
-        from libra_tts.prompt import build_prompt
+        from alfie_tts.libra_tts.frontend import language_runs
+        from alfie_tts.libra_tts.prompt import build_prompt
         runs = language_runs(text) if lang == 'auto' else [(lang, text)]
         instruction = self.cfg.style_text(style, pace)
         style_ids = self.tts.tok.encode_style(instruction) if instruction else None
