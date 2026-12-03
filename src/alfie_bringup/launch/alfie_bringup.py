@@ -537,30 +537,13 @@ def generate_launch_description():
             respawn=True
         ),
 
-        # Navigation frames (PLACEHOLDERS — MEASURE ON HARDWARE). See constraint
-        # #7: reconcile the URDF neck kinematics before trusting camera/IMU poses.
-        # base_footprint: wheelbase centre, x forward (REP-103). The URDF base_link
-        # is a CAD frame with forward = -y, left = +x, hence the +90 deg yaw.
-        # TODO z = base_link height above the floor.
-        static_tf('tf_base_footprint', '0.0454', '0.0013', '0.0', '1.5707963', '0', '0',
-                  'base_footprint', 'base_link'),
+        # base_footprint, the stereo camera and its optical frames are in the URDF.
+        # See constraint #7 (foundations.launch.py): reconcile the URDF neck
+        # kinematics before trusting camera/IMU poses.
         # IMU: static neck-top mount, treated as rigid to base. The -90 deg yaw keeps
         # imu_link aligned with base_footprint (as before the base_link fix). TODO x y z.
         static_tf('tf_imu_link', '0.0', '0.0', '0.0', '-1.5707963', '0', '0',
                   'base_link', 'imu_link'),
-        # Camera body on the head: x forward, z up at zero neck angles (head_link is
-        # x up / y back / z right). Translation = midpoint of the URDF eye_glass
-        # meshes; the camera is not in the URDF yet. TODO measure.
-        static_tf('tf_stereo_camera_link', '0.0073', '0.0002', '0.1021',
-                  '0', '-1.5707963', '-3.1415927',
-                  'head_link', 'stereo_camera_link'),
-        # Optical frames: ROS optical convention (z fwd, x right) = yaw=-pi/2, roll=-pi/2,
-        # +/- half the baseline along stereo_camera_link y (left = +y).
-        # TODO baseline from calibration (Tx = -fx * baseline); placeholder 0.06.
-        static_tf('tf_left_optical', '0', '0.03', '0', '-1.5707963', '0', '-1.5707963',
-                  'stereo_camera_link', 'left_camera_optical_frame'),
-        static_tf('tf_right_optical', '0', '-0.03', '0', '-1.5707963', '0', '-1.5707963',
-                  'stereo_camera_link', 'right_camera_optical_frame'),
 
         Node(
             package='foxglove_bridge',

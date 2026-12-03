@@ -34,8 +34,11 @@
     static_mapper:
       # Wide 352x256 stereo: depth error grows ~z^2, past ~3 m it is mostly noise.
       projective_integrator_max_integration_distance_m: 3.0
-      # Obstacles for the 2D map: everything from just above the floor up to
-      # the top of the head, measured in the odom frame (floor = 0).
+      # Floor-plan grid: a cell is occupied when ANYTHING in its column between
+      # these heights is. Measured in odom (floor = 0, from the URDF's
+      # base_footprint). min: stereo error puts floor points up to ~6 cm off at
+      # 2 m, so lower values paint the floor as obstacles; objects shorter than
+      # this are not seen. max: just above the top of the head.
       esdf_slice_height: 0.1
-      esdf_slice_min_height: 0.05
+      esdf_slice_min_height: 0.1
       esdf_slice_max_height: 1.2

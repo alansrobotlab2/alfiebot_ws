@@ -489,13 +489,6 @@
       <material name="plastic_black"/>
     </visual>
     <visual>
-      <origin xyz="0.0071363 0.0002454 0.0970189" rpy="-1.5707964 0. -1.5707964"/>
-      <geometry>
-        <mesh filename="package://alfie_urdf/meshes/oakd_lite.obj" scale="1. 1. 1."/>
-      </geometry>
-      <material name="plastic_black"/>
-    </visual>
-    <visual>
       <origin xyz="-0. -0. -0.01725" rpy="-3.1415927 0. -1.5707964"/>
       <geometry>
         <mesh filename="package://alfie_urdf/meshes/active_horn.obj" scale="1. 1. 1."/>
@@ -1710,5 +1703,41 @@
       <material name="plastic_white"/>
     </visual>
   </link>
+
+  <!-- Navigation and camera frames (hand-written, not from CAD).
+       base_footprint: on the floor at the wheelbase centre, x forward, y left
+       (REP-103). base_link is the CAD frame (forward = -y, left = +x), hence the
+       +90 deg yaw; z = 0.058 is the lowest point of the mecanum meshes. -->
+  <link name="base_footprint"/>
+  <joint name="base_footprint_joint" type="fixed">
+    <origin xyz="0.0454 0.0013 0.058" rpy="0 0 1.5707963"/>
+    <parent link="base_footprint"/>
+    <child link="base_link"/>
+  </joint>
+
+  <!-- Stereo camera body: midpoint between the two lenses, x forward, y left,
+       z up at zero neck angles (head_link is x up / y back / z right).
+       PLACEHOLDER position (midpoint of the eye_glass meshes): MEASURE. -->
+  <link name="stereo_camera_link"/>
+  <joint name="stereo_camera_joint" type="fixed">
+    <origin xyz="0.0073 0.0002 0.1021" rpy="-3.1415927 -1.5707963 0"/>
+    <parent link="head_link"/>
+    <child link="stereo_camera_link"/>
+  </joint>
+
+  <!-- Optical frames (z forward, x right, y down), +/- half the baseline.
+       PLACEHOLDER baseline 0.06 m: set from calibration (Tx = -fx * baseline). -->
+  <link name="left_camera_optical_frame"/>
+  <joint name="left_camera_optical_joint" type="fixed">
+    <origin xyz="0 0.03 0" rpy="-1.5707963 0 -1.5707963"/>
+    <parent link="stereo_camera_link"/>
+    <child link="left_camera_optical_frame"/>
+  </joint>
+  <link name="right_camera_optical_frame"/>
+  <joint name="right_camera_optical_joint" type="fixed">
+    <origin xyz="0 -0.03 0" rpy="-1.5707963 0 -1.5707963"/>
+    <parent link="stereo_camera_link"/>
+    <child link="right_camera_optical_frame"/>
+  </joint>
 
 </robot>

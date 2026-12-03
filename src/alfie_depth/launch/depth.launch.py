@@ -7,7 +7,7 @@ Stereo depth + occupancy mapping (Isaac ROS 4.6 light ESS + nvblox).
       -> RectifyNode x2  (GPU)
       -> light ESS       (format -> resize 480x288 -> normalize -> TensorRT -> decoder)
       -> DisparityToDepth
-      -> nvblox          (TSDF in odom, 2D ESDF slice / occupancy grid, mesh)
+      -> nvblox          (TSDF in odom -> floor-plan grid on /alfie/depth/occupancy_grid)
 
 Everything lives under /alfie/depth. Layers on top of the running bringup, which
 provides the camera streams, odom -> base_footprint and the robot TF (/alfie/tf).
@@ -213,6 +213,8 @@ def generate_launch_description():
                 ('camera_0/depth/camera_info', 'left/camera_info_resize'),
                 ('camera_0/color/image', 'left/image_resize'),
                 ('camera_0/color/camera_info', 'left/camera_info_resize'),
+                # The floor-plan grid for navigation (nav_msgs/OccupancyGrid, odom)
+                ('~/static_occupancy_grid', f'{NS}/occupancy_grid'),
             ])],
     )
 
