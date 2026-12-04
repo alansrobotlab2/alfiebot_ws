@@ -44,6 +44,7 @@ setup(
             'master_low_status = alfie_bringup.master_low_status:main',
             'command_mux = alfie_bringup.command_mux:main',
             'idle_behavior = alfie_bringup.idle_behavior:main',
+            'doa_calibrate = alfie_bringup.doa_calibrate:main',
             'jetson_stats = alfie_bringup.jetson_stats:main',
             'gstreamer_camera_node = alfie_bringup.gstreamer_camera_node:main',
             'gstreamer_camera_node_hw = alfie_bringup.gstreamer_camera_node_hw:main',

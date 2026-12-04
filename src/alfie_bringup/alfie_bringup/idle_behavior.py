@@ -15,11 +15,14 @@ outranks it, so this only shows through when nothing else owns the head/eyes.
 
       wander  — small open-loop sinusoidal look-around.
       attend  — look at whoever is talking / nearby:
-                * yaw turns toward the reSpeaker direction-of-arrival while the
-                  ASR's VAD (`vad/speech`) reports speech — the XVF3800's own
+                * yaw turns toward the reSpeaker direction-of-arrival (its
+                  selected beam azimuth, `doa_source: beams`) while the
+                  ASR's VAD (`vad/speech`) reports speech, unless a face has
+                  been in view within `doa_face_hold_sec` (a face beats DOA) — the XVF3800's own
                   speech flag fires on room noise — ignored while Alfie speaks.
                 * pitch (and a yaw refinement) centers the nearest face (largest
-                  box) at `face_rate_hz`. `face_backend: yunet` runs OpenCV's
+                  box; a face alfie_face recognizes beats a bigger unknown one)
+                  at `face_rate_hz`. `face_backend: yunet` runs OpenCV's
                   YuNet on the CPU over the left_wide camera (~10 ms, no GPU);
                   `nanoowl` polls the on-demand `nanoowl/detect` service with
                   "a face" (GPU — paused for a conversation turn so it doesn't
@@ -43,15 +46,16 @@ outranks it, so this only shows through when nothing else owns the head/eyes.
 import bisect
 import collections
 import math
+import types
 
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rcl_interfaces.msg import SetParametersResult
 
-from std_msgs.msg import Bool, Empty, Float32, String
+from std_msgs.msg import Bool, Empty, Float32, Float32MultiArray, String
 from sensor_msgs.msg import CompressedImage
-from alfie_msgs.msg import Doa, EyeCmd, HeadCmd, HeadState, ServoCmd, Speaking
+from alfie_msgs.msg import Doa, EyeCmd, Faces, HeadCmd, HeadState, ServoCmd, Speaking
 from alfie_msgs.srv import Detect
 
 YAW, PITCH, ROLL = 0, 1, 2  # HeadCmd.servos / HeadState.servos order
@@ -113,6 +117,11 @@ class IdleBehaviorNode(Node):
         self.declare_parameter('settle_sec', 0.5)       # ...and target unchanged this long
         # attend: DOA
         # Calibrated 2026-10-18: front 180, left 91, behind 1 -> angle decreases CCW.
+        # Re-checked 2026-12-03 with the ring pointing at the speaker: right 266,
+        # right-rear 302 (both fit). Readings the chip merely *held* (from before
+        # a turn / before speech) are not evidence: an earlier "front reads 345"
+        # was such a held value. `ros2 run alfie_bringup doa_calibrate` measures
+        # fresh readings from four sides and sets these live.
         self.declare_parameter('doa_sign', -1.0)         # +1: DOA angle increases CCW
         self.declare_parameter('doa_offset_deg', 180.0)  # DOA reading when speaker is dead ahead
         self.declare_parameter('doa_fresh_deg', 3.0)     # post-turn: reading must move this much
@@ -130,6 +139,21 @@ class IdleBehaviorNode(Node):
         # standing, and a level gaze can miss the face to lock onto.
         self.declare_parameter('doa_pitch_up_deg', 15.0)
         self.declare_parameter('speaking_holdoff_sec', 0.7)  # ignore DOA after own TTS
+        # A face in view beats DOA: while a face has been confirmed this recently,
+        # DOA never turns the head (it is logged, with verbose, as 'face').
+        # DOA reflections / fan noise read tens of degrees off, so it would turn
+        # the head away from the person it is looking at. 0 = DOA always turns.
+        self.declare_parameter('doa_face_hold_sec', 2.0)
+        # Where the speaker direction comes from. 'beams': respeaker/beams, the
+        # XVF3800's selected output beam azimuth (AUDIO_MGR_SELECTED_AZIMUTHS[0],
+        # falling back to the auto-select beam). 'doa': respeaker/doa (DOA_VALUE),
+        # which only moves when the chip's own speech detector fires - measured
+        # 2026-12-03 it never fired in 151 samples of speech from four sides and
+        # sat at 181 deg (fit error 83 deg); the selected beam fit within 16 deg
+        # with the same calibration (front ~180, decreasing CCW). Speech timing
+        # comes from the ASR's VAD either way.
+        self.declare_parameter('doa_source', 'beams')
+        self.declare_parameter('doa_face_min_width', 0.05)  # normalized; ~2.5 m away
         # attend: faces
         self.declare_parameter('face_enabled', True)
         self.declare_parameter('face_backend', 'yunet')  # 'yunet' (CPU) | 'nanoowl' (GPU)
@@ -228,6 +252,10 @@ class IdleBehaviorNode(Node):
         self.speech_gate = str(g('speech_gate').value)
         self.doa_onset_delay = float(g('doa_onset_delay_sec').value)
         self.doa_tail = float(g('doa_tail_sec').value)
+        self.doa_face_hold = float(g('doa_face_hold_sec').value)
+        self.doa_source = str(g('doa_source').value)
+        self.beams_t = -1e9   # last usable beam reading (monotonic node time)
+        self.doa_face_min_width = float(g('doa_face_min_width').value)
         self.face_enabled = bool(g('face_enabled').value)
         self.face_prompt = str(g('face_prompt').value)
         self.face_backend = str(g('face_backend').value)
@@ -310,6 +338,7 @@ class IdleBehaviorNode(Node):
         self.target_changed = 0.0   # time the target last moved
         self.last_attention = 0.0   # last accepted DOA or face fix
         self.last_face = 0.0
+        self.face_seen = 0.0   # last real face fix, carried through Alfie's speech
         self.doa_buf = []           # recent head-relative DOA (rad, CCW+)
         self.last_doa_angle = None  # latest raw DOA reading (deg)
         self.doa_stale_angle = None  # raw reading held from before the last turn
@@ -335,6 +364,9 @@ class IdleBehaviorNode(Node):
         if self.head_enabled and self.head_mode == 'attend':
             self.create_subscription(HeadState, 'low/headstate', self._on_head_state, qos)
             self.create_subscription(Doa, 'respeaker/doa', self._on_doa, qos)
+            if self.doa_source == 'beams':
+                self.create_subscription(
+                    Float32MultiArray, 'respeaker/beams', self._on_beams, qos)
             self.create_subscription(Speaking, 'speaking', self._on_speaking, qos)
             self.create_subscription(Bool, 'vad/speech', self._on_vad, qos)
             if self.nod_enabled:
@@ -344,6 +376,11 @@ class IdleBehaviorNode(Node):
                 self.create_subscription(
                     HeadCmd, f'cmd/head/{src}', self._on_higher_source, qos)
             self.face_cli = self.create_client(Detect, str(g('face_service').value))
+            # alfie_face's recognized faces (same left_wide frame): a new face to
+            # look at is a known person before a bigger stranger.
+            self.known_faces = (0.0, [])  # (time, [(cx, cy)]) of named faces
+            if self.face_enabled:
+                self.create_subscription(Faces, 'faces', self._on_known_faces, qos)
             self.yunet = None
             self.face_img = None
             if self.face_enabled and self.face_backend == 'yunet':
@@ -364,9 +401,24 @@ class IdleBehaviorNode(Node):
             self.get_logger().debug(msg)
 
     def _on_set_verbose(self, params):
+        # Settable at runtime: verbose, and the DOA calibration (doa_calibrate
+        # writes doa_sign / doa_offset_deg here once it has measured them).
         for p in params:
             if p.name == 'verbose':
                 self.verbose = bool(p.value)
+            elif p.name == 'doa_sign':
+                self.doa_sign = 1.0 if float(p.value) >= 0 else -1.0
+            elif p.name == 'doa_offset_deg':
+                self.doa_offset = math.radians(float(p.value))
+            elif p.name == 'doa_face_hold_sec':
+                self.doa_face_hold = float(p.value)
+            else:
+                continue
+            # This callback also runs for each declare_parameter in __init__,
+            # before the DOA state exists: only a later (runtime) set gets here.
+            if p.name != 'verbose' and hasattr(self, 'doa_buf'):
+                self.doa_buf.clear()
+                self.get_logger().info(f'{p.name} = {p.value}')
         return SetParametersResult(successful=True)
 
     def _now(self) -> float:
@@ -545,7 +597,25 @@ class IdleBehaviorNode(Node):
             return 'moving'
         return None
 
+    def _on_beams(self, msg: Float32MultiArray) -> None:
+        d = msg.data
+        if len(d) < 10:
+            return
+        az = d[8] if not math.isnan(d[8]) else d[3]   # selected beam, else auto-select
+        if math.isnan(az):
+            return
+        self.beams_t = self._now()
+        # No chip speech flag here (that flag is the unreliable part): only the
+        # ASR's VAD gates these samples.
+        self._on_doa_sample(types.SimpleNamespace(angle=int(round(az)) % 360,
+                                                  speech_detected=False))
+
     def _on_doa(self, msg: Doa) -> None:
+        if self.doa_source == 'beams' and self._now() - self.beams_t < 1.0:
+            return  # beams are flowing; DOA_VALUE only if they stop
+        self._on_doa_sample(msg)
+
+    def _on_doa_sample(self, msg) -> None:
         now = self._now()
         # The first reading after startup is whatever the chip was holding: leave
         # doa_changed_t at 0 so it counts as held, not freshly changed.
@@ -575,6 +645,10 @@ class IdleBehaviorNode(Node):
         self.last_attention = now
         if abs(mean) < self.doa_deadband:
             return  # already facing the speaker
+        if self.doa_face_hold > 0.0 and now - self.face_seen < self.doa_face_hold:
+            self._detail(f'DOA {msg.angle} deg ({math.degrees(mean):+.0f} deg) ignored: '
+                         'looking at a face')
+            return  # someone is in view: keep looking at them
         yaw = self._unwind(self.cur[0] + self.yaw_sign * mean)
         self._detail(
             f'DOA {msg.angle} deg ({math.degrees(mean):+.0f} deg) at yaw '
@@ -714,11 +788,13 @@ class IdleBehaviorNode(Node):
                 boxes = [b for b in boxes if b[0] >= self.face_acquire_score]
                 if not boxes:
                     return
-            best = max(boxes, key=lambda b: (b[3] - b[1]) * (b[4] - b[2]))  # ~nearest
+            best = max(boxes, key=lambda b: (self._is_known(b, now),
+                                             (b[3] - b[1]) * (b[4] - b[2])))  # ~nearest
         score, x0, y0, x1, y1 = best
         dx = (x0 + x1) / 2.0 - 0.5  # + = right of center
         dy = (y0 + y1) / 2.0 - 0.5  # + = below center
         self.last_face = now
+        self.face_seen = now
         self.last_attention = now
         z = aim(best)
         tm = stamp - self.camera_latency if stamp > 0.0 else now  # capture time
@@ -747,6 +823,28 @@ class IdleBehaviorNode(Node):
                 f'face {score:.2f} at ({dx:+.2f}, {dy:+.2f}) -> '
                 f'yaw {z[0]:+.2f} pitch {z[1]:+.2f}')
             self._follow_target(now)
+
+    def _on_known_faces(self, msg: Faces) -> None:
+        now = self._now()
+        self.known_faces = (now, [((f.x0 + f.x1) / 2.0, (f.y0 + f.y1) / 2.0)
+                                  for f in msg.faces if f.name])
+        # alfie_face's faces count for the DOA gate too (this node's own lock
+        # can lapse), but only real, near ones: a known person, or a clear face
+        # (acquire score, >= doa_face_min_width). A 14 px 0.64 blob across the
+        # room (a photo, a false hit) once kept the head from turning to a
+        # speaker behind it.
+        if any(f.name or (f.score >= self.face_acquire_score
+                          and f.x1 - f.x0 >= self.doa_face_min_width)
+               for f in msg.faces):
+            self.face_seen = max(self.face_seen, now)
+
+    def _is_known(self, b, now: float) -> bool:
+        """Is box `b` (score, x0, y0, x1, y1) a face alfie_face has a name for?"""
+        t, centers = self.known_faces
+        if now - t > 1.0 or not centers:
+            return False
+        cx, cy, w = (b[1] + b[3]) / 2.0, (b[2] + b[4]) / 2.0, b[3] - b[1]
+        return any(math.hypot(cx - x, cy - y) < max(0.04, w) for x, y in centers)
 
     def _follow_target(self, now: float) -> None:
         """Aim at the followed face, extrapolated to now (bounded if fixes stop)."""
@@ -797,6 +895,10 @@ class IdleBehaviorNode(Node):
             # Hold the face/attention timers (and skip face polling: mid-nod frames
             # would jitter the pitch) until Alfie finishes talking.
             self.last_face = max(self.last_face, now - self.face_lost + 1.0)
+            # Faces aren't polled while it talks: whoever it was looking at when
+            # it started is still the one it's talking to (for the DOA gate).
+            if now - self.face_seen < self.doa_face_hold:
+                self.face_seen = now
             self.last_attention = now
         elif self.face_enabled:
             self._maybe_request_face(now)
