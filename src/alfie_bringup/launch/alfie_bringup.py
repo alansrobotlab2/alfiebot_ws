@@ -480,6 +480,28 @@ def generate_launch_description():
             respawn=True
         ),
 
+        # Pet recognition (alfie_face/README.md "Pets"): asks nanoowl/detect for
+        # "a dog" about once a second (paused while the agent generates or a
+        # GR00T policy runs), tells the dogs apart with alfie_room's DINOv2.
+        # Publishes pets and pets/arrived, serves pet/enroll for learn_pet.
+        Node(
+            package='alfie_face',
+            namespace='alfie',
+            executable='pet_node',
+            name='pet_node',
+            parameters=[{
+                'prompt': 'a dog',
+                'detect_hz': 1.0,
+                'match_threshold': 0.6,
+                'greet_after_sec': 1800.0,
+            }],
+            output='screen',
+            emulate_tty=True,
+            sigterm_timeout='5',
+            sigkill_timeout='10',
+            respawn=True
+        ),
+
         # On-demand open-vocabulary object detection (NanoOWL / OWL-ViT). Keeps
         # the model warm and holds the latest center-eye frame, but runs inference
         # only when its nanoowl/detect service is called (by the agent's `look`

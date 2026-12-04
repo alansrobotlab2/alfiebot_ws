@@ -27,6 +27,11 @@ and learns faces when asked or from a recognized voice.
   any other name, so one bad frame can't rename anyone. The name stays while
   the face is too small to check again: someone who walks back keeps their name
   for as long as the track follows them.
+- **Facing** (`tracker.facing_from_landmarks`): how far the nose sits from
+  the midpoint of the eyes, along the eye line. 1.0 means looking straight at
+  Alfie; 0.0 means the nose is 0.35 eye-distances off, i.e. side-on. It is
+  taken from the center view when the face is there, and smoothed per track.
+  The agent uses it to tell whether someone talking is talking *to* Alfie.
 - **Matching** (`face_store.py`): each person keeps up to 40 samples. A face
   matches the person with the nearest sample if the similarity is at least
   `match_threshold` (0.42) and `match_margin` (0.05) ahead of the next person.
@@ -57,7 +62,7 @@ and learns faces when asked or from a recognized voice.
 
 | Name | Type | |
 |---|---|---|
-| `faces` | `alfie_msgs/Faces` | every processed frame with faces, plus one empty message when the last face leaves |
+| `faces` | `alfie_msgs/Faces` | every processed frame with faces, plus one empty message when the last face leaves; each face carries `facing` |
 | `faces/arrived` | `std_msgs/String` | a known person seen for the first time in `greet_after_sec` (30 min) |
 | `face/enroll` | `alfie_msgs/EnrollFace` | learn / forget a face |
 | `face/rename` | `alfie_msgs/RenamePerson` | rename (or merge) a face |
@@ -77,6 +82,39 @@ and learns faces when asked or from a recognized voice.
     (`greet_enabled`).
 - **idle_behavior:** when it picks a new face to look at, a recognized face
   wins over a larger, unknown one.
+
+## Pets
+
+`pet_node` recognizes the household's dogs, reusing the tracker and gallery
+code above with its own thresholds:
+
+- **Find:** about once a second (`detect_hz`, 3 Hz while learning) it calls
+  alfie_nanoowl's `nanoowl/detect` with `prompt` "a dog" (threshold 0.15,
+  ~10 ms on the GPU). It pauses while the agent is generating and while a
+  GR00T policy runs.
+- **Tell apart:** each box at least `min_box_px` (28) across is cut, padded
+  to a square, out of the exact frame the detector used (matched by stamp). It
+  is embedded by alfie_room's DINOv2 ViT-S/14
+  (`~/alfiebot_ws/models/dinov2_vits14.onnx`, ~9 ms on CUDA, ~300 ms on the
+  CPU). The encoder loads on the first dog seen.
+- **Name:** tracks named by vote as for faces, but looser for ~1 Hz
+  detections: lost after 3.5 s, embeddings kept 20 s. Gallery:
+  `~/.alfie_face/petprints.json`, up to 60 samples per pet. A dog matches at
+  `match_threshold` 0.6, `match_margin` 0.05 ahead of the next.
+- **Learn:** `pet/enroll` (`EnrollFace`) learns the dog nearest the middle of
+  the view, needing 3 views within 8 s. A dog already recognized as another is
+  refused. Also `pet/rename`, `pet/list`, `pets` (`alfie_msgs/Pets`) and
+  `pets/arrived`.
+
+**Tuning:** 0.6 is a starting guess for DINOv2 features of small, often dim
+crops. Run with `verbose:=true` and watch the `best <score> <name>` lines:
+
+- If one dog gets the other's name, raise `match_threshold` and teach each dog
+  from more angles. "this is Biscuit" again adds views.
+- If a known dog stays unnamed, lower it.
+
+Two dogs of the same breed and colour may stay hard to tell apart at this
+resolution.
 
 ## Storage
 

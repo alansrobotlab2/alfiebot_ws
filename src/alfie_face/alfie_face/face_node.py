@@ -46,7 +46,7 @@ from std_srvs.srv import Trigger
 
 from alfie_face import models
 from alfie_face.face_store import FaceStore, clean_name, consistent
-from alfie_face.tracker import AutoLinker, Det, Tracker
+from alfie_face.tracker import AutoLinker, Det, Tracker, facing_from_landmarks
 
 def _stamp(msg):
     return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
@@ -176,7 +176,7 @@ class FaceNode(Node):
         hw, ww = img_w.shape[:2]
         wfaces = self._detect(img_w)
         dets = [Det((f[0] / ww, f[1] / hw, (f[0] + f[2]) / ww, (f[1] + f[3]) / hw),
-                    float(f[14])) for f in wfaces]
+                    float(f[14]), facing=facing_from_landmarks(f)) for f in wfaces]
         budget = self.max_embed
 
         def recognizable(f):
@@ -198,10 +198,12 @@ class FaceNode(Node):
                     (d.box[0] + d.box[2]) / 2 - cx) < bw and abs(
                     (d.box[1] + d.box[3]) / 2 - cy) < bw]
                 emb = self._embed(img_c, f)
+                # The center view has ~2.3x the pixels: its landmarks are steadier.
+                facing = facing_from_landmarks(f)
                 if near:
-                    near[0].emb = emb
+                    near[0].emb, near[0].facing = emb, facing
                 else:   # too small for YuNet in the wide view
-                    dets.append(Det(box, float(f[14]), emb))
+                    dets.append(Det(box, float(f[14]), emb, facing))
                 budget -= 1
         # Faces too far to the side for the center view, but big enough as they are.
         for i in sorted(range(len(wfaces)), key=lambda i: -wfaces[i][2]):
@@ -255,6 +257,7 @@ class FaceNode(Node):
             f.name = t.name
             f.match_score = float(t.match_score)
             f.score = float(t.score)
+            f.facing = float(t.facing)
             f.x0, f.y0, f.x1, f.y1 = (float(v) for v in t.box)
             msg.faces.append(f)
         self.faces_pub.publish(msg)

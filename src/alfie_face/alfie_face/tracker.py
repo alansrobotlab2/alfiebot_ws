@@ -29,11 +29,32 @@ import numpy as np
 from alfie_face.face_store import consistent, normalize
 
 
+def facing_from_landmarks(face, profile_ratio=0.35):
+    """How squarely a YuNet face row points at the camera: 1.0 frontal, 0.0 side-on.
+
+    The nose tip sits midway between the eyes when the face points at the
+    camera and slides toward one eye as the head turns; ``profile_ratio`` is
+    the nose offset (in eye-distances) that counts as fully side-on. Row layout:
+    x, y, w, h, right eye xy, left eye xy, nose xy, mouth corners xy, score.
+    """
+    eye_dx = float(face[6]) - float(face[4])
+    eye_dy = float(face[7]) - float(face[5])
+    eye_dist = float(np.hypot(eye_dx, eye_dy))
+    if eye_dist < 1e-6:
+        return 0.0
+    mid_x = (float(face[4]) + float(face[6])) / 2.0
+    mid_y = (float(face[5]) + float(face[7])) / 2.0
+    # Offset of the nose along the eye line (in-plane head tilt doesn't count).
+    off = ((float(face[8]) - mid_x) * eye_dx + (float(face[9]) - mid_y) * eye_dy) / eye_dist
+    return float(np.clip(1.0 - abs(off / eye_dist) / profile_ratio, 0.0, 1.0))
+
+
 @dataclass
 class Det:
     box: tuple
     score: float
     emb: object = None
+    facing: float = None   # facing_from_landmarks; None = not measured
 
 
 @dataclass
@@ -49,6 +70,7 @@ class Track:
     name: str = ""
     match_score: float = 0.0
     last_emb_t: float = -1e9
+    facing: float = 0.0     # smoothed facing (see facing_from_landmarks)
 
     @property
     def center(self):
@@ -64,8 +86,11 @@ class Track:
 
 class Tracker:
     def __init__(self, store, *, lost_s=1.0, match_dist=0.8, emb_window_s=10.0,
-                 emb_keep=12, votes=5, min_votes=2):
+                 emb_keep=12, votes=5, min_votes=2, facing_alpha=0.5, visible_s=0.5):
         self.store = store
+        self.visible_s = visible_s   # 'in view' = seen this recently
+        # Landmarks on a 20 px face are noisy: facing is an EMA per track.
+        self.facing_alpha = facing_alpha
         self.lost_s = lost_s
         self.match_dist = match_dist
         self.emb_window_s = emb_window_s
@@ -103,8 +128,12 @@ class Tracker:
             t = assigned.get(di)
             if t is None:
                 t = Track(next(self._ids), d.box, d.score, now, now,
-                          votes=collections.deque(maxlen=self.n_votes))
+                          votes=collections.deque(maxlen=self.n_votes),
+                          facing=d.facing or 0.0)
                 self.tracks.append(t)
+            elif d.facing is not None:
+                a = self.facing_alpha
+                t.facing = a * d.facing + (1.0 - a) * t.facing
             t.box, t.score, t.last_seen = d.box, d.score, now
             if d.emb is not None:
                 old = t.name
@@ -144,7 +173,8 @@ class Tracker:
             t.votes.append((name, 1.0))
         t.match_score = 1.0
 
-    def visible(self, now, within=0.5):
+    def visible(self, now, within=None):
+        within = self.visible_s if within is None else within
         return [t for t in self.tracks if now - t.last_seen <= within]
 
     def enroll_candidate(self, now, min_embs=3):

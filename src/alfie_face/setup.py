@@ -16,11 +16,13 @@ setup(
     maintainer='alfie',
     maintainer_email='alansrobotlab@gmail.com',
     description='Face recognition (OpenCV YuNet + SFace on the CPU): who is in view, '
-                'learned by voice request or from a recognized voice.',
+                'learned by voice request or from a recognized voice; and pet '
+                'recognition (NanoOWL + DINOv2).',
     license='Apache-2.0',
     entry_points={
         'console_scripts': [
             'face_node = alfie_face.face_node:main',
+            'pet_node = alfie_face.pet_node:main',
             'fetch_face_models = alfie_face.models:main',
         ],
     },

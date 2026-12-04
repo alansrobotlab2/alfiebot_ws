@@ -57,13 +57,15 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 
-from std_msgs.msg import Bool, Empty, String
-from alfie_msgs.msg import ASRResult, Faces, SpeechRequest, Speaking
+from std_msgs.msg import Bool, Empty, Float32, String
+from alfie_msgs.msg import ASRResult, Faces, Pets, SpeechRequest, Speaking
 from alfie_msgs.srv import Detect, EnrollFace, EnrollSpeaker, RenamePerson
 from std_srvs.srv import Trigger
 
 from alfie_agent import conversation as convo
 from alfie_agent import harness, memory, prompt_builder, tools
+from alfie_agent.ambient import Ambient
+from alfie_agent.attention import Attention, FaceObs
 from alfie_agent.body import Body
 from alfie_agent.prefetch import Prefetcher
 from alfie_agent.skills import SkillRegistry
@@ -222,13 +224,46 @@ class AgentNode(Node):
         # Face recognition (alfie_face): `learn_face`, who is in view per turn,
         # and a greeting when a known person arrives.
         self.face_enroll_cli = self.create_client(EnrollFace, 'face/enroll')
+        # Pets (alfie_face pet_node): learn_pet, pets in view, hello on arrival.
+        self.pet_enroll_cli = self.create_client(EnrollFace, 'pet/enroll')
+        self.pet_rename_cli = self.create_client(RenamePerson, 'pet/rename')
+        self.pet_list_cli = self.create_client(Trigger, 'pet/list')
+        self._pets_seen = {}       # name -> (monotonic time last in view, species)
+        self._pets_unknown = {}    # species -> count in the latest pets message
+        self._pets_t = 0.0
         self.face_seen_window_s = float(
             self.declare_parameter('face_seen_window_s', 3.0).value)
         self.greet_enabled = bool(self.declare_parameter('greet_enabled', True).value)
         self._faces_seen = {}      # name -> monotonic time last in view
         self._faces_unknown = 0    # faces in the latest frame without a name
         self._faces_t = 0.0        # monotonic time of the latest faces message
-        self._greet = None         # (name, monotonic time it arrived), pending
+        self._greet = None         # (name, monotonic time it arrived, is_pet), pending
+        # Attention (attention.py): which face in view said this (speaker
+        # bearing from idle_behavior vs face bearings), and whether someone
+        # facing Alfie was talking to him without the wake word.
+        #   attention_wake: 'off' | 'known' (face or voice names someone Alfie
+        #   knows) | 'any' (strangers too; a TV face can pass).
+        self.attention_wake = str(
+            self.declare_parameter('attention_wake', 'known').value)
+        self.attention_min_words = int(
+            self.declare_parameter('attention_min_words', 3).value)
+        self.attention = Attention(
+            hfov_deg=float(self.declare_parameter('camera_hfov_deg', 104.0).value),
+            match_deg=float(self.declare_parameter('attention_match_deg', 20.0).value),
+            engage_min_width=float(
+                self.declare_parameter('attention_min_face_width', 0.035).value),
+            facing_min=float(self.declare_parameter('attention_facing_min', 0.6).value))
+        self._heard_utt = None     # attention.Utterance of the transcript being handled
+        # Ambient context (ambient.py): a background NanoOWL scan when a
+        # conversation opens and after each turn, plus the last identified
+        # room, as one '(Around you: ...)' line per turn.
+        self.ambient_enabled = bool(self.declare_parameter('ambient_enabled', True).value)
+        self.ambient = Ambient(
+            lambda prompt, thr: self._nanoowl_detect(prompt, thr),
+            threshold=float(self.declare_parameter('ambient_threshold', 0.2).value),
+            max_age_s=float(self.declare_parameter('ambient_max_age_s', 90.0).value),
+            allowed=lambda: not (self.body.groot_active() or self.body.task_running()),
+            log=lambda text: self.get_logger().info(text))
 
         # Robot-facing ROS I/O for the body tools; announcements (timers, task
         # timeouts) are spoken from _on_tick once Alfie is idle.
@@ -281,6 +316,13 @@ class AgentNode(Node):
         self.create_subscription(String, 'tts/spoken', self.on_tts_spoken, speech_qos)
         self.create_subscription(Faces, 'faces', self._on_faces, qos)
         self.create_subscription(String, 'faces/arrived', self._on_arrived, speech_qos)
+        self.create_subscription(Float32, 'speaker_bearing', self._on_bearing, qos)
+        self.create_subscription(Pets, 'pets', self._on_pets, qos)
+        self.create_subscription(String, 'pets/arrived', self._on_pet_arrived, speech_qos)
+        self.create_subscription(
+            String, 'room', lambda m: self.ambient.set_room(m.data),
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL))
 
         # Wake events open the conversation window. RELIABLE to match wakeword_node.
         wake_qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
@@ -399,6 +441,8 @@ class AgentNode(Node):
                 self._episode_system_prompt = episode_prompt
             self.prefetcher.reset()
             lloyd_tool.reset_session()
+            if self.ambient_enabled:
+                self.ambient.refresh()
             loaded = [n for n, v in (('memory', profile), ('recent', preamble)) if v]
             self.get_logger().info(
                 f"{why}: new conversation, listening"
@@ -470,6 +514,8 @@ class AgentNode(Node):
         # and matched nobody; '' when it couldn't tell (short, or ID off).
         self._heard_speaker = msg.speaker or (
             UNKNOWN_VOICE if msg.speaker_score > 0.0 else '')
+        end = msg.speech_end or time.time()
+        self._heard_utt = self.attention.utterance(end - float(msg.duration or 0.0), end)
         tl = TurnTimeline(msg.speech_end or None)
         tl.mark('asr_done')
         if msg.asr_seconds:
@@ -511,11 +557,15 @@ class AgentNode(Node):
         after_wake = convo.split_wake(text)
         if not self._window_open(now):
             if not (self.text_wake and after_wake is not None):
-                self.get_logger().info(f'No wake word; ignoring: {text}',
-                                       throttle_duration_sec=5.0)
-                return
-            self._open_conversation('transcript wake')
-            if not after_wake:
+                engaged, why = self._attention_engaged(text)
+                if not engaged:
+                    self.get_logger().info(f'No wake word ({why}); ignoring: {text}',
+                                           throttle_duration_sec=5.0)
+                    return
+                self._open_conversation(f'attention wake ({why})')
+            else:
+                self._open_conversation('transcript wake')
+            if after_wake is not None and not after_wake:
                 self.get_logger().info('Wake acknowledged; listening for a command.')
                 return
         elif self._wake_fresh and convo.mentions_name_midsentence(text) and \
@@ -687,7 +737,8 @@ class AgentNode(Node):
         self._timeline_logged = False
         tl.mark('turn_start')
         threading.Thread(target=self._run_turn,
-                         args=(command, my_turn, note, tl, self._heard_speaker),
+                         args=(command, my_turn, note, tl, self._heard_speaker,
+                               self._heard_utt),
                          daemon=True).start()
 
     def _cancel_active(self, why):
@@ -778,7 +829,7 @@ class AgentNode(Node):
         out.more_follows = False
         self.speech_pub.publish(out)
 
-    def _run_turn(self, text, my_turn, note, tl, speaker=''):
+    def _run_turn(self, text, my_turn, note, tl, speaker='', utt=None):
         self.publish_generating(True)
         with self._lock:
             history = list(self._episode_turns)
@@ -788,10 +839,15 @@ class AgentNode(Node):
         # cached prefix is untouched); history keeps exactly what was said.
         context = ''
         seen, unknown = self._in_view()
+        pets, pets_unknown = self._pets_in_view()
         # An unrecognized (or too short) voice with one known face in view and
         # nobody else: that person's facts answer first-person questions.
         facts_for = speaker
-        if speaker in ('', UNKNOWN_VOICE) and len(seen) == 1 and not unknown:
+        by_face = ''   # a known face the speech bearing picked out of several
+        if speaker in ('', UNKNOWN_VOICE) and utt is not None and \
+                utt.how == 'doa' and utt.speaker.name:
+            facts_for = by_face = utt.speaker.name
+        elif speaker in ('', UNKNOWN_VOICE) and len(seen) == 1 and not unknown:
             facts_for = seen[0]
         if self.prefetch_enabled:
             try:
@@ -807,7 +863,12 @@ class AgentNode(Node):
                 self.get_logger().warn(f'prefetch failed: {e}')
         tl.mark('prefetch')
         model_text = f'({note})\n\n{text}' if note else text
-        if speaker == UNKNOWN_VOICE:
+        if by_face:
+            # The voice didn't say, but the speech came from this known face.
+            model_text = f'(Speaking: {by_face}, recognized by face)\n{model_text}'
+            with self._lock:
+                self._episode_speakers.add(by_face)
+        elif speaker == UNKNOWN_VOICE:
             model_text = ("(Voice not recognized: don't assume who is speaking.)\n"
                           + model_text)
         elif speaker:
@@ -815,9 +876,12 @@ class AgentNode(Node):
             model_text = f'(Speaking: {speaker})\n{model_text}'
             with self._lock:
                 self._episode_speakers.add(speaker)
-        seeing = self._seeing_line(seen, unknown)
+        seeing = self._seeing_line(seen, unknown, pets, pets_unknown)
         if seeing:
             model_text = f'{seeing}\n{model_text}'
+        around = self.ambient.line() if self.ambient_enabled else ''
+        if around:
+            model_text = f'{around}\n{model_text}'
         if context:
             model_text = f'{context}\n\n{model_text}'
         clauses = ClauseStream()
@@ -877,6 +941,8 @@ class AgentNode(Node):
         self._turn_running = False
         self._in_tools = False
         self.publish_generating(False)
+        if self.ambient_enabled:
+            self.ambient.refresh()   # fresh for the next turn; rate-limited
         raw = ' '.join(spoken).strip() or (reply or '').strip()
         # History holds what was heard: the model copies its own past turns, and
         # tags left there multiply.
@@ -1007,7 +1073,7 @@ class AgentNode(Node):
                     return {"error": f"{what} sent a bad list."}
             return call
 
-        voice, face = 'voice recognition', 'face recognition'
+        voice, face, pet = 'voice recognition', 'face recognition', 'pet recognition'
         return {
             "enroll_voice": enroll(self.enroll_cli, EnrollSpeaker, voice, 5.0),
             # The face node waits up to ~4 s for a clear view.
@@ -1016,11 +1082,34 @@ class AgentNode(Node):
             "rename_face": rename(self.face_rename_cli, face),
             "list_voices": listing(self.voice_list_cli, voice),
             "list_faces": listing(self.face_list_cli, face),
+            # pet_node detects faster while enrolling and waits up to ~8 s.
+            "enroll_pet": enroll(self.pet_enroll_cli, EnrollFace, pet, 12.0),
+            "rename_pet": rename(self.pet_rename_cli, pet),
+            "list_pets": listing(self.pet_list_cli, pet),
         }
 
     # --- faces ---
 
+    def _on_bearing(self, msg):
+        self.attention.add_bearing(time.time(), msg.data)
+
+    def _attention_engaged(self, text):
+        """(engaged, why): was this no-wake-word utterance said to Alfie?"""
+        if self.attention_wake == 'off':
+            return False, 'attention wake off'
+        if self._heard_utt is None:
+            return False, 'no attention data'
+        if len(text.split()) < self.attention_min_words:
+            return False, 'too short'
+        if convo.is_backchannel(text, after_question=False) or convo.is_closer(text):
+            return False, 'backchannel'
+        voice = '' if self._heard_speaker == UNKNOWN_VOICE else self._heard_speaker
+        return self.attention.engagement(self._heard_utt, voice, mode=self.attention_wake)
+
     def _on_faces(self, msg):
+        self.attention.add_faces(time.time(), [
+            FaceObs(f.track_id, f.name, (f.x0 + f.x1) / 2.0, f.x1 - f.x0, f.facing)
+            for f in msg.faces])
         now = time.monotonic()
         unknown = 0
         for f in msg.faces:
@@ -1039,21 +1128,54 @@ class AgentNode(Node):
         unknown = self._faces_unknown if now - self._faces_t <= w else 0
         return names, unknown
 
+    def _on_pets(self, msg):
+        now = time.monotonic()
+        unknown = {}
+        for p in msg.pets:
+            if p.name:
+                self._pets_seen[p.name] = (now, p.species or 'pet')
+            else:
+                sp = p.species or 'animal'
+                unknown[sp] = unknown.get(sp, 0) + 1
+        self._pets_unknown = unknown
+        self._pets_t = now
+
+    def _pets_in_view(self):
+        """[(name, species)] of known pets in view, and {species: n} unnamed."""
+        now = time.monotonic()
+        # pet_node detects about once a second: a wider window than faces.
+        w = max(self.face_seen_window_s, 4.0)
+        named = sorted((n, sp) for n, (t, sp) in list(self._pets_seen.items())
+                       if now - t <= w)
+        unknown = self._pets_unknown if now - self._pets_t <= w else {}
+        return named, dict(unknown)
+
     @staticmethod
-    def _seeing_line(names, unknown):
-        if not names and not unknown:
+    def _seeing_line(names, unknown, pets=(), pets_unknown=None):
+        parts = list(names)
+        if unknown:
+            parts.append(f'{unknown} face{"s" if unknown > 1 else ""} you haven\'t '
+                         'recognized')
+        parts += [f'{n} (the {sp})' for n, sp in pets]
+        for sp, n in sorted((pets_unknown or {}).items()):
+            parts.append(f'a {sp} you don\'t know' if n == 1
+                         else f'{n} {sp}s you don\'t know')
+        if not parts:
             return ''
-        others = (f'{unknown} face{"s" if unknown > 1 else ""} you haven\'t '
-                  'recognized') if unknown else ''
-        if not names:
-            return f'(Seeing: {others}.)'
-        who = ', '.join(names)
-        return f'(Seeing: {who}' + (f', and {others}' if others else '') + '.)'
+        if len(parts) == 1:
+            return f'(Seeing: {parts[0]}.)'
+        return f'(Seeing: {", ".join(parts[:-1])}, and {parts[-1]}.)'
 
     def _on_arrived(self, msg):
         name = (msg.data or '').strip()
         if name and self.greet_enabled:
-            self._greet = (name, time.monotonic())
+            self._greet = (name, time.monotonic(), False)
+
+    def _on_pet_arrived(self, msg):
+        name = (msg.data or '').strip()
+        # A person's greeting waiting to be said wins over a pet's.
+        if name and self.greet_enabled and (self._greet is None or self._greet[2]):
+            self._greet = (name, time.monotonic(), True)
 
     def _maybe_greet(self, now):
         """Greet a known face that just arrived, once Alfie is free (from _on_tick).
@@ -1062,7 +1184,7 @@ class AgentNode(Node):
         talking, no task or GR00T run, no e-stop. A greeting that can't be said
         within GREET_STALE_S is dropped rather than said late.
         """
-        name, t = self._greet
+        name, t, is_pet = self._greet
         if now - t > GREET_STALE_S:
             self.get_logger().info(f'Greeting for {name} dropped (busy)')
             self._greet = None
@@ -1072,7 +1194,8 @@ class AgentNode(Node):
                 or self.body.task_running() or self.body.groot_active()):
             return
         self._greet = None
-        self._speak_announcement(convo.greeting(name))
+        self._speak_announcement(convo.pet_greeting(name) if is_pet
+                                 else convo.greeting(name))
 
     def _on_estop_state(self, msg):
         engaged = bool(msg.data)

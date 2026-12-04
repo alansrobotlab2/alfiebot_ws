@@ -89,6 +89,10 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 | out | `groot_client/task_description` | `std_msgs/String` — task for the GR00T policy |
 | out | `groot_client/activate` | `std_msgs/Bool` — start / stop the policy |
 | in | `groot_client/status` | `std_msgs/String` — GR00T client state (1 Hz) |
+| in | `faces` / `faces/arrived` | `alfie_msgs/Faces` / `std_msgs/String` — alfie_face: who is in view, arrivals to greet |
+| in | `pets` / `pets/arrived` | `alfie_msgs/Pets` / `std_msgs/String` — alfie_face pet_node |
+| in | `speaker_bearing` | `std_msgs/Float32` — idle_behavior: head-relative speech bearing (rad, CCW+) |
+| in | `room` | `std_msgs/String` (latched) — alfie_room: last identified room |
 
 ### ROS parameters (declared with defaults)
 
@@ -129,6 +133,15 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 | `echo_overlap` | `0.6` | word overlap (plus a 3-word run) that marks a transcript as own echo |
 | `filler_after_s` | `2.5` | say "One moment." if nothing has been said by then |
 | `progress_every_s` | `8.0` | progress line during a long tool phase |
+| `attention_wake` | `known` | talk without the wake word when facing Alfie: `off`, `known` (face or voice names someone Alfie knows) or `any` (see [Attention](#attention)) |
+| `attention_min_words` | `3` | shorter utterances never wake by attention |
+| `attention_facing_min` | `0.6` | how squarely the speaker must face Alfie (alfie_face `facing`) |
+| `attention_min_face_width` | `0.035` | normalized face width, about 1.6 m away |
+| `attention_match_deg` | `20.0` | speech bearing within this of a face picks it as the speaker |
+| `camera_hfov_deg` | `104.0` | wide-eye field of view, for face bearings |
+| `ambient_enabled` | `true` | `(Around you: ...)` line per turn (see [Ambient context](#ambient-context)) |
+| `ambient_threshold` | `0.2` | NanoOWL score for an ambient object; 0.1 names things that aren't there |
+| `ambient_max_age_s` | `90.0` | older scans are not described |
 
 ## Voice behaviour
 
@@ -352,6 +365,62 @@ name per tracked face.
   idle: no turn or speech, nobody talking, no task or GR00T run, no e-stop. A
   greeting it can't say within 15 s is dropped. `greet_enabled` (`true`) turns
   greetings off.
+
+## Attention
+
+`attention.py` keeps the last minute of `faces` (with each face's `facing`,
+from alfie_face) and `speaker_bearing` (idle_behavior: each accepted DOA fix as
+a head-relative bearing, the same frame as a face's position in the wide eye,
+because mic ring and cameras both ride on the head). For each transcript it
+gathers what was in view while it was said and picks the speaker:
+
+- **by DOA:** the face within `attention_match_deg` (20) of the speech bearing
+  and at least 10 deg nearer it than any other face;
+- **only face:** no bearing heard, and exactly one face in view;
+- **off camera:** a bearing that matches no face. Nobody is picked.
+
+Two uses:
+
+- **Who is talking:** an unrecognized voice picked out by DOA from a known
+  face reaches the model as `(Speaking: Sam, recognized by face)` and loads
+  Sam's facts. Before, that only worked with a single face in view.
+- **Talking without the wake word** (`attention_wake`): with the window shut, a
+  transcript still starts a conversation when the speaker faced Alfie
+  (`facing` ≥ 0.6) through at least 60% of it, close enough, with nobody else
+  in view facing Alfie too. The utterance must be 3+ words and not a
+  backchannel or closer. In `known` mode face or voice must name someone Alfie
+  knows, and agree if both do. That keeps a face on the TV or a passing
+  stranger from waking him. Every refusal is logged as `No wake word (<why>)`.
+
+## Ambient context
+
+`ambient.py`: when a conversation opens and after each turn (at most every
+20 s, never during a GR00T run or skill), a background NanoOWL detection with a
+household list (`AMBIENT_PROMPT`) runs. Each turn then carries
+
+    (Around you: a laptop ahead, 2 chairs to your left; room: kitchen, identified 4 min ago.)
+
+People are left out (they are in `Seeing`). Scans older than 90 s are dropped,
+and the room is the last one `identify_room` / `learn_room` published on
+`room`. NanoOWL's scores are low on the dim 352x256 eye: measured 2026-12-03 in
+the hallway, 0.1 reported a couch and keys that weren't there, so the threshold
+is 0.2. Expect nothing in dim rooms rather than wrong things.
+
+## Pets
+
+alfie_face's `pet_node` (see its README) recognizes the household's dogs and
+publishes `pets`.
+
+- **Per turn:** known pets join the Seeing line, e.g. `(Seeing: Alan, and
+  Biscuit (the dog).)`, and unknown ones appear as `a dog you don't know`. The
+  window is 4 s, because pets are detected about once a second.
+- **Learn:** "this is Biscuit" → `learn_pet(name, forget)` → `pet/enroll`. It
+  learns the dog nearest the middle of the view, waiting up to ~8 s.
+  `who_do_you_know` lists `pets`, and `rename_person` falls back to `pet/rename`
+  when no voice or face has the old name.
+- **Hello:** `pets/arrived` (a known pet not seen for 30 min) gets a short
+  hello (`conversation.pet_greeting`) under the same idle rules as a person's
+  greeting. A person's pending greeting wins.
 
 ## People
 

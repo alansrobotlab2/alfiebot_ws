@@ -20,6 +20,9 @@ outranks it, so this only shows through when nothing else owns the head/eyes.
                   ASR's VAD (`vad/speech`) reports speech, unless a face has
                   been in view within `doa_face_hold_sec` (a face beats DOA) — the XVF3800's own
                   speech flag fires on room noise — ignored while Alfie speaks.
+                  Every accepted DOA fix is also published on `speaker_bearing`
+                  (Float32, rad, CCW+, head-relative) whether the head turns or
+                  not; the agent matches it to a face to tell who is talking.
                 * pitch (and a yaw refinement) centers the nearest face (largest
                   box; a face alfie_face recognizes beats a bigger unknown one)
                   at `face_rate_hz`. `face_backend: yunet` runs OpenCV's
@@ -367,6 +370,11 @@ class IdleBehaviorNode(Node):
             if self.doa_source == 'beams':
                 self.create_subscription(
                     Float32MultiArray, 'respeaker/beams', self._on_beams, qos)
+            # Each accepted DOA fix as a head-relative bearing (rad, CCW+, the
+            # same frame as a face's bearing in the wide image), published
+            # whether or not the head turns: the agent matches it to a face to
+            # tell which person in view is talking.
+            self.bearing_pub = self.create_publisher(Float32, 'speaker_bearing', qos)
             self.create_subscription(Speaking, 'speaking', self._on_speaking, qos)
             self.create_subscription(Bool, 'vad/speech', self._on_vad, qos)
             if self.nod_enabled:
@@ -643,6 +651,7 @@ class IdleBehaviorNode(Node):
         self.doa_why.clear()
         self.doa_seen.clear()
         self.last_attention = now
+        self.bearing_pub.publish(Float32(data=float(mean)))
         if abs(mean) < self.doa_deadband:
             return  # already facing the speaker
         if self.doa_face_hold > 0.0 and now - self.face_seen < self.doa_face_hold:

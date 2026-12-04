@@ -61,6 +61,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/Detections.msg"
   "msg/Face.msg"
   "msg/Faces.msg"
+  "msg/Pet.msg"
+  "msg/Pets.msg"
   "srv/ServoService.srv"
   "srv/EnrollSpeaker.srv"
   "srv/BackRequestCalibration.srv"

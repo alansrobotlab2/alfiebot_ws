@@ -19,6 +19,7 @@ image encoder runs on TensorRT (~130 ms/call on Orin). With it unset a pure
 PyTorch encoder is used (slower; ~500 ms) — see the package README for the engine
 build (and the TensorRT-on-Jetson setup it needs).
 """
+import collections
 import os
 import time
 
@@ -85,6 +86,7 @@ class NanoOwlNode(Node):
         self.threshold = float(self.declare_parameter('threshold', 0.1).value)
         self.publish_annotated = bool(
             self.declare_parameter('publish_annotated', False).value)
+        self.verbose = bool(self.declare_parameter('verbose', False).value)
         self.jpeg_quality = int(self.declare_parameter('jpeg_quality', 70).value)
 
         if OwlPredictor is None:
@@ -112,6 +114,10 @@ class NanoOwlNode(Node):
         self.bridge = CvBridge()
         self._text = []
         self._text_encodings = None
+        # Encoded prompts, most recently used last: callers alternate (the
+        # agent's look, its ambient scan, idle_behavior's faces), and each
+        # re-encode costs a text-encoder pass.
+        self._enc_cache = collections.OrderedDict()
         self._set_prompt(self.prompt)
 
         # --- Latest raw frame (stored undecoded; decoded only on a detect) --
@@ -139,15 +145,21 @@ class NanoOwlNode(Node):
 
     # ---- prompt handling -------------------------------------------------
     def _set_prompt(self, text):
-        """(Re)encode the text queries; cached so a repeat prompt skips encoding."""
+        """Make ``text`` the active queries; encodings are cached per prompt."""
         queries = _parse_prompt(text)
         if not queries:
             return False
-        if queries == self._text and self._text_encodings is not None:
-            return True  # unchanged; keep cached encodings
-        self._text = queries
-        self._text_encodings = self.predictor.encode_text(queries)
-        self.get_logger().info(f'Prompt set: {queries}')
+        key = tuple(queries)
+        enc = self._enc_cache.get(key)
+        if enc is None:
+            enc = self.predictor.encode_text(queries)
+            self._enc_cache[key] = enc
+            while len(self._enc_cache) > 8:
+                self._enc_cache.popitem(last=False)
+            self.get_logger().info(f'Prompt encoded: {queries}')
+        else:
+            self._enc_cache.move_to_end(key)
+        self._text, self._text_encodings = queries, enc
         return True
 
     # ---- camera ----------------------------------------------------------
@@ -157,11 +169,12 @@ class NanoOwlNode(Node):
 
     # ---- service ---------------------------------------------------------
     def _on_detect(self, request, response):
-        if request.prompt and request.prompt.strip():
-            if not self._set_prompt(request.prompt):
-                response.ok = False
-                response.message = 'empty/invalid prompt'
-                return response
+        # A request without a prompt uses the default one, not whatever the
+        # previous caller asked for.
+        if not self._set_prompt((request.prompt or '').strip() or self.prompt):
+            response.ok = False
+            response.message = 'empty/invalid prompt'
+            return response
         if self._text_encodings is None:
             response.ok = False
             response.message = 'no active detection prompt'
@@ -209,7 +222,9 @@ class NanoOwlNode(Node):
         self.det_pub.publish(det_msg)
         if self.publish_annotated:
             self._publish_annotated(img, det_msg, msg.header)
-        self.get_logger().info(response.message)
+        # pet_node polls about once a second: per-call lines only with verbose.
+        (self.get_logger().info if self.verbose else self.get_logger().debug)(
+            f'{response.message} for {", ".join(self._text)}')
         return response
 
     # ---- message building ------------------------------------------------

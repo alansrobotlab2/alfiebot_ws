@@ -278,6 +278,7 @@ TOOL_FILLERS = {
     "vault_search": "Let me check my notes.",
     "vault_read": "Let me check my notes.",
     "vault_write": "Let me write that down.",
+    "learn_pet": "Let me get a good look.",
 }
 GENERIC_FILLER = "One moment."
 PROGRESS_LINE = "Still working on it."
@@ -300,4 +301,11 @@ def greeting(name: str, hour: int | None = None, pick=None) -> str:
         lines = ["Good evening, {n}!", "Hi {n}!", "Hey {n}, good evening."]
     else:
         lines = ["Hi {n}.", "Oh, hi {n}."]
+    return (pick or random.choice)(lines).format(n=name)
+
+
+def pet_greeting(name: str, pick=None) -> str:
+    """Say hello to a known pet that just turned up (alfie_face ``pets/arrived``)."""
+    import random
+    lines = ["Hi {n}!", "Hello, {n}!", "Hey {n}, good dog.", "There's {n}!"]
     return (pick or random.choice)(lines).format(n=name)

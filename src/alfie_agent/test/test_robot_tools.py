@@ -443,3 +443,37 @@ def test_skill_is_a_motion_tool_and_stop_phrases():
     assert not hasattr(convo, "is_clean_room")
     assert convo.is_motion_stop("cancel that")
     assert convo.is_motion_stop("Alfie stop")
+
+
+def test_learn_pet_and_pets_in_who_and_rename():
+    people, calls = _people(
+        enroll_pet=lambda n, f: calls.append(("enroll_pet", n, f)) or {"ok": True},
+        list_pets=lambda: {"Max": 9, "biscuit": 12},
+        rename_pet=lambda o, n: {"ok": True, "result": f"renamed the pet called {o} to {n}"})
+    assert people.call_tool("learn_pet", {"name": " Biscuit "}) == {"ok": True}
+    assert calls[-1] == ("enroll_pet", "Biscuit", False)
+    people.call_tool("learn_pet", {"name": "Max", "forget": True})
+    assert calls[-1] == ("enroll_pet", "Max", True)
+    assert "name" in people.call_tool("learn_pet", {})["error"]
+    assert people.call_tool("who_do_you_know", {})["pets"] == ["biscuit", "Max"]
+    # Voice and face don't know "Bisket": the pet store does.
+    people, _ = _people(rename_voice=lambda o, n: {"ok": False},
+                        rename_pet=lambda o, n: {"ok": True, "result": "renamed"})
+    assert people.call_tool("rename_person", {"old_name": "Bisket", "new_name": "Biscuit"}) \
+        == {"pet": {"ok": True, "result": "renamed"}}
+
+
+def test_seeing_line_with_pets():
+    from alfie_agent.agent_node import AgentNode
+    line = AgentNode._seeing_line
+    assert line([], 0) == ''
+    assert line(['Alan'], 1) == "(Seeing: Alan, and 1 face you haven't recognized.)"
+    assert line(['Alan'], 0, [('Biscuit', 'dog')]) == '(Seeing: Alan, and Biscuit (the dog).)'
+    assert line([], 0, [], {'dog': 2}) == "(Seeing: 2 dogs you don't know.)"
+    assert line([], 0, [('Max', 'dog')], {'dog': 1}) == \
+        "(Seeing: Max (the dog), and a dog you don't know.)"
+
+
+def test_pet_greeting():
+    from alfie_agent import conversation as convo
+    assert convo.pet_greeting('Max', pick=lambda xs: xs[0]) == 'Hi Max!'

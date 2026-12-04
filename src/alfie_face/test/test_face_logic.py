@@ -4,7 +4,7 @@ import json
 import numpy as np
 
 from alfie_face.face_store import FaceStore, normalize
-from alfie_face.tracker import AutoLinker, Det, Tracker
+from alfie_face.tracker import AutoLinker, Det, Tracker, facing_from_landmarks
 
 RNG = np.random.default_rng(0)
 ALAN, SAM, STRANGER = (normalize(RNG.normal(size=128)) for _ in range(3))
@@ -159,3 +159,40 @@ def test_rename_and_only_auto(tmp_path):
     store.add('Alan', [view(ALAN, 1.0)], src='manual')
     assert not store.only_auto('Alan')
     assert not store.rename('nobody', 'Sam')
+
+
+def _row(nose_x, eye_y=10.0):
+    # x, y, w, h, right eye, left eye, nose, mouth r, mouth l, score
+    return [0, 0, 20, 20, 5.0, eye_y, 15.0, eye_y, nose_x, 14.0, 6, 17, 14, 17, 0.9]
+
+
+def test_facing_from_landmarks():
+    assert facing_from_landmarks(_row(10.0)) == 1.0          # nose between the eyes
+    assert facing_from_landmarks(_row(13.5)) == 0.0          # nose under one eye
+    assert 0.3 < facing_from_landmarks(_row(11.5)) < 0.8
+    assert facing_from_landmarks(_row(11.5)) == facing_from_landmarks(_row(8.5))
+
+
+def test_tracker_smooths_facing(tmp_path):
+    tr = Tracker(FaceStore(tmp_path / 'f.json'), facing_alpha=0.5)
+    box = (0.4, 0.4, 0.5, 0.5)
+    (t,), _ = tr.update([Det(box, 0.9, facing=1.0)], 0.0)
+    assert t.facing == 1.0
+    tr.update([Det(box, 0.9, facing=0.0)], 0.25)
+    assert t.facing == 0.5
+    tr.update([Det(box, 0.9)], 0.5)          # not measured: unchanged
+    assert t.facing == 0.5
+
+
+def test_pet_helpers():
+    from alfie_face.pet_node import species_of, square_crop, suppress
+    assert species_of('a dog') == 'dog' and species_of('an otter') == 'otter'
+    assert species_of('') == 'animal'
+    a, b, c = (0.1, 0.1, 0.4, 0.4), (0.12, 0.1, 0.42, 0.4), (0.6, 0.6, 0.9, 0.9)
+    kept = suppress([(a, 0.3, 'a dog'), (b, 0.5, 'a dog'), (c, 0.2, 'a dog')])
+    assert [k[0] for k in kept] == [b, c]
+    img = np.zeros((256, 352, 3), np.uint8)
+    crop = square_crop(img, (0.4, 0.4, 0.6, 0.5))      # 70x26 px box -> square
+    assert crop.shape[0] == crop.shape[1] and crop.shape[0] > 70
+    edge = square_crop(img, (0.0, 0.0, 0.1, 0.1))       # clipped at the corner
+    assert edge.shape[0] > 0 and edge.shape[1] > 0

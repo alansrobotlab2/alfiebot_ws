@@ -1,5 +1,5 @@
 """
-people — who Alfie knows, by voice and by face.
+people — who Alfie knows, by voice and by face; and the household's pets.
 
 Voices live in alfie_asr (speaker_id.py), faces in alfie_face; the only thing
 tying a person's voice, face and vault facts together is the name. These tools
@@ -8,12 +8,14 @@ keep the two stores in step:
   * ``learn_person``     teach (or forget) a voice, a face, or both
   * ``who_do_you_know``  everyone known, and by what
   * ``rename_person``    rename (or merge) someone in both stores at once
+  * ``learn_pet``        teach (or forget) a pet by how it looks (alfie_face pet_node)
 
 agent_node wires them via ``configure(backend)``: a dict of callables
 ``enroll_voice(name, forget)``, ``enroll_face(name, forget)``,
 ``rename_voice(old, new)``, ``rename_face(old, new)`` -> result dicts
 (``{"ok", "result"}`` or ``{"error"}``) and ``list_voices()``,
-``list_faces()`` -> ``{name: count}`` dicts or ``{"error"}``.
+``list_faces()`` -> ``{name: count}`` dicts or ``{"error"}``; and
+``enroll_pet``, ``rename_pet``, ``list_pets`` the same way.
 """
 
 _backend = {}
@@ -73,11 +75,21 @@ def _who(_params):
             key = n.lower()
             people.setdefault(key, {"name": n, "voice": False, "face": False})[kind] = True
     out = {"people": sorted(people.values(), key=lambda p: p["name"].lower())}
+    pets = _listing("list_pets")
+    if pets:
+        out["pets"] = sorted(pets, key=str.lower)
     if voices is None:
         out["note"] = "voice recognition isn't running, so voices are missing."
     if faces is None:
         out["note"] = "face recognition isn't running, so faces are missing."
     return out
+
+
+def _learn_pet(params):
+    name = _name(params)
+    if not name:
+        return _err("I need the pet's name.")
+    return _call("enroll_pet", name, bool(params.get("forget")))
 
 
 def _rename(params):
@@ -88,6 +100,9 @@ def _rename(params):
     face = _call("rename_face", old, new)
     out = {"voice": voice, "face": face}
     if not (voice.get("ok") or face.get("ok")):
+        pet = _call("rename_pet", old, new)
+        if pet.get("ok"):
+            return {"pet": pet}
         out["error"] = f"I don't know anyone called {old}."
     return out
 
@@ -109,15 +124,28 @@ _TOOLS = [
         },
     },
     {
+        "name": "learn_pet",
+        "description": "Learn a pet (a dog) by how it looks so you recognize it "
+                       "('this is Biscuit', 'remember our dog Max'). The pet must "
+                       "be in front of you, within a couple of metres; nearest "
+                       "the middle of your view wins. forget=true deletes it.",
+        "parameters": {
+            "type": "object",
+            "properties": {"name": {"type": "string"},
+                           "forget": {"type": "boolean"}},
+            "required": ["name"],
+        },
+    },
+    {
         "name": "who_do_you_know",
         "description": "List the people you can recognize, and whether by voice, "
-                       "face or both.",
+                       "face or both, and the pets you know.",
         "parameters": {"type": "object", "properties": {}},
     },
     {
         "name": "rename_person",
-        "description": "Rename someone you recognize, voice and face together "
-                       "(fixes a misheard name; merges if the new name exists).",
+        "description": "Rename someone you recognize, voice and face together, "
+                       "or a pet (fixes a misheard name; merges if the new name exists).",
         "parameters": {
             "type": "object",
             "properties": {"old_name": {"type": "string"},
@@ -128,7 +156,7 @@ _TOOLS = [
 ]
 
 _HANDLERS = {"learn_person": _learn_person, "who_do_you_know": _who,
-             "rename_person": _rename}
+             "rename_person": _rename, "learn_pet": _learn_pet}
 
 
 def list_tools():

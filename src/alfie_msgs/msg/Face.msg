@@ -6,6 +6,9 @@ string name          # recognized person; '' = unknown, or not yet seen clearly
 float32 match_score  # cosine similarity behind `name` (best match when unknown);
                      # 0.0 = no recognition attempt yet for this track
 float32 score        # detection confidence, 0.0 .. 1.0
+float32 facing       # how squarely the face points at the camera, from its
+                     # landmarks (smoothed per track): 1.0 = straight at Alfie,
+                     # 0.0 = side-on or turned away
 
 # Bounding box in normalized coordinates (0.0 .. 1.0) of the image named by
 # Faces.source_topic, corner format, origin at the top-left.
