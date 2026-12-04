@@ -1,0 +1,422 @@
+"""
+face_node — recognize people by face (YuNet + SFace on the CPU).
+
+Every ``1 / process_hz`` s the latest left-eye frames are run through OpenCV's
+YuNet face detector:
+
+  * **wide** (whole eye, ~104 deg, 352x256) — finds everyone; tracks and the
+    published boxes live in this image's coordinates (the same frame
+    idle_behavior's face tracking uses).
+  * **center** (1:1 pixel crop of the eye's middle, ~59 deg) — the same faces
+    at ~2.3x the pixels. A face here at least ``min_face_px`` wide and
+    ``recog_score`` confident is aligned on its 5 landmarks and embedded by
+    SFace (128-d, ~18 ms). Wide-view faces that big (people very close, off to
+    the side) are embedded from the wide frame.
+
+idle_behavior centres the face it attends to, so the person being talked to is
+the one seen in the center view. Recognition and naming are in tracker.py and
+face_store.py.
+
+Topics (namespace /alfie):
+  faces          alfie_msgs/Faces  every processed frame with faces (and one
+                                   empty message when the last face leaves)
+  faces/arrived  std_msgs/String   a known person seen for the first time in
+                                   ``greet_after_s`` (the agent greets them)
+Service:
+  face/enroll    alfie_msgs/EnrollFace  learn / forget a face
+Subscribes:
+  asrresult      voice ID (alfie_asr) -> AutoLinker
+"""
+import json
+import threading
+import time
+from pathlib import Path
+
+import rclpy
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import CompressedImage
+from std_msgs.msg import String
+
+from alfie_msgs.msg import ASRResult, Face, Faces
+from alfie_msgs.srv import EnrollFace, RenamePerson
+from std_srvs.srv import Trigger
+
+from alfie_face import models
+from alfie_face.face_store import FaceStore, clean_name, consistent
+from alfie_face.tracker import AutoLinker, Det, Tracker
+
+def _stamp(msg):
+    return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+
+
+class FaceNode(Node):
+
+    def __init__(self):
+        super().__init__('face_node')
+        p = self.declare_parameter
+        wide_topic = p('wide_topic', 'stereo_camera/left_wide/image_raw/compressed').value
+        center_topic = p('center_topic', 'stereo_camera/left_center/image_raw/compressed').value
+        self.wide_topic = wide_topic
+        self.period = 1.0 / max(0.5, float(p('process_hz', 4.0).value))
+        self.det_score = float(p('det_score', 0.6).value)
+        # Recognize only faces this big (px, in the frame they're embedded from)
+        # and this confident (YuNet scores side-on faces 0.6-0.8).
+        self.min_face_px = float(p('min_face_px', 36.0).value)
+        self.recog_score = float(p('recog_score', 0.8).value)
+        self.max_embed = int(p('max_embed_per_frame', 3).value)
+        self.pair_tol = float(p('pair_tolerance_sec', 0.07).value)
+        # Eye geometry (gstreamer_camera_node): both streams are cut from one
+        # eye_width x eye_height eye; center is a 1:1 crop of its middle.
+        self.eye_w = float(p('eye_width', 800).value)
+        self.eye_h = float(p('eye_height', 600).value)
+        self.enroll_wait = float(p('enroll_wait_sec', 4.0).value)
+        self.enroll_min = int(p('enroll_min_views', 3).value)
+        self.greet_after = float(p('greet_after_sec', 1800.0).value)
+        self.verbose = bool(p('verbose', False).value)
+        store_dir = Path(p('store_dir', '~/.alfie_face').value).expanduser()
+        model_dir = p('model_dir', models.MODEL_DIR).value
+        autolink = bool(p('autolink_enabled', True).value)
+
+        import cv2
+        import numpy as np
+        self._cv2, self._np = cv2, np
+        cv2.setNumThreads(2)
+        log = self.get_logger()
+        self.ready = False
+        # Models are local only (Alfie runs offline); never downloaded here.
+        gone = models.missing(model_dir)
+        if gone:
+            log.error(f'face models missing from {model_dir}: {", ".join(gone)}. '
+                      'Run `ros2 run alfie_face fetch_face_models` once while online. '
+                      'Face recognition is off.')
+            return
+        mdir = Path(model_dir).expanduser()
+        sface = mdir / models.SFACE
+        self._dets = {}   # (w, h) -> YuNet sized for it
+        self._yunet_path = str(mdir / models.YUNET)
+        self.rec = cv2.FaceRecognizerSF.create(str(sface), '')
+
+        self.store = FaceStore(
+            store_dir / 'faceprints.json',
+            threshold=float(p('match_threshold', 0.42).value),
+            margin=float(p('match_margin', 0.05).value),
+            max_samples=int(p('max_samples', 40).value))
+        self.tracker = Tracker(self.store)
+        self.linker = AutoLinker(self.store, self.tracker) if autolink else None
+        self._lock = threading.Lock()
+        self._presence_path = store_dir / 'presence.json'
+        self._presence = self._load_presence()
+        self._presence_dirty_t = None
+
+        self._wide = self._center = self._last_wide = None
+        self._had_faces = False
+        img_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
+        rel = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
+        work = MutuallyExclusiveCallbackGroup()
+        self.create_subscription(CompressedImage, wide_topic,
+                                 lambda m: setattr(self, '_wide', m), img_qos)
+        self.create_subscription(CompressedImage, center_topic,
+                                 lambda m: setattr(self, '_center', m), img_qos)
+        self.create_subscription(ASRResult, 'asrresult', self._on_asr, qos,
+                                 callback_group=work)
+        self.faces_pub = self.create_publisher(Faces, 'faces', qos)
+        self.arrived_pub = self.create_publisher(String, 'faces/arrived', rel)
+        self.create_service(RenamePerson, 'face/rename', self._on_rename)
+        self.create_service(Trigger, 'face/list', self._on_list)
+        self.create_service(EnrollFace, 'face/enroll', self._on_enroll,
+                            callback_group=ReentrantCallbackGroup())
+        self.create_timer(self.period, self._process, callback_group=work)
+        counts = self.store.counts()
+        self.ready = True
+        log.info(f'face recognition on {wide_topic} + {center_topic}: '
+                 f'{len(counts)} face(s) known '
+                 f'({", ".join(f"{k}: {v}" for k, v in counts.items()) or "none"})')
+
+    # --- detection --------------------------------------------------------------
+
+    def _decode(self, msg):
+        np = self._np
+        return self._cv2.imdecode(np.frombuffer(bytes(msg.data), np.uint8),
+                                  self._cv2.IMREAD_COLOR)
+
+    def _detect(self, img):
+        h, w = img.shape[:2]
+        det = self._dets.get((w, h))
+        if det is None:
+            det = self._cv2.FaceDetectorYN.create(self._yunet_path, '', (w, h),
+                                                  self.det_score, 0.3, 20)
+            self._dets[(w, h)] = det
+        _, faces = det.detect(img)
+        return [] if faces is None else list(faces)
+
+    def _embed(self, img, face):
+        crop = self.rec.alignCrop(img, face)
+        return self.rec.feature(crop).reshape(-1)
+
+    def _center_to_wide(self, img_c, img_w):
+        """Map center-image pixels to normalized wide-image coordinates."""
+        hc, wc = img_c.shape[:2]
+        hw, ww = img_w.shape[:2]
+        cx0, cy0 = (self.eye_w - wc) // 2, (self.eye_h - hc) // 2
+        if self.eye_h * ww / hw > self.eye_w:      # wide trims top/bottom
+            crop_w, crop_h = self.eye_w, round(self.eye_w * hw / ww)
+        else:                                       # wide trims the sides
+            crop_w, crop_h = round(self.eye_h * ww / hw), self.eye_h
+        wx0, wy0 = (self.eye_w - crop_w) // 2, (self.eye_h - crop_h) // 2
+        return lambda u, v: ((cx0 + u - wx0) / crop_w, (cy0 + v - wy0) / crop_h)
+
+    def _frame_dets(self, wide, center):
+        img_w = self._decode(wide)
+        if img_w is None:
+            return []
+        hw, ww = img_w.shape[:2]
+        wfaces = self._detect(img_w)
+        dets = [Det((f[0] / ww, f[1] / hw, (f[0] + f[2]) / ww, (f[1] + f[3]) / hw),
+                    float(f[14])) for f in wfaces]
+        budget = self.max_embed
+
+        def recognizable(f):
+            return f[2] >= self.min_face_px and f[14] >= self.recog_score
+
+        img_c = None
+        if center is not None and abs(_stamp(center) - _stamp(wide)) <= self.pair_tol:
+            img_c = self._decode(center)
+        if img_c is not None:
+            to_wide = self._center_to_wide(img_c, img_w)
+            cands = sorted((f for f in self._detect(img_c) if recognizable(f)),
+                           key=lambda f: -f[2])
+            for f in cands[:budget]:
+                x0, y0 = to_wide(f[0], f[1])
+                x1, y1 = to_wide(f[0] + f[2], f[1] + f[3])
+                box = (x0, y0, x1, y1)
+                cx, cy, bw = (x0 + x1) / 2, (y0 + y1) / 2, x1 - x0
+                near = [d for d in dets if d.emb is None and abs(
+                    (d.box[0] + d.box[2]) / 2 - cx) < bw and abs(
+                    (d.box[1] + d.box[3]) / 2 - cy) < bw]
+                emb = self._embed(img_c, f)
+                if near:
+                    near[0].emb = emb
+                else:   # too small for YuNet in the wide view
+                    dets.append(Det(box, float(f[14]), emb))
+                budget -= 1
+        # Faces too far to the side for the center view, but big enough as they are.
+        for i in sorted(range(len(wfaces)), key=lambda i: -wfaces[i][2]):
+            if budget <= 0:
+                break
+            if dets[i].emb is None and recognizable(wfaces[i]):
+                dets[i].emb = self._embed(img_w, wfaces[i])
+                budget -= 1
+        self._img_size = (ww, hw)
+        return dets
+
+    # --- main loop --------------------------------------------------------------
+
+    def _process(self):
+        wide = self._wide
+        if wide is None or wide is self._last_wide:
+            return
+        self._last_wide = wide
+        try:
+            dets = self._frame_dets(wide, self._center)
+        except Exception as e:  # a bad frame never kills the node
+            self.get_logger().warn(f'face detection failed: {e}', throttle_duration_sec=30.0)
+            return
+        now = time.monotonic()
+        with self._lock:
+            seen, renamed = self.tracker.update(dets, now)
+        for t, old in renamed:
+            if t.name:
+                self.get_logger().info(f'track {t.id}: {t.name} ({t.match_score:.2f})')
+            else:
+                self.get_logger().info(f'track {t.id}: no longer {old}')
+        if self.verbose:
+            for t in seen:
+                if t.last_emb_t == now and t.votes:
+                    n, s = t.votes[-1]
+                    self.get_logger().info(
+                        f'track {t.id} w={t.width:.2f}: best {s:.2f} {n or "(unknown)"}')
+        self._update_presence({t.name for t in seen if t.name})
+        if seen or self._had_faces:
+            self._publish(wide, seen)
+        self._had_faces = bool(seen)
+
+    def _publish(self, wide, seen):
+        msg = Faces()
+        msg.header = wide.header
+        msg.source_topic = self.wide_topic
+        msg.image_width, msg.image_height = getattr(self, '_img_size', (0, 0))
+        for t in seen:
+            f = Face()
+            f.track_id = t.id
+            f.name = t.name
+            f.match_score = float(t.match_score)
+            f.score = float(t.score)
+            f.x0, f.y0, f.x1, f.y1 = (float(v) for v in t.box)
+            msg.faces.append(f)
+        self.faces_pub.publish(msg)
+
+    # --- presence / arrivals ----------------------------------------------------
+
+    def _load_presence(self):
+        try:
+            return {k: float(v) for k, v in json.loads(self._presence_path.read_text()).items()}
+        except (OSError, ValueError, AttributeError):
+            return {}
+
+    def _update_presence(self, names, announce=True):
+        wall = time.time()
+        for name in names:
+            last = self._presence.get(name)
+            if announce and (last is None or wall - last > self.greet_after):
+                self.get_logger().info(f'{name} arrived')
+                self.arrived_pub.publish(String(data=name))
+            self._presence[name] = wall
+            if self._presence_dirty_t is None:
+                self._presence_dirty_t = wall
+        if self._presence_dirty_t is not None and wall - self._presence_dirty_t > 30.0:
+            self._save_presence()
+
+    def _save_presence(self):
+        try:
+            self._presence_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._presence_path.with_suffix('.tmp')
+            tmp.write_text(json.dumps({k: round(v, 1) for k, v in self._presence.items()}))
+            tmp.replace(self._presence_path)
+            self._presence_dirty_t = None
+        except OSError as e:
+            self.get_logger().warn(f'presence save failed: {e}', throttle_duration_sec=300.0)
+
+    # --- voice link / enrollment --------------------------------------------------
+
+    def _on_asr(self, msg):
+        if self.linker is None or not msg.speaker:
+            return
+        with self._lock:
+            note = self.linker.on_speaker(msg.speaker, time.monotonic())
+        if note:
+            self.get_logger().info(note)
+            if self.store.has(msg.speaker):
+                self._update_presence({msg.speaker}, announce=False)
+
+    def _on_enroll(self, req, resp):
+        name = clean_name(req.name)
+        if not name:
+            resp.ok, resp.message = False, 'a name is required'
+            return resp
+        if req.forget:
+            resp.ok, resp.message = self.store.forget(name)
+            with self._lock:
+                for t in self.tracker.tracks:
+                    if t.name.lower() == name.lower():
+                        t.name = ''
+                        t.votes.clear()
+            self._presence.pop(name, None)
+            self.get_logger().info(f'enroll_face({name!r}, forget): {resp.message}')
+            return resp
+        deadline = time.monotonic() + self.enroll_wait
+        while True:
+            now = time.monotonic()
+            with self._lock:
+                t = self.tracker.enroll_candidate(now, self.enroll_min)
+                if t is not None:
+                    resp.ok, resp.message = self._learn(t, name, now)
+                    break
+            if now >= deadline:
+                resp.ok, resp.message = False, (
+                    "I can't see a face clearly enough. Face me from about an "
+                    "arm's length to a metre away, then ask again.")
+                break
+            time.sleep(0.1)
+        self.get_logger().info(f'enroll_face({name!r}): {resp.message}')
+        return resp
+
+    def _rename_locked(self, old, new):
+        """Rename ``old`` (stored spelling) to ``new`` everywhere (lock held)."""
+        self.store.rename(old, new)
+        for t in self.tracker.tracks:
+            if t.name == old:
+                self.tracker.set_name(t, new)
+        last = self._presence.pop(old, None)
+        if last is not None:
+            self._presence[new] = max(last, self._presence.get(new, 0.0))
+
+    def _on_rename(self, req, resp):
+        new = clean_name(req.new_name)
+        with self._lock:
+            old = self.store.canonical(req.old_name)
+            if old is None:
+                resp.ok, resp.message = False, f"I don't know a face called {req.old_name}"
+            elif not new or new == old:
+                resp.ok, resp.message = False, 'a different new name is required'
+            else:
+                dst = self.store.canonical(new) or new
+                merged = dst in self.store.names()
+                self._rename_locked(old, dst)
+                resp.ok = True
+                resp.message = (f'merged the face called {old} into {dst}' if merged
+                                else f'renamed the face called {old} to {dst}')
+        self.get_logger().info(f'rename({req.old_name!r} -> {req.new_name!r}): {resp.message}')
+        return resp
+
+    def _on_list(self, _req, resp):
+        resp.success = True
+        resp.message = json.dumps(self.store.counts())
+        return resp
+
+    def _learn(self, t, name, now):
+        """Fold ``t``'s recent views into ``name`` (caller holds the lock)."""
+        name = self.store.canonical(name) or name
+        renamed = ''
+        if t.name and t.name.lower() != name.lower():
+            if not self.store.only_auto(t.name):
+                return False, (f'that face looks like {t.name} to me. If that is wrong, '
+                               f'ask me to forget {t.name}\'s face first.')
+            # Only ever learned from a voice label (which can be wrong): being
+            # told outright who this is wins. Move those samples over.
+            renamed = t.name
+            self._rename_locked(renamed, name)
+        embs = consistent(t.recent_embs(now, self.tracker.emb_window_s))
+        before = self.store.counts().get(name, 0)
+        added = self.store.add(name, embs, src='manual')
+        self.tracker.set_name(t, name)
+        t.embs = []
+        self._presence[name] = time.time()
+        others = len(self.tracker.visible(now)) - 1
+        msg = f"learned {name}'s face from {len(embs)} view(s)"
+        if before:
+            msg = f"added {added} new view(s) of {name}'s face ({before + added} in all)"
+        if renamed:
+            msg += (f'; I had linked this face to the voice called "{renamed}", '
+                    f'so it is {name} now')
+        if others:
+            msg += (f'; I can see {others} other face(s), so I used the one nearest '
+                    'the middle of my view')
+        return True, msg
+
+    def destroy_node(self):
+        if self.ready and self._presence_dirty_t is not None:
+            self._save_presence()
+        super().destroy_node()
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = FaceNode()
+    ex = MultiThreadedExecutor(num_threads=3)
+    ex.add_node(node)
+    try:
+        ex.spin()
+    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

@@ -24,12 +24,12 @@ from . import robot
 from . import weather
 from . import web
 from . import lloyd
-from . import voice
+from . import people
 
 # One entry per tool module. Order is stable so the system prompt (and the
 # LLM's prefix cache) stays consistent across turns.
 _MODULES = [vault, qmd_search, clock, calc, room, see, estop, memory_tools, facts,
-            robot, weather, web, lloyd, voice]
+            robot, weather, web, lloyd, people]
 
 # Tools that move the robot, and tools whose results are untrusted outside
 # content. The harness refuses the first for the rest of a turn after the second.
@@ -43,7 +43,7 @@ _dispatch = {}
 def configure(vault_root, qmd_url=None, qmd_skip_rerank=False, room_url=None,
               see_detect=None, estop_reset=None, memory_max_bytes=1500,
               body=None, weather_location="", weather_units="fahrenheit",
-              lloyd_url="", lloyd_timeout=90.0, enroll_voice=None, skills=None):
+              lloyd_url="", lloyd_timeout=90.0, skills=None, people_backend=None):
     """Configure the underlying tool modules (vault root, QMD + room service URLs,
     the on-demand vision `detect` callback for `look`/`turn_head`, the
     `estop_reset` callback for `clear_estop`, the MEMORY.md byte cap, the
@@ -54,7 +54,7 @@ def configure(vault_root, qmd_url=None, qmd_skip_rerank=False, room_url=None,
     robot.configure(body=body, detect=see_detect, skills=skills)
     weather.configure(home=weather_location, units=weather_units)
     lloyd.configure(url=lloyd_url, timeout=lloyd_timeout)
-    voice.configure(enroll=enroll_voice)
+    people.configure(people_backend)
     qmd_search.configure(qmd_url, skip_rerank=qmd_skip_rerank)
     room.configure(room_url, body=body)
     see.configure(detect=see_detect)

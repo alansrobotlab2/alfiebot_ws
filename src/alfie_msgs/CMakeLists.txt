@@ -59,10 +59,14 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/LedCommand.msg"
   "msg/Detection.msg"
   "msg/Detections.msg"
+  "msg/Face.msg"
+  "msg/Faces.msg"
   "srv/ServoService.srv"
   "srv/EnrollSpeaker.srv"
   "srv/BackRequestCalibration.srv"
   "srv/Detect.srv"
+  "srv/EnrollFace.srv"
+  "srv/RenamePerson.srv"
   DEPENDENCIES std_msgs sensor_msgs geometry_msgs
  )
 

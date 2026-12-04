@@ -63,7 +63,8 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
   - `web.py` — `web_search` (DuckDuckGo via `ddgs`) and `web_fetch`
     (trafilatura), voice-sized (see [Web and lloyd](#web-and-lloyd)).
   - `lloyd.py` — `ask_lloyd`: relay a request to lloyd's agent API.
-  - `voice.py` — `learn_voice`: enroll or forget a voice (see [Speaker ID](#speaker-id)).
+  - `people.py` — `learn_person` (voice, face or both; or forget), `who_do_you_know`,
+    `rename_person` (both stores at once); see [People](#people).
 
 ### ROS interface
 
@@ -311,7 +312,7 @@ because the ASR node must not import torch) and matches it against enrolled
 voiceprints by cosine similarity. `ASRResult` carries `speaker` and
 `speaker_score`.
 
-- **Enroll:** "Alfie, learn my voice, I'm Alan" → `learn_voice` →
+- **Enroll:** "Alfie, learn my voice, I'm Alan" → `learn_person` (what=voice) →
   `asr/enroll_speaker` (`alfie_msgs/EnrollSpeaker`), which averages the
   utterances heard in the last 90 s (at least 3 s of speech; utterances that
   don't resemble the rest are dropped). `forget=true` deletes a voice.
@@ -331,6 +332,49 @@ voiceprints by cosine similarity. `ASRResult` carries `speaker` and
   Real microphone audio will differ, so tune `speaker_threshold` live. Within one
   conversation the model can repeat its earlier answer even after the voice
   changes; recognition itself is per utterance.
+
+## Face ID
+
+`alfie_face` (YuNet + SFace on the CPU; see its README) publishes `faces` with a
+name per tracked face.
+
+- **Per turn:** names in view in the last `face_seen_window_s` (3 s) reach the
+  model as `(Seeing: Alan, and 1 face you haven't recognized.)`. When the
+  voice isn't recognized (or was too short to check) and exactly one known
+  face is in view, with no others, the prefetch uses that person's facts. The
+  summarizer still only uses voice-identified speakers.
+- **Enroll:** "remember my face, I'm Sam" → `learn_person` (what=face) → `face/enroll`
+  (`alfie_msgs/EnrollFace`; waits up to ~4 s for a clear view). `forget=true`
+  deletes a face. Faces are also linked from recognized voices automatically
+  (see alfie_face).
+- **Greeting:** `faces/arrived` (a known person not seen for 30 min) makes
+  Alfie say a short time-of-day hello (`conversation.greeting`), but only when
+  idle: no turn or speech, nobody talking, no task or GR00T run, no e-stop. A
+  greeting it can't say within 15 s is dropped. `greet_enabled` (`true`) turns
+  greetings off.
+
+## People
+
+The only link between a person's voice (alfie_asr), face (alfie_face) and vault
+facts is the **name**. `tools/people.py` keeps the voice and face stores in step:
+
+- `learn_person(name, what=both|voice|face, forget)`: "learn me, I'm Sam"
+  teaches both (`asr/enroll_speaker` and `face/enroll`), and each part reports
+  its own result.
+- `who_do_you_know`: merges `asr/list_speakers` and `face/list` (both
+  `std_srvs/Trigger`, JSON in `message`) into `[{name, voice, face}]`.
+- `rename_person(old_name, new_name)`: `asr/rename_speaker` and `face/rename`
+  (`alfie_msgs/RenamePerson`). It merges if the new name exists, and fixes a
+  misheard name such as "new voice" in one step. Vault facts are not renamed.
+- **The stores teach each other:**
+  - Voice to face (alfie_face `AutoLinker`): a recognized voice adds samples
+    to the single face in view.
+  - Face to voice (alfie_asr `SpeakerID.vouch`, `voice_link_enabled`): an
+    unrecognized utterance of 2 s or more, said while exactly one recognized
+    face is near the middle of the view, and not while Alfie was talking or
+    within 1 s after, counts towards that person's voice. If they already have
+    a voiceprint, it is folded in only if it already resembles it (≥ 0.4). If
+    they don't, 3 agreeing utterances create one.
 
 ## Prefix caching — fast first turns (`_pin_base_prefix`)
 

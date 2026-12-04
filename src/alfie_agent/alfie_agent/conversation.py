@@ -281,3 +281,23 @@ TOOL_FILLERS = {
 }
 GENERIC_FILLER = "One moment."
 PROGRESS_LINE = "Still working on it."
+
+
+def greeting(name: str, hour: int | None = None, pick=None) -> str:
+    """Say hello to a known face that just arrived (alfie_face ``faces/arrived``).
+
+    The time of day picks the set; ``pick`` (default ``random.choice``) one line.
+    """
+    import random
+    if hour is None:
+        import datetime
+        hour = datetime.datetime.now().hour
+    if 5 <= hour < 12:
+        lines = ["Good morning, {n}!", "Morning, {n}!", "Hi {n}, good morning."]
+    elif 12 <= hour < 17:
+        lines = ["Good afternoon, {n}!", "Hi {n}!", "Hey {n}."]
+    elif 17 <= hour < 23:
+        lines = ["Good evening, {n}!", "Hi {n}!", "Hey {n}, good evening."]
+    else:
+        lines = ["Hi {n}.", "Oh, hi {n}."]
+    return (pick or random.choice)(lines).format(n=name)

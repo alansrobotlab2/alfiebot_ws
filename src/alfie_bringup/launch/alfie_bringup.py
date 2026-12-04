@@ -458,6 +458,28 @@ def generate_launch_description():
             respawn=True
         ),
 
+        # Face recognition (alfie_face/README.md): YuNet + SFace on the CPU over
+        # the left eye's wide + center streams, ~4 Hz. Publishes faces (who is in
+        # view) and faces/arrived (the agent greets), serves face/enroll for the
+        # agent's learn_person tool, and links faces and voices both ways.
+        Node(
+            package='alfie_face',
+            namespace='alfie',
+            executable='face_node',
+            name='face_node',
+            parameters=[{
+                'process_hz': 4.0,
+                'match_threshold': 0.42,
+                'greet_after_sec': 1800.0,
+                'autolink_enabled': True,
+            }],
+            output='screen',
+            emulate_tty=True,
+            sigterm_timeout='5',
+            sigkill_timeout='10',
+            respawn=True
+        ),
+
         # On-demand open-vocabulary object detection (NanoOWL / OWL-ViT). Keeps
         # the model warm and holds the latest center-eye frame, but runs inference
         # only when its nanoowl/detect service is called (by the agent's `look`

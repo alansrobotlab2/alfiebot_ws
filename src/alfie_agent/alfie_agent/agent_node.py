@@ -48,6 +48,7 @@ The voice behaviour is ported from lloyd's 2026-09/10 voice rework
     a stopper or a barge-in bumps the id, and any in-flight worker notices
     (before each LLM call and tool call, and on every streamed chunk) and bails.
 """
+import json
 import threading
 import time
 from datetime import datetime, timezone
@@ -57,8 +58,8 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 
 from std_msgs.msg import Bool, Empty, String
-from alfie_msgs.msg import ASRResult, SpeechRequest, Speaking
-from alfie_msgs.srv import Detect, EnrollSpeaker
+from alfie_msgs.msg import ASRResult, Faces, SpeechRequest, Speaking
+from alfie_msgs.srv import Detect, EnrollFace, EnrollSpeaker, RenamePerson
 from std_srvs.srv import Trigger
 
 from alfie_agent import conversation as convo
@@ -83,6 +84,8 @@ ECHO_MEMORY_S = 2.0
 TICK_S = 0.1
 # _heard_speaker value for "speaker ID ran and this voice isn't enrolled".
 UNKNOWN_VOICE = '?'
+# A pending arrival greeting is dropped if Alfie stays busy this long.
+GREET_STALE_S = 15.0
 
 
 class AgentNode(Node):
@@ -210,7 +213,22 @@ class AgentNode(Node):
                        durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.estop_reset_cli = self.create_client(Trigger, 'estop_reset')
         # Voice enrollment on the ASR node, for the `learn_voice` tool.
+        # People (tools/people.py): voices in alfie_asr, faces in alfie_face.
         self.enroll_cli = self.create_client(EnrollSpeaker, 'asr/enroll_speaker')
+        self.voice_rename_cli = self.create_client(RenamePerson, 'asr/rename_speaker')
+        self.voice_list_cli = self.create_client(Trigger, 'asr/list_speakers')
+        self.face_rename_cli = self.create_client(RenamePerson, 'face/rename')
+        self.face_list_cli = self.create_client(Trigger, 'face/list')
+        # Face recognition (alfie_face): `learn_face`, who is in view per turn,
+        # and a greeting when a known person arrives.
+        self.face_enroll_cli = self.create_client(EnrollFace, 'face/enroll')
+        self.face_seen_window_s = float(
+            self.declare_parameter('face_seen_window_s', 3.0).value)
+        self.greet_enabled = bool(self.declare_parameter('greet_enabled', True).value)
+        self._faces_seen = {}      # name -> monotonic time last in view
+        self._faces_unknown = 0    # faces in the latest frame without a name
+        self._faces_t = 0.0        # monotonic time of the latest faces message
+        self._greet = None         # (name, monotonic time it arrived), pending
 
         # Robot-facing ROS I/O for the body tools; announcements (timers, task
         # timeouts) are spoken from _on_tick once Alfie is idle.
@@ -229,7 +247,7 @@ class AgentNode(Node):
                         weather_location=weather_location,
                         weather_units=weather_units,
                         lloyd_url=lloyd_url, lloyd_timeout=lloyd_timeout,
-                        enroll_voice=self._enroll_voice)
+                        people_backend=self._people_backend())
         # Warm the QMD daemon off the init path: the first vault search is ~1.2 s
         # (cold embedding-model load) vs ~75 ms warm, so pay that now on a
         # background thread instead of on the user's first turn.
@@ -261,6 +279,8 @@ class AgentNode(Node):
         self.create_subscription(Speaking, 'speaking', self.on_speaking, qos)
         self.create_subscription(Bool, 'vad/speech', self.on_vad, qos)
         self.create_subscription(String, 'tts/spoken', self.on_tts_spoken, speech_qos)
+        self.create_subscription(Faces, 'faces', self._on_faces, qos)
+        self.create_subscription(String, 'faces/arrived', self._on_arrived, speech_qos)
 
         # Wake events open the conversation window. RELIABLE to match wakeword_node.
         wake_qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
@@ -629,6 +649,8 @@ class AgentNode(Node):
                 self._resume('no words')
             elif now - self._pause_time >= self.max_pause_s:
                 self._resume('pause cap')
+        if self._greet is not None:
+            self._maybe_greet(now)
         # Announcements (timers, task timeouts) wait for Alfie to be idle.
         if self._announcements and not (self._turn_running or self._speaking
                                         or self._paused):
@@ -765,9 +787,15 @@ class AgentNode(Node):
         # model's copy of the user message only (the prompt's tail, so the
         # cached prefix is untouched); history keeps exactly what was said.
         context = ''
+        seen, unknown = self._in_view()
+        # An unrecognized (or too short) voice with one known face in view and
+        # nobody else: that person's facts answer first-person questions.
+        facts_for = speaker
+        if speaker in ('', UNKNOWN_VOICE) and len(seen) == 1 and not unknown:
+            facts_for = seen[0]
         if self.prefetch_enabled:
             try:
-                context, st = self.prefetcher.build(text, speaker=speaker)
+                context, st = self.prefetcher.build(text, speaker=facts_for)
                 if not st.get('skipped') or st['skills']:
                     late = f", late={','.join(st['late'])}" if st['late'] else ''
                     self.get_logger().info(
@@ -787,6 +815,9 @@ class AgentNode(Node):
             model_text = f'(Speaking: {speaker})\n{model_text}'
             with self._lock:
                 self._episode_speakers.add(speaker)
+        seeing = self._seeing_line(seen, unknown)
+        if seeing:
+            model_text = f'{seeing}\n{model_text}'
         if context:
             model_text = f'{context}\n\n{model_text}'
         clauses = ClauseStream()
@@ -928,25 +959,120 @@ class AgentNode(Node):
             ],
         }
 
-    def _enroll_voice(self, name, forget=False):
-        """Learn or forget a voice via the ASR node, for tools/voice.py.
+    def _call_service(self, cli, req, what, timeout=5.0):
+        """Call a ROS service from a tool worker thread (see _nanoowl_detect).
 
-        Runs on a tool worker thread (see _nanoowl_detect): call_async + wait.
+        Returns the response, or an ``{"error"}`` dict naming ``what``.
         """
-        if not self.enroll_cli.wait_for_service(timeout_sec=0.5):
-            return {"error": "voice recognition isn't running."}
-        req = EnrollSpeaker.Request()
-        req.name = name
-        req.forget = bool(forget)
+        if not cli.wait_for_service(timeout_sec=0.5):
+            return {"error": f"{what} isn't running."}
         done = threading.Event()
-        future = self.enroll_cli.call_async(req)
+        future = cli.call_async(req)
         future.add_done_callback(lambda _f: done.set())
-        if not done.wait(timeout=5.0):
-            return {"error": "voice recognition timed out."}
+        if not done.wait(timeout=timeout):
+            return {"error": f"{what} timed out."}
         resp = future.result()
         if resp is None:
-            return {"error": "voice recognition call failed."}
-        return {"ok": resp.ok, "result": resp.message}
+            return {"error": f"{what} call failed."}
+        return resp
+
+    def _people_backend(self):
+        """Service calls behind tools/people.py (voices: alfie_asr; faces: alfie_face)."""
+        def result(resp):
+            return resp if isinstance(resp, dict) else {"ok": resp.ok, "result": resp.message}
+
+        def enroll(cli, srv, what, timeout):
+            def call(name, forget=False):
+                req = srv.Request()
+                req.name = name
+                req.forget = bool(forget)
+                return result(self._call_service(cli, req, what, timeout))
+            return call
+
+        def rename(cli, what):
+            def call(old, new):
+                req = RenamePerson.Request()
+                req.old_name, req.new_name = old, new
+                return result(self._call_service(cli, req, what))
+            return call
+
+        def listing(cli, what):
+            def call():
+                resp = self._call_service(cli, Trigger.Request(), what)
+                if isinstance(resp, dict):
+                    return resp
+                try:
+                    return json.loads(resp.message or '{}')
+                except ValueError:
+                    return {"error": f"{what} sent a bad list."}
+            return call
+
+        voice, face = 'voice recognition', 'face recognition'
+        return {
+            "enroll_voice": enroll(self.enroll_cli, EnrollSpeaker, voice, 5.0),
+            # The face node waits up to ~4 s for a clear view.
+            "enroll_face": enroll(self.face_enroll_cli, EnrollFace, face, 8.0),
+            "rename_voice": rename(self.voice_rename_cli, voice),
+            "rename_face": rename(self.face_rename_cli, face),
+            "list_voices": listing(self.voice_list_cli, voice),
+            "list_faces": listing(self.face_list_cli, face),
+        }
+
+    # --- faces ---
+
+    def _on_faces(self, msg):
+        now = time.monotonic()
+        unknown = 0
+        for f in msg.faces:
+            if f.name:
+                self._faces_seen[f.name] = now
+            else:
+                unknown += 1
+        self._faces_unknown = unknown
+        self._faces_t = now
+
+    def _in_view(self):
+        """Known names in view within the window, and unnamed faces now."""
+        now = time.monotonic()
+        w = self.face_seen_window_s
+        names = sorted(n for n, t in list(self._faces_seen.items()) if now - t <= w)
+        unknown = self._faces_unknown if now - self._faces_t <= w else 0
+        return names, unknown
+
+    @staticmethod
+    def _seeing_line(names, unknown):
+        if not names and not unknown:
+            return ''
+        others = (f'{unknown} face{"s" if unknown > 1 else ""} you haven\'t '
+                  'recognized') if unknown else ''
+        if not names:
+            return f'(Seeing: {others}.)'
+        who = ', '.join(names)
+        return f'(Seeing: {who}' + (f', and {others}' if others else '') + '.)'
+
+    def _on_arrived(self, msg):
+        name = (msg.data or '').strip()
+        if name and self.greet_enabled:
+            self._greet = (name, time.monotonic())
+
+    def _maybe_greet(self, now):
+        """Greet a known face that just arrived, once Alfie is free (from _on_tick).
+
+        Only while nothing else is going on: not mid-reply or mid-turn, nobody
+        talking, no task or GR00T run, no e-stop. A greeting that can't be said
+        within GREET_STALE_S is dropped rather than said late.
+        """
+        name, t = self._greet
+        if now - t > GREET_STALE_S:
+            self.get_logger().info(f'Greeting for {name} dropped (busy)')
+            self._greet = None
+            return
+        if (not self._llm_ready or self._turn_running or self._speaking or self._paused
+                or self._vad_speech or self._announcements or self._estopped
+                or self.body.task_running() or self.body.groot_active()):
+            return
+        self._greet = None
+        self._speak_announcement(convo.greeting(name))
 
     def _on_estop_state(self, msg):
         engaged = bool(msg.data)

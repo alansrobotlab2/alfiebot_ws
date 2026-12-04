@@ -98,6 +98,8 @@ class SpeakerID:
         self._lock = threading.Lock()
         self._recent = []          # (monotonic, seconds, embedding)
         self._prints = {}          # name -> {"emb": np.array, "n": int}
+        self._pending = {}         # name -> [(monotonic, emb)] vouched by a face
+        self.last_embedding = None  # of the last identify() long enough to embed
         if embed_fn is not None:
             self._embed = embed_fn
         else:
@@ -142,6 +144,7 @@ class SpeakerID:
         if seconds < self.min_audio_s:
             return "", 0.0
         emb = normalize(self._embed(audio))
+        self.last_embedding = emb
         now = time.monotonic()
         with self._lock:
             self._recent = [r for r in self._recent
@@ -191,6 +194,82 @@ class SpeakerID:
             self._recent = []
             self._save()
         return True, f"learned {name}'s voice from {len(recent)} utterance(s)"
+
+    def counts(self):
+        with self._lock:
+            return {k: v["n"] for k, v in self._prints.items()}
+
+    def _match(self, name):
+        low = " ".join((name or "").split()).lower()
+        return next((k for k in self._prints if k.lower() == low), None)
+
+    def rename(self, old, new):
+        """Rename a voice (case-insensitive); merges into ``new`` if it exists."""
+        new = " ".join((new or "").split())[:40]
+        if not new:
+            return False, "a new name is required"
+        with self._lock:
+            src = self._match(old)
+            if src is None:
+                return False, f"I don't know a voice called {old}"
+            if src == new:
+                return False, f"that voice is already called {new}"
+            moved = self._prints.pop(src)
+            dst = self._match(new) or new
+            if dst in self._prints:
+                had = self._prints[dst]
+                emb = normalize(had["emb"] * had["n"] + moved["emb"] * moved["n"])
+                self._prints[dst] = {"emb": emb, "n": had["n"] + moved["n"]}
+                msg = f"merged the voice called {src} into {dst}"
+            else:
+                self._prints[dst] = moved
+                msg = f"renamed the voice called {src} to {dst}"
+            self._pending.pop(src, None)
+            self._save()
+        return True, msg
+
+    def vouch(self, name, emb, seconds, *, min_s=2.0, plausible=0.4, cap=50,
+              bootstrap=3, bootstrap_sim=0.5, pending_s=600.0):
+        """A recognized face says this unrecognized utterance was ``name``'s.
+
+        ``name`` with a voiceprint: the utterance is folded in (weight 1 against
+        at most ``cap``) if it already resembles it (>= ``plausible``) - a near
+        miss, e.g. a new room or mood. Without one: utterances are held until
+        ``bootstrap`` of them agree (leave-one-out >= ``bootstrap_sim``), then
+        become the voiceprint. Returns a log line, or None if nothing happened.
+        """
+        if emb is None or seconds < min_s or not name:
+            return None
+        emb = normalize(emb)
+        now = time.monotonic()
+        with self._lock:
+            known = self._match(name)
+            if known is not None:
+                p = self._prints[known]
+                sim = float(emb @ p["emb"])
+                if sim < plausible:
+                    return (f"voice-link: {known}'s face, but the voice is too "
+                            f"different ({sim:.2f}); not linked")
+                n = min(p["n"], cap)
+                self._prints[known] = {"emb": normalize(p["emb"] * n + emb),
+                                       "n": p["n"] + 1}
+                self._save()
+                return f"voice-link: +1 utterance for {known} ({sim:.2f})"
+            held = [h for h in self._pending.get(name, []) if now - h[0] < pending_s]
+            held = (held + [(now, emb)])[-6:]
+            embs = np.array([h[1] for h in held])
+            total = embs.sum(axis=0)
+            agree = [e for e in embs if len(embs) > 1
+                     and float(normalize(total - e) @ e) >= bootstrap_sim]
+            if len(agree) >= bootstrap:
+                self._prints[name] = {"emb": normalize(np.mean(agree, axis=0)),
+                                      "n": len(agree)}
+                self._pending.pop(name, None)
+                self._save()
+                return (f"voice-link: learned {name}'s voice from {len(agree)} "
+                        "utterances while their face was in view")
+            self._pending[name] = held
+        return f"voice-link: {name}'s voice noted ({len(held)}/{bootstrap})"
 
     def forget(self, name):
         with self._lock:

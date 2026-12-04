@@ -17,6 +17,13 @@ Topics:
   `asrresult` (ASRResult) one committed turn: transcript + speech_end time,
                          durations, the turn score and the commit reason.
 
+Speaker ID (speaker_id.py): `asrresult.speaker` per turn; services
+`asr/enroll_speaker` (EnrollSpeaker), `asr/rename_speaker` (RenamePerson) and
+`asr/list_speakers` (Trigger; JSON {name: utterances} in `message`). With
+`voice_link_enabled`, an unrecognized turn of 2 s or more, said while
+alfie_face's `faces` shows exactly one named face near the middle (and not
+while Alfie was talking, per `speaking`), is offered to that person's voice.
+
 Optional `capture_dir`: every committed turn is saved as a 16 kHz WAV plus a
 JSON line, so misses can be replayed through the same pipeline
 (`ros2 run alfie_asr replay <wav>`).
@@ -86,8 +93,9 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rcl_interfaces.msg import SetParametersResult
 from std_msgs.msg import Bool
-from alfie_msgs.msg import AudioFrame, ASRResult
-from alfie_msgs.srv import EnrollSpeaker
+from alfie_msgs.msg import AudioFrame, ASRResult, Faces, Speaking
+from alfie_msgs.srv import EnrollSpeaker, RenamePerson
+from std_srvs.srv import Trigger
 
 from alfie_asr.hearing import SAMPLE_RATE, build_pipeline
 from alfie_asr.speaker_id import SpeakerID
@@ -121,6 +129,15 @@ class ASRNode(Node):
         speaker_threshold = float(self.declare_parameter('speaker_threshold', 0.5).value)
         speaker_store = self.declare_parameter(
             'speaker_store', '~/.alfie_asr/voiceprints.json').value
+        # Face-vouched voices (alfie_face): an unrecognized utterance said while
+        # exactly one recognized face is in view, near the middle, is offered to
+        # that person's voiceprint (SpeakerID.vouch has the rules).
+        self.voice_link = bool(self.declare_parameter('voice_link_enabled', True).value)
+        self.voice_link_center = float(
+            self.declare_parameter('voice_link_center', 0.2).value)
+        self._faces = (0.0, [])        # (monotonic, [(name, cx)]) latest frame
+        self._speaking = False         # Alfie talking (its voice may leak in)
+        self._speak_end = 0.0          # wall time Alfie last stopped talking
 
         self.pipeline = build_pipeline(
             _vad_model_path, turn_path if turn_enabled else None,
@@ -141,6 +158,8 @@ class ASRNode(Node):
                                             threshold=speaker_threshold)
                 self.create_service(EnrollSpeaker, 'asr/enroll_speaker',
                                     self._on_enroll)
+                self.create_service(RenamePerson, 'asr/rename_speaker', self._on_rename)
+                self.create_service(Trigger, 'asr/list_speakers', self._on_list)
                 self._detail(
                     f'speaker ID on: {len(self.speaker_id.names())} voice(s) enrolled')
             except Exception as e:
@@ -157,6 +176,9 @@ class ASRNode(Node):
         threading.Thread(target=self._asr_loop, daemon=True).start()
 
         self.create_subscription(AudioFrame, 'audio_frames', self.audio_callback, qos)
+        if self.speaker_id is not None and self.voice_link:
+            self.create_subscription(Faces, 'faces', self._on_faces, qos)
+            self.create_subscription(Speaking, 'speaking', self._on_speaking, qos)
 
         seg = self.pipeline.segmenter
         self.get_logger().info(
@@ -245,6 +267,8 @@ class ASRNode(Node):
             msg.reason = ev.reason
             msg.speaker = speaker
             msg.speaker_score = float(score)
+            if not speaker and spk_ms:
+                self._maybe_vouch(msg.duration, float(speech_end))
             self.publisher_.publish(msg)
             who = f' [{speaker or "?"} {score:.2f}, {spk_ms:.0f} ms]' if spk_ms else ''
             if self.verbose:
@@ -262,6 +286,45 @@ class ASRNode(Node):
             resp.ok, resp.message = self.speaker_id.enroll(req.name)
         self.get_logger().info(f'enroll_speaker({req.name!r}, forget={req.forget}): '
                                f'{resp.message}')
+        return resp
+
+    def _on_faces(self, msg):
+        self._faces = (time.monotonic(), [
+            (f.name, (f.x0 + f.x1) / 2.0) for f in msg.faces])
+
+    def _on_speaking(self, msg):
+        if self._speaking and not msg.is_speaking:
+            self._speak_end = time.time()
+        self._speaking = bool(msg.is_speaking)
+
+    def _maybe_vouch(self, duration, speech_end):
+        """Offer an unrecognized utterance to the one known face in view."""
+        if not self.voice_link or self.speaker_id is None:
+            return
+        # Alfie's own voice can leak past the AEC: nothing said while it talked
+        # (or within 1 s after) may become anyone's voice.
+        start = speech_end - duration
+        if self._speaking or self._speak_end > start - 1.0:
+            return
+        t, faces = self._faces
+        if time.monotonic() - t > 1.0 or len(faces) != 1:
+            return
+        name, cx = faces[0]
+        if not name or abs(cx - 0.5) > self.voice_link_center:
+            return
+        note = self.speaker_id.vouch(name, self.speaker_id.last_embedding, duration)
+        if note:
+            self.get_logger().info(note)
+
+    def _on_rename(self, req, resp):
+        resp.ok, resp.message = self.speaker_id.rename(req.old_name, req.new_name)
+        self.get_logger().info(
+            f'rename_speaker({req.old_name!r} -> {req.new_name!r}): {resp.message}')
+        return resp
+
+    def _on_list(self, _req, resp):
+        resp.success = True
+        resp.message = json.dumps(self.speaker_id.counts())
         return resp
 
     def _capture(self, ev, msg):

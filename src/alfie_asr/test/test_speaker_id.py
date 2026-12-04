@@ -64,3 +64,71 @@ def test_forget(tmp_path):
 def test_fbank_shape():
     assert fbank(np.zeros(SR, dtype=np.float32)).shape == (98, 80)
     assert fbank(np.zeros(100, dtype=np.float32)).shape == (0, 80)
+
+
+
+def _queue_sid(tmp_path):
+    """SpeakerID whose next embedding is whatever was pushed on ``q``."""
+    q = []
+    sid = SpeakerID(None, tmp_path / "v.json", embed_fn=lambda a: q.pop(0),
+                    enroll_min_s=2.0)
+    return sid, q
+
+
+CLIP = np.zeros(SR, dtype=np.float32)
+
+
+def test_rename_and_merge(tmp_path):
+    sid, q = _queue_sid(tmp_path)
+    alan, sam = _voice(1), _voice(2)
+    q += alan[:2]
+    sid.identify(CLIP)
+    sid.identify(CLIP)
+    assert sid.enroll("new voice")[0]
+    ok, msg = sid.rename("New Voice", "Alan")
+    assert ok and "renamed" in msg and sid.names() == ["Alan"]
+    q.append(alan[2])
+    assert sid.identify(CLIP)[0] == "Alan"
+    q += sam[:2]
+    sid.identify(CLIP)
+    sid.identify(CLIP)
+    sid.enroll("Sam")
+    ok, msg = sid.rename("Sam", "alan")
+    assert ok and "merged" in msg and sid.names() == ["Alan"]
+    assert sid.counts()["Alan"] == 4
+    assert not sid.rename("nobody", "X")[0]
+    assert SpeakerID(None, tmp_path / "v.json", embed_fn=lambda a: 0).names() == ["Alan"]
+
+
+def test_vouch_bootstraps_after_three_agreeing_utterances(tmp_path):
+    sid, q = _queue_sid(tmp_path)
+    sam = _voice(3, 4)
+    for i in range(2):
+        q.append(sam[i])
+        sid.identify(CLIP)
+        assert "noted" in sid.vouch("Sam", sid.last_embedding, 3.0)
+    assert sid.names() == []
+    q.append(sam[2])
+    sid.identify(CLIP)
+    assert "learned" in sid.vouch("Sam", sid.last_embedding, 3.0)
+    q.append(sam[3])
+    assert sid.identify(CLIP)[0] == "Sam"
+
+
+def test_vouch_is_strict(tmp_path):
+    sid, q = _queue_sid(tmp_path)
+    alan, bob = _voice(1, 5), _voice(2)
+    q += alan[:2]
+    sid.identify(CLIP)
+    assert sid.vouch("Alan", sid.last_embedding, 1.0) is None   # too short
+    sid.identify(CLIP)
+    sid.enroll("Alan")
+    n = sid.counts()["Alan"]
+    q.append(bob[0])                                   # someone else talking
+    sid.identify(CLIP)
+    assert "not linked" in sid.vouch("Alan", sid.last_embedding, 3.0)
+    assert sid.counts()["Alan"] == n
+    q.append(alan[2])
+    sid.identify(CLIP)
+    assert "+1" in sid.vouch("Alan", sid.last_embedding, 3.0)
+    assert sid.counts()["Alan"] == n + 1
