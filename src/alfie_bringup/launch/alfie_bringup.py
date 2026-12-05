@@ -44,17 +44,6 @@ def generate_launch_description():
     # /tf remaps so TF-broadcasting nodes join the namespaced tree.
     tf_remaps = [('/tf', '/alfie/tf'), ('/tf_static', '/alfie/tf_static')]
 
-    def static_tf(name, x, y, z, yaw, pitch, roll, parent, child):
-        return Node(
-            package='tf2_ros', namespace='alfie',
-            executable='static_transform_publisher', name=name,
-            arguments=['--x', x, '--y', y, '--z', z,
-                       '--yaw', yaw, '--pitch', pitch, '--roll', roll,
-                       '--frame-id', parent, '--child-frame-id', child],
-            remappings=tf_remaps,
-            output='screen', emulate_tty=True,
-            sigterm_timeout='5', sigkill_timeout='10', respawn=True)
-
     def microros_agent(name, dev_suffix, delay):
         return TimerAction(period=delay, actions=[Node(
             package='micro_ros_agent', namespace='alfie',
@@ -582,13 +571,9 @@ def generate_launch_description():
             respawn=True
         ),
 
-        # base_footprint (the URDF root), stereo_camera_link and the two optical
-        # frames come from the URDF via robot_state_publisher; publishing them here
-        # too would give base_link two parents. Only imu_link is still a launch
-        # placeholder: the BNO085 mount isn't in the URDF yet. TODO x y z and the
-        # chip's axes (imu_bridge applies no remap, so imu_link = printed axes).
-        static_tf('tf_imu_link', '0.0', '0.0', '0.0', '0', '0', '0',
-                  'base_link', 'imu_link'),
+        # base_footprint (the URDF root), stereo_camera_link, the optical frames
+        # and imu_link all come from the URDF via robot_state_publisher. Don't
+        # publish them here: a second publisher gives a frame two parents.
 
         Node(
             package='foxglove_bridge',
