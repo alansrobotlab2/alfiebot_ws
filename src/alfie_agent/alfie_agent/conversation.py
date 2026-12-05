@@ -9,8 +9,12 @@ the transcript-side wake helpers from lloyd's gate:
   the listener listening. Answering one cost lloyd 59 seconds of speech nobody
   asked for. The exception is an answer: after a question, "yeah" means yes, so
   only the pure acknowledgements ("mm", "I see") stay backchannels.
-* **Closers end the conversation** ("that's all", "thanks Alfie") and, if Alfie
-  is talking, stop him.
+* **Closers end the conversation** and, if Alfie is talking, stop him. They
+  come in kinds (``closer_kind``): thanks ("thanks", "thank you"), bye
+  ("goodbye", "see you later"), night, done ("that's all", "I'm good", "no
+  thanks"), quiet ("stop", "never mind") and dismiss ("I wasn't talking to
+  you", "not you"). The polite kinds get a short spoken sign-off
+  (``sign_off``); quiet and dismiss get silence.
 * **The transcript can wake Alfie.** An utterance that *opens* with a wake
   phrase (one leading "uh"/"um"/"oh" allowed, never two — "so I told Alfie" is
   the name, not an address) wakes him even when openWakeWord missed it. In
@@ -21,6 +25,8 @@ the transcript-side wake helpers from lloyd's gate:
   name first or last ("what time is it, Alfie?") is still an address.
 * **Echo.** A transcript that is mostly the words Alfie is saying is his own
   voice leaking past the AEC, not the user.
+* **Lost.** A reply in which Alfie says he cannot tell what was meant
+  (``is_lost_reply``) marks speech that was probably not for him.
 """
 from __future__ import annotations
 
@@ -44,8 +50,7 @@ PURE_BACKCHANNELS = frozenset({
 #: Acknowledgements that ARE answers when Alfie just asked something.
 ANSWERING_BACKCHANNELS = frozenset({
     "yeah", "yea", "yep", "yup", "okay", "ok", "right", "sure", "alright",
-    "all right", "thanks", "thank you", "okay thanks", "ok thanks",
-    "yeah okay", "okay cool", "yeah yeah", "okay okay",
+    "all right", "yeah okay", "okay cool", "yeah yeah", "okay okay",
     "great", "good", "perfect", "awesome", "excellent", "sweet", "fine",
     "sounds good", "all good", "very good", "very nice",
 })
@@ -55,17 +60,65 @@ ANSWERING_BACKCHANNELS = frozenset({
 _ACK_FILLERS = frozenset({"that's", "thats", "so", "really", "very", "pretty",
                           "um", "uh", "well"}) | NAME_SPELLINGS
 
-#: Said to end the conversation. Matched on the whole utterance, so "stop the
-#: music" is a request, not a closer.
-CLOSERS = frozenset({
-    "stop", "stop it", "stop talking", "that's all", "thats all", "that is all",
-    "that's it", "thats it", "that's it for now", "that's all for now",
-    "never mind", "nevermind", "i'm done", "im done", "we're done",
-    "thanks alfie", "thank you alfie", "thanks that's all", "thanks done",
-    "thanks that's it", "okay that's all", "ok that's all", "goodbye",
-    "bye", "bye alfie", "goodbye alfie", "that'll do", "that will do",
-    "quiet", "be quiet", "shush", "hush", "go to sleep",
-})
+#: Said to end the conversation, by kind. Matched on the whole utterance (around
+#: acknowledgements and the name), so "stop the music" is a request, not a closer.
+CLOSERS = {
+    "thanks": frozenset({
+        "thanks", "thank you", "thanks a lot", "thanks so much", "thanks very much",
+        "thank you so much", "thank you very much", "many thanks", "thanks a bunch",
+        "cheers", "appreciate it", "i appreciate it", "much appreciated",
+        "thanks for the help", "thanks for your help", "thank you for the help",
+        "thank you for your help",
+    }),
+    "bye": frozenset({
+        "goodbye", "good bye", "bye", "bye bye", "see you", "see you later",
+        "see ya", "see ya later", "talk to you later", "catch you later",
+        "have a good one", "take care", "so long",
+    }),
+    "night": frozenset({
+        "good night", "goodnight", "night night", "nighty night", "sweet dreams",
+    }),
+    "done": frozenset({
+        "that's all", "thats all", "that is all", "that's it", "thats it",
+        "that's it for now", "that's all for now", "that's all i need",
+        "that's all i needed", "that's everything", "nothing else",
+        "i'm done", "im done", "we're done", "all done", "i'm finished",
+        "we're finished", "i'm good", "we're good", "all set", "i'm all set",
+        "we're all set", "that'll do", "that will do", "that's enough",
+        "no thanks", "no thank you", "go to sleep", "you can go", "you can go now",
+        "dismissed", "you're dismissed", "end conversation", "end the conversation",
+    }),
+    "quiet": frozenset({
+        "stop", "stop it", "stop talking", "quiet", "be quiet", "shush", "hush",
+        "shut up", "never mind", "nevermind", "stop listening",
+    }),
+    "dismiss": frozenset({
+        "not you", "no not you", "go away", "leave us alone", "leave me alone",
+        "ignore that", "ignore me", "ignore us", "ignore this",
+    }),
+}
+_CLOSER_KIND = {phrase: kind for kind, phrases in CLOSERS.items() for phrase in phrases}
+
+#: Telling Alfie the talk was never his, wherever it falls in the utterance:
+#: "sorry Alfie, I wasn't talking to you", "nobody asked you".
+_DISMISS_RE = re.compile(
+    r"\b(?:not|wasn't|weren't|isn't|aren't|wasnt|werent) (?:talking|speaking) to you\b"
+    r"|\b(?:nobody|no one|didn't|wasn't|weren't|not) ask(?:ed|ing)? you\b"
+    r"|\b(?:none of|mind) your (?:own )?business\b"
+    r"|\b(?:stay|keep) out of (?:it|this)\b"
+    r"|\bbutt out\b"
+    r"|\bstop (?:listening|eavesdropping)\b")
+
+#: A closer is at most this long: past it, the words are about something.
+MAX_CLOSER_WORDS = 8
+
+#: Said back when a conversation is closed politely. Quiet and dismiss get none.
+SIGN_OFFS = {
+    "thanks": ("You're welcome.", "Anytime.", "No problem."),
+    "bye": ("Bye!", "See you later.", "Talk to you later."),
+    "night": ("Good night.", "Night!"),
+    "done": ("Okay.", "Alright."),
+}
 
 #: The subset that also stops speech mid-reply.
 STOPPERS = frozenset({
@@ -139,30 +192,64 @@ def is_backchannel(text: str, after_question: bool = False) -> bool:
     return True
 
 
-_POLITE_TAIL = (" thanks", " thank you", " alfie", " please")
-_POLITE_HEAD = ("thanks ", "thank you ", "okay ", "ok ", "alright ", "all right ",
-                "alfie ")
+#: Words allowed around a closer without changing it: "okay, well, thanks Alfie".
+_CLOSER_FILLERS = _ACK_FILLERS | frozenset({"please", "oh", "hey", "then", "now",
+                                            "and", "for now", "buddy", "no", "yes"})
+_CLOSER_VOCAB = (frozenset(_CLOSER_KIND) | PURE_BACKCHANNELS | ANSWERING_BACKCHANNELS
+                 | _CLOSER_FILLERS)
+_LONGEST_CLOSER = max(len(p.split()) for p in _CLOSER_VOCAB)
 
 
-def _strip_polite(n: str) -> str:
-    changed = True
-    while changed and n:
-        changed = False
-        for tail in _POLITE_TAIL:
-            if n.endswith(tail):
-                n, changed = n[: -len(tail)], True
-        for head in _POLITE_HEAD:
-            if n.startswith(head):
-                n, changed = n[len(head):], True
-    return n
+def closer_kind(text: str, after_question: bool = False) -> str:
+    """How this utterance ends the conversation: 'thanks', 'bye', 'night',
+    'done', 'quiet' or 'dismiss'; '' when it does not.
+
+    The whole utterance must be closers, acknowledgements and the name ("Okay
+    great, thanks Alfie"); the last closer in it names the kind ("that's all,
+    thanks" is thanks). A dismissal ("I wasn't talking to you") counts
+    anywhere in the utterance.
+
+    After Alfie asked something, thanks behind an answer is the answer ("Want
+    me to save it?" "Yes, thank you"), so only a bare thanks closes then.
+    """
+    ws = _canon_name(words(text))
+    if not ws:
+        return ""
+    if _DISMISS_RE.search(" ".join(ws)):
+        return "dismiss"
+    if len(ws) > MAX_CLOSER_WORDS:
+        return ""
+    kind, answered = "", False
+    i = 0
+    while i < len(ws):
+        for k in range(min(_LONGEST_CLOSER, len(ws) - i), 0, -1):
+            cand = " ".join(ws[i:i + k])
+            if cand in _CLOSER_KIND:
+                kind = _CLOSER_KIND[cand]
+            elif cand in ANSWERING_BACKCHANNELS or cand in ("yes", "no", "please"):
+                answered = True
+            elif cand not in _CLOSER_VOCAB:
+                continue
+            i += k
+            break
+        else:
+            return ""   # a word that is neither closer nor acknowledgement
+    if kind == "thanks" and after_question and answered:
+        return ""
+    if ends_with_question(text):
+        return ""       # "That's it?" asks
+    return kind
 
 
-def is_closer(text: str) -> bool:
-    n = " ".join(_canon_name(words(text)))
-    if n in CLOSERS:
-        return True
-    core = _strip_polite(n)
-    return bool(core) and core != n and core in CLOSERS
+def is_closer(text: str, after_question: bool = False) -> bool:
+    return bool(closer_kind(text, after_question))
+
+
+def sign_off(kind: str, pick=None) -> str:
+    """The line said back for a closer of ``kind`` ('' = say nothing)."""
+    import random
+    lines = SIGN_OFFS.get(kind)
+    return (pick or random.choice)(lines) if lines else ""
 
 
 _MOTION_STOP_RE = re.compile(r"\b(stop|halt|freeze|abort|cancel|let go)\b", re.I)
@@ -258,14 +345,50 @@ def is_echo(heard: str, spoken: str, min_overlap: float = 0.6) -> bool:
     Most of its words must be in the reply AND they must include a run of at
     least three consecutive reply words (or the whole transcript, if shorter).
     The words a listener uses to stop him, and a bare wake, are never echo.
+    The polite closers can be: Alfie says "thanks" and "bye" himself, and his
+    own "Thanks for the correction!" must not end the conversation.
     """
     n = len(words(heard))
     # A bare wake ("Alfie.") is never echo; "Alfie lived in a workshop" can be,
     # when the reply itself named him.
-    if n == 0 or is_stopper(heard) or is_closer(heard) or split_wake(heard) == "":
+    if n == 0 or is_stopper(heard) or closer_kind(heard) in ("quiet", "dismiss") \
+            or split_wake(heard) == "":
         return False
     return (echo_overlap(heard, spoken) >= min_overlap
             and longest_shared_run(heard, spoken) >= min(3, n))
+
+
+#: Alfie saying he cannot tell what was meant: the sign of speech that was not
+#: for him (a side conversation, half a sentence). Checked on his own reply.
+_LOST_RE = re.compile(
+    # "Flip what?", "They were absolutely what?" — echoing a fragment back
+    r"^(?!guess )[^.!?]{0,40}\bwhat\?"
+    r"|\b(?:not (?:quite |really |still |entirely )?sure|don't know|do not know) "
+    r"(?:exactly )?(?:what|who) (?:you|we|that|this|[\"“']|\w+ (?:or \w+ )?you)"
+    r"|\bnot (?:quite |really )?following\b"
+    r"|\bnot (?:quite |really )?sure i (?:follow|understand|caught|got|heard)"
+    r"|\b(?:don't|do not) (?:quite |really )?(?:follow|understand)\b"
+    r"|\b(?:didn't|did not|couldn't|could not) (?:quite )?catch\b"
+    r"|\bmissed the rest\b"
+    r"|\b(?:need|give me|without) (?:a little |a bit |a bit of |some )?more "
+    r"(?:to go on|context|detail)"
+    r"|\b(?:don't|do not) (?:really )?have (?:enough |any )?context\b"
+    r"|\b(?:could|can|would) you (?:please )?(?:clarify|rephrase|repeat|be more specific"
+    r"|say (?:it|that) again|say (?:a bit |a little )?more|explain what you mean)"
+    r"|\bwhat do you mean\b"
+    r"|\bfill me in\b"
+    r"|\bwere you talking to me\b"
+    r"|\b(?:a bit |a little )?lost on\b"
+    r"|\b(?:doesn't|does not) (?:quite |really )?make sense to me\b", re.I)
+
+
+def is_lost_reply(text: str) -> bool:
+    """Did Alfie's own reply say he could not tell what was meant?
+
+    One such reply is a clarifying question. Two in a row mean the talk is
+    not for him, and the agent leaves the conversation (``lost_limit``).
+    """
+    return bool(_LOST_RE.search((text or "").replace("’", "'")))
 
 
 #: Spoken before a slow tool runs, when the model said nothing first — the

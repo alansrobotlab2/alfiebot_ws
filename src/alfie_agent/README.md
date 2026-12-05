@@ -78,7 +78,7 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 | in | `asrresult` | `alfie_msgs/ASRResult` |
 | in | `wake` | `std_msgs/String` (RELIABLE) |
 | in | `barge_in` | `std_msgs/Empty` — hard stop (stop word / wake over speech) |
-| in | `barge_in/soft` | `std_msgs/Empty` — energy-gate candidate: pause, then decide |
+| in | `barge_in/soft` | `std_msgs/Empty` — energy-gate candidate: pause (once the VAD agrees it is speech), then decide |
 | in | `vad/speech` | `std_msgs/Bool` — ASR node's VAD edges (sustained-speech barge-in) |
 | in | `speaking` | `alfie_msgs/Speaking` |
 | in | `tts/spoken` | `std_msgs/String` — clauses TTS finished playing (what was heard) |
@@ -87,6 +87,8 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 | out | `tts/pause` | `std_msgs/Bool` — true pauses, false resumes |
 | out | `tts/stop` | `std_msgs/Empty` — stop and drop queued clauses |
 | out | `generating` | `std_msgs/Bool` |
+| out | `conversation/open` | `std_msgs/Bool` (latched, repeated every second) — speech is taken without the wake word; the ring shows it |
+| out | `wakeword/detection` | `std_msgs/String` — `closed` when a conversation ends on an end word or by leaving (red flash, eye blink) |
 | in | `low/headstate` | `alfie_msgs/HeadState` — head pose for `turn_head` / `gesture` |
 | in | `robotlowstate` | `alfie_msgs/RobotLowState` — servos and back, for `robot_status` |
 | in | `low/jetsonstate` | `alfie_msgs/JetsonState` — temperatures, power, wifi |
@@ -128,8 +130,12 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 | `primary_user` | `''` | entity whose facts a first-person question ("what's *my*...") loads when speaker ID can't tell (short utterance, or ID off). e.g. `Alan` |
 | `max_tokens` / `temperature` | `200` / `0.7` | generation |
 | `followup_window_s` | `6.0` | listening window after a wake / after each reply |
-| `question_window_s` | `20.0` | window after a reply that ended with a question |
+| `question_window_s` | `10.0` | window after a reply that ended with a question (not after a "what do you mean?" reply: that gets `followup_window_s`) |
+| `lost_limit` | `2` | replies in a row saying he can't tell what was meant before Alfie leaves the conversation, the last one unspoken (0 = never) |
+| `merge_gap_s` | `3.0` | an utterance starting this soon after the last one, before any of its reply was heard, is answered together with it (0 = off) |
 | `text_wake` | `true` | a transcript that opens with a wake phrase wakes Alfie |
+| `closer_ack` | `true` | say a short sign-off ("You're welcome.", "Bye!") after a polite end word |
+| `closed_quiet_s` | `120.0` | after an end word, only the wake word reopens the conversation for this long (see [Ending a conversation](#ending-a-conversation)) |
 | `barge_mode` | `pause` | `pause` (pause, then decide on the transcript) or `off` |
 | `barge_min_speech_s` | `0.5` | sustained speech needed to pause |
 | `barge_warmup_s` | `2.0` | no speech-triggered pause in the first seconds of a reply |
@@ -138,7 +144,7 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 | `echo_overlap` | `0.6` | word overlap (plus a 3-word run) that marks a transcript as own echo |
 | `filler_after_s` | `2.5` | say "One moment." if nothing has been said by then |
 | `progress_every_s` | `8.0` | progress line during a long tool phase |
-| `attention_wake` | `known` | talk without the wake word when facing Alfie: `off`, `known` (face or voice names someone Alfie knows) or `any` (see [Attention](#attention)) |
+| `attention_wake` | `off` | talk without the wake word when facing Alfie: `off`, `known` (face or voice names someone Alfie knows) or `any` (see [Attention](#attention)). Off since 2026-12-04: both conversations it had opened were talk between other people |
 | `attention_min_words` | `3` | shorter utterances never wake by attention |
 | `attention_facing_min` | `0.6` | how squarely the speaker must face Alfie (alfie_face `facing`) |
 | `attention_min_face_width` | `0.035` | normalized face width, about 1.6 m away |
@@ -163,9 +169,57 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
   request — including one made during a silent tool phase — supersedes the running
   turn, and the next turn is told what the listener actually heard and not to
   resume or repeat the interrupted reply.
+- **One thought, two utterances.** The turn model sometimes commits half a
+  sentence, and the rest arrives as a second utterance while the first is
+  being answered (23% of logged turns were cancelled this way, half of them
+  before anything was heard). If the second starts within `merge_gap_s` of the
+  first, no tool has run and none of the reply has been heard, the two are
+  answered as one request; otherwise it is a new request, as before.
+- **Leaving when lost.** A reply in which Alfie says he can't tell what was
+  meant (`conversation.is_lost_reply`: "Flip what?", "I'm not sure what you
+  mean", "Could you clarify?") is followed by the short window only. A second
+  one in a row is not spoken: he leaves the conversation as if told "never
+  mind" (red flash, wake word only for `closed_quiet_s`). Talk he woke up into
+  by mistake costs one reply, not seven.
+- **No trailing questions.** The spoken rules tell the model to answer and
+  stop, and to ask only when it needs the answer. 64% of logged replies ended
+  with a question, which kept the long window open most of the time.
+- **Ending a conversation.** See [below](#ending-a-conversation).
 - **Latency.** Each turn logs one line, e.g.
   `[latency] eos->audio 1.30s | speech_end -> asr_done +451ms -> turn_start +1ms -> first_delta +479ms -> first_clause +303ms -> first_audio +56ms -> done +550ms | asr 120ms/1.5s (complete, p=0.50)`.
   `eos->audio` is end of speech to the first sound Alfie makes.
+
+## Ending a conversation
+
+While the window is open, an end word closes it (`conversation.closer_kind`).
+The whole utterance must be end words, acknowledgements and the name, so "say
+thank you to Danny" and "stop the music" are still requests.
+
+| Kind | Examples | Alfie says |
+|---|---|---|
+| thanks | "thanks", "thank you", "okay cool, thanks Alfie" | "You're welcome." / "Anytime." / "No problem." |
+| bye | "goodbye", "bye", "see you later" | "Bye!" / "See you later." / "Talk to you later." |
+| night | "good night" | "Good night." / "Night!" |
+| done | "that's all", "that's it", "I'm good", "no thanks", "go to sleep" | "Okay." / "Alright." |
+| quiet | "stop", "be quiet", "never mind" | nothing |
+| dismiss | "not you", "go away", "ignore that"; anywhere in a sentence: "I wasn't talking to you", "nobody asked you", "mind your own business" | nothing |
+
+What an end word does:
+
+- Stops the reply or the turn in progress, if there is one.
+- Shuts the window at once. Speech during the sign-off is not heard as a turn.
+- Starts a quiet period (`closed_quiet_s`, 120 s) in which only the wake word
+  (spoken, or opening a transcript) starts a new conversation: no attention
+  wake, no arrival greeting, and a timer announcement leaves no follow-up
+  window behind it.
+- Flashes the ring red and blinks the eyes (`wakeword/detection` = `closed`).
+- Ends the episode, so it is compacted into memory as usual.
+
+After Alfie asked something, thanks behind an answer is the answer ("Want me
+to save it?" "Yes, thank you" is a turn); a bare "thank you" still closes.
+Alfie's own "thanks" or "bye" leaking past the AEC is dropped as echo.
+`closer_ack: false` turns the spoken sign-off off. The vocabulary is `CLOSERS`
+and `SIGN_OFFS` in `conversation.py`.
 
 ## Context management & memory
 

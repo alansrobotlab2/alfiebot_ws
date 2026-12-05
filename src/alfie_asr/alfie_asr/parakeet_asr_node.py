@@ -11,6 +11,13 @@ stage can starve another (lloyd's "one stream, one clock, one thread"):
   * the transcription thread runs Parakeet on each committed turn and publishes
     `asrresult` with timing fields for the agent's latency log.
 
+Early transcription (`early_asr_ms`, 160; 0 = off): a turn cannot commit until
+the speaker has been quiet for the VAD's 380 ms, and Parakeet used to start
+only then. Now it starts on the audio so far once they have been quiet for
+`early_asr_ms`; if the turn commits with that same speech (the usual case) the
+transcript is already there, and `asrresult.reason` ends in "+early". If they
+went on talking, the early transcript is thrown away.
+
 Topics:
   `vad/speech` (Bool)    true at a speech onset, false when a segment closes.
                          The agent uses it for sustained-speech barge-in.
@@ -123,6 +130,7 @@ class ASRNode(Node):
         turn_threshold = float(self.declare_parameter('turn_threshold', 0.06).value)
         hold_timeout_ms = int(self.declare_parameter('hold_timeout_ms', 2200).value)
         hold_max_s = float(self.declare_parameter('hold_max_s', 12.0).value)
+        early_asr_ms = int(self.declare_parameter('early_asr_ms', 160).value)
         capture_dir = self.declare_parameter('capture_dir', '').value
         # Speaker ID (speaker_id.py): CAM++ voiceprints on CPU, ~25 ms per turn.
         speaker_enabled = bool(self.declare_parameter('speaker_id_enabled', True).value)
@@ -145,7 +153,11 @@ class ASRNode(Node):
             speech_pad_ms=speech_pad_ms, min_utterance_ms=min_utterance_ms,
             max_utterance_ms=max_utterance_ms, turn_threshold=turn_threshold,
             hold_timeout_ms=hold_timeout_ms, hold_max_s=hold_max_s,
-            log=self.get_logger().warn)
+            early_ms=early_asr_ms, log=self.get_logger().warn)
+        # Early transcription: the speech (start, end samples) the hearing
+        # thread last offered, and the transcript made of it.
+        self._early_token = None
+        self._early_result = None   # (token, text, asr_s, speaker, score, spk_ms, emb)
         self.asr_model = _asr_model
         self._capture_dir = Path(capture_dir).expanduser() if capture_dir else None
         if self._capture_dir:
@@ -184,7 +196,8 @@ class ASRNode(Node):
         self.get_logger().info(
             f'ASRNode initialized: vad thr {seg.threshold:.2f}, min silence '
             f'{seg._min_silence * 1000 // SAMPLE_RATE} ms, pad {speech_pad_ms} ms, '
-            f'turn model {"on (thr %.2f)" % turn_threshold if self.pipeline.turn else "off"}.')
+            f'turn model {"on (thr %.2f)" % turn_threshold if self.pipeline.turn else "off"}, '
+            f'early transcription {"at %d ms" % early_asr_ms if early_asr_ms > 0 else "off"}.')
 
     def _detail(self, msg: str) -> None:
         """Diagnostic messages: INFO when the verbose parameter is on, else DEBUG."""
@@ -227,9 +240,15 @@ class ASRNode(Node):
                                        throttle_duration_sec=5.0)
             for ev in events:
                 if ev.kind == 'speech_start':
+                    self._early_token = None
                     self._publish_vad(True)
                 elif ev.kind == 'speech_end':
                     self._publish_vad(False)
+                elif ev.kind == 'resume':
+                    self._early_token = None    # they went on: that transcript is stale
+                elif ev.kind == 'early':
+                    self._early_token = (ev.start_sample, ev.end_sample)
+                    self._turns.put((ev, None))
                 elif ev.kind == 'turn':
                     speech_end = arrived - ev.lag_samples / SAMPLE_RATE
                     self._detail(
@@ -237,34 +256,56 @@ class ASRNode(Node):
                         f'({ev.reason}, p={ev.turn_prob:.3f})')
                     self._turns.put((ev, speech_end))
 
+    def _recognize(self, audio):
+        """Transcribe and identify: (text, asr_s, speaker, score, spk_ms, embedding)."""
+        t0 = time.monotonic()
+        text = str(self.asr_model.recognize(audio, sample_rate=SAMPLE_RATE))
+        asr_s = time.monotonic() - t0
+        speaker, score, spk_ms, emb = '', 0.0, 0.0, None
+        if self.speaker_id is not None:
+            t1 = time.monotonic()
+            try:
+                speaker, score = self.speaker_id.identify(audio)
+                emb = self.speaker_id.last_embedding
+            except Exception as e:
+                self.get_logger().warn(f'speaker ID failed: {e}',
+                                       throttle_duration_sec=30.0)
+            spk_ms = (time.monotonic() - t1) * 1000
+        return text, asr_s, speaker, score, spk_ms, emb
+
     def _asr_loop(self):
         while rclpy.ok():
             ev, speech_end = self._turns.get()
             if ev.audio is None or ev.audio.size == 0:
                 continue
-            t0 = time.monotonic()
+            token = (ev.start_sample, ev.end_sample)
+            if ev.kind == 'early':
+                # Skip it if the speaker has gone on since (or it already closed).
+                if token != self._early_token:
+                    continue
+                try:
+                    self._early_result = (token,) + self._recognize(ev.audio)
+                except Exception as e:
+                    self.get_logger().warn(f'early transcription failed: {e}',
+                                           throttle_duration_sec=30.0)
+                continue
+            early, self._early_result = self._early_result, None
+            used_early = early is not None and early[0] == token
             try:
-                text = str(self.asr_model.recognize(ev.audio, sample_rate=SAMPLE_RATE))
+                text, asr_s, speaker, score, spk_ms, emb = (
+                    early[1:] if used_early else self._recognize(ev.audio))
             except Exception as e:
                 self.get_logger().error(f'transcription failed: {e}')
                 continue
-            asr_s = time.monotonic() - t0
-            speaker, score, spk_ms = '', 0.0, 0.0
-            if self.speaker_id is not None:
-                t1 = time.monotonic()
-                try:
-                    speaker, score = self.speaker_id.identify(ev.audio)
-                except Exception as e:
-                    self.get_logger().warn(f'speaker ID failed: {e}',
-                                           throttle_duration_sec=30.0)
-                spk_ms = (time.monotonic() - t1) * 1000
+            if used_early and self.speaker_id is not None:
+                self.speaker_id.last_embedding = emb    # for _maybe_vouch
             msg = ASRResult()
             msg.asrresult = text
             msg.speech_end = float(speech_end)
             msg.duration = float(ev.audio.size / SAMPLE_RATE)
             msg.asr_seconds = float(asr_s)
             msg.turn_prob = float(ev.turn_prob)
-            msg.reason = ev.reason
+            msg.reason = ev.reason + ('+early' if used_early else '')
             msg.speaker = speaker
             msg.speaker_score = float(score)
             if not speaker and spk_ms:
@@ -273,7 +314,8 @@ class ASRNode(Node):
             who = f' [{speaker or "?"} {score:.2f}, {spk_ms:.0f} ms]' if spk_ms else ''
             if self.verbose:
                 self.get_logger().info(
-                    f'[asr] {msg.duration:.2f}s audio in {asr_s * 1000:.0f} ms: {text!r}{who}')
+                    f'[asr] {msg.duration:.2f}s audio in {asr_s * 1000:.0f} ms'
+                    f'{" (early)" if used_early else ""}: {text!r}{who}')
             else:
                 self.get_logger().info(f'heard: {text!r}' + (f' ({speaker})' if speaker else ''))
             if self._capture_dir:
@@ -338,7 +380,8 @@ class ASRNode(Node):
                 w.writeframes(pcm.tobytes())
             with open(self._capture_dir / 'turns.jsonl', 'a') as f:
                 f.write(json.dumps({'wav': f'{stamp}.wav', 'text': msg.asrresult,
-                                    'reason': msg.reason, 'turn_prob': msg.turn_prob,
+                                    'reason': msg.reason.replace('+early', ''),
+                                    'turn_prob': msg.turn_prob,
                                     'asr_seconds': msg.asr_seconds}) + '\n')
         except Exception as e:
             self.get_logger().warn(f'capture failed: {e}')

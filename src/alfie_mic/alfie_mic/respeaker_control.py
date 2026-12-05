@@ -20,7 +20,7 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rcl_interfaces.msg import SetParametersResult
 
-from std_msgs.msg import Float32MultiArray, Header
+from std_msgs.msg import Float32MultiArray, Header, UInt32MultiArray
 from alfie_msgs.msg import Doa, LedCommand
 
 from alfie_mic.xvf3800 import respeaker as xvf3800
@@ -100,6 +100,9 @@ class ReSpeakerControl(Node):
         # LED command subscriber (reliable — commands should not be dropped).
         self.led_sub = self.create_subscription(
             LedCommand, 'respeaker/led_command', self._on_led_command, 10)
+        # The DOA effect's two colours [ring, pointer] (it ignores LED_COLOR).
+        self.doa_colors_sub = self.create_subscription(
+            UInt32MultiArray, 'respeaker/led_doa_colors', self._on_doa_colors, 10)
 
         if not self._connect():
             self.get_logger().error(
@@ -302,6 +305,18 @@ class ReSpeakerControl(Node):
                 self._note_usb_error(f'LED write {name}={value}', e)
                 if self.mic is None:
                     return
+
+    def _on_doa_colors(self, msg: UInt32MultiArray):
+        if self.mic is None or len(msg.data) != 2:
+            return
+        value = (int(msg.data[0]), int(msg.data[1]))
+        if self._led_last.get("LED_DOA_COLOR") == value:
+            return
+        try:
+            self.mic.write("LED_DOA_COLOR", list(value))
+            self._led_last["LED_DOA_COLOR"] = value
+        except Exception as e:
+            self._note_usb_error(f'LED write LED_DOA_COLOR={value}', e)
 
     def destroy_node(self):
         if self.mic is not None:

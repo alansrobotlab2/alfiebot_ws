@@ -5,7 +5,8 @@ Keeps respeaker_control a pure USB driver: this node only decides *what* the
 ring should show and publishes LedCommand; respeaker_control owns the USB writes.
 
 A wake/stop detection briefly flashes the whole ring (green for a wake word,
-red for "stop"), overlaid on top of the current state.
+red for "stop" and for a conversation the agent closed on an end word such as
+"thanks" or "goodbye"), overlaid on top of the current state.
 
 State priority (highest first):
   ESTOP     (command_mux latched) -> solid red, overrides everything
@@ -14,7 +15,9 @@ State priority (highest first):
   BOOT_INIT (robot_init moving)   -> amber breath
   BOOT_GROOT (GR00T loading)      -> magenta breath, slower
   BOOT_FAILED (robot_init failed) -> solid orange, until robot_init is rerun
-  LISTENING (resting/default)     -> DOA follow (ring points at the speaker)
+  ENGAGED   (conversation open)   -> DOA follow in green: just talk, no wake
+                                     word needed (the agent's `conversation/open`)
+  LISTENING (resting/default)     -> DOA follow in dim blue: say the wake word
   IDLE      (no activity for a while) -> dim solid
 
 THINKING is a host-driven animation: the ring can only show one colour at a
@@ -26,10 +29,13 @@ The BOOT states come from robot_init's latched `bringup/state`; 'ready' ends
 them with a green flash. With no robot_init (launch_init:=false) nothing is
 published and the ring starts straight in LISTENING.
 
-Inputs: `speaking` (Speaking) from TTS, `generating` (Bool) from the agent,
-`bringup/state` (String) from robot_init.
-Output: `respeaker/led_command` (LedCommand) to respeaker_control. Static states
-publish on change (plus a periodic refresh); THINKING publishes every frame.
+Inputs: `speaking` (Speaking) from TTS, `generating` (Bool) and
+`conversation/open` (Bool, latched + 1 Hz) from the agent, `bringup/state`
+(String) from robot_init.
+Output: `respeaker/led_command` (LedCommand) to respeaker_control, and
+`respeaker/led_doa_colors` (UInt32MultiArray [base, pointer]) for the two DOA
+states — the firmware's DOA mode ignores LedCommand.color. Static states publish
+on change (plus a periodic refresh); THINKING publishes every frame.
 """
 import math
 import time
@@ -39,7 +45,7 @@ from rclpy.node import Node
 from rclpy.qos import (QoSProfile, ReliabilityPolicy, DurabilityPolicy,
                        HistoryPolicy)
 
-from std_msgs.msg import Bool, Float32, String
+from std_msgs.msg import Bool, Float32, String, UInt32MultiArray
 from alfie_msgs.msg import LedCommand, Speaking
 
 # LedCommand.effect values (see LedCommand.msg / xvf3800 LED_EFFECT).
@@ -58,7 +64,9 @@ LED_MAX = 191           # peak channel value for animated states (75% of 255)
 FLASH_DURATION_S = 0.45           # how long the flash holds
 WAKE_FLASH_COLOR = (0, 255, 0)    # green: a wake word was heard (hey alfie / alfie)
 BARGE_FLASH_COLOR = (255, 0, 0)   # red: a cancel / barge-in (stop, energy barge-in)
-CANCEL_KEYS = {'stop', 'bargein'}  # detection keys that use BARGE_FLASH_COLOR
+# Detection keys that use BARGE_FLASH_COLOR. 'closed' comes from the agent: an
+# end word ("thanks", "goodbye", "not you") closed the conversation.
+CANCEL_KEYS = {'stop', 'bargein', 'closed'}
 
 # --- THINKING: whole ring crossfades between two colours (green reserved for wake) ---
 THINK_PERIOD_S = 1.0              # seconds per full A -> B -> A cycle
@@ -85,6 +93,16 @@ BOOT_FAILED_COLOR = (255, 50, 0)  # orange (e-stop red still wins when latched)
 READY_FLASH_COLOR = (0, 255, 0)   # green: everything is up
 READY_FLASH_S = 1.0
 
+# --- DOA follow: (ring colour away from the speaker, pointer colour), 0x00RRGGBB ---
+# LISTENING is the firmware's own default pair, so the resting look is unchanged.
+DOA_COLORS = {
+    'LISTENING': (0x002040, 0x00C066),   # dim blue ring, teal pointer: say the wake word
+    'ENGAGED':   (0x003008, 0x00FF40),   # green ring, bright green pointer: just talk
+}
+# `conversation/open` is repeated every second; without one for this long the
+# agent is gone and the ring must not keep showing ENGAGED.
+ENGAGED_TIMEOUT_S = 3.0
+
 # --- ESTOP: solid red while the command_mux is latched, above every other state ---
 ESTOP_COLOR = (255, 0, 0)
 ESTOP_BRIGHTNESS = 255
@@ -100,6 +118,7 @@ def _pack(rgb):
 STATE_LED = {
     'ESTOP':     (EFFECT_SOLID, ESTOP_BRIGHTNESS, 0, _pack(ESTOP_COLOR)),
     'LISTENING': (EFFECT_DOA,   40, 0, 0x0000FF),   # ring follows the speaker
+    'ENGAGED':   (EFFECT_DOA,   90, 0, 0x00FF40),   # same, in green (DOA_COLORS)
     'IDLE':      (EFFECT_SOLID,  10, 0, 0x101010),  # dim resting glow
     'BOOT_FAILED': (EFFECT_SOLID, 255, 0, _pack(BOOT_FAILED_COLOR)),
 }
@@ -119,6 +138,8 @@ class LedBehavior(Node):
         # match the TTS/agent publishers.
         led_qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
         self.led_pub = self.create_publisher(LedCommand, 'respeaker/led_command', led_qos)
+        self.doa_colors_pub = self.create_publisher(
+            UInt32MultiArray, 'respeaker/led_doa_colors', led_qos)
         self.create_subscription(Speaking, 'speaking', self.on_speaking, qos)
         self.create_subscription(Bool, 'generating', self.on_generating, qos)
         self.create_subscription(Float32, 'tts/level', self.on_level, qos)
@@ -134,6 +155,11 @@ class LedBehavior(Node):
         # robot_init latches its progress (same QoS as estop_state).
         self.create_subscription(String, 'bringup/state', self.on_bringup_state, estop_qos)
         self.boot_state = None  # BOOT_* ring state, None once ready / without robot_init
+        # The agent's conversation window (latched, and repeated every second).
+        self.create_subscription(Bool, 'conversation/open', self.on_conversation_open,
+                                 estop_qos)
+        self.conversation_open = False
+        self._open_ts = 0.0
 
         self.estopped = False
         self.speaking = False
@@ -164,12 +190,18 @@ class LedBehavior(Node):
         if msg.data:
             self._mark_active()
 
+    def on_conversation_open(self, msg):
+        self.conversation_open = bool(msg.data)
+        self._open_ts = time.monotonic()
+        if msg.data:
+            self._mark_active()
+
     def on_level(self, msg):
         self._spk_raw = msg.data
         self._spk_ts = time.monotonic()
 
     def on_detection(self, msg):
-        # Flash green on a wake word, red on a cancel / barge-in.
+        # Flash green on a wake word, red on a cancel / barge-in / closed conversation.
         key = (msg.data or '').strip()
         self._flash_color = BARGE_FLASH_COLOR if key in CANCEL_KEYS else WAKE_FLASH_COLOR
         self._flash_until = time.monotonic() + FLASH_DURATION_S
@@ -203,6 +235,9 @@ class LedBehavior(Node):
             return 'THINKING'
         if self.boot_state is not None:
             return self.boot_state
+        if self.conversation_open and \
+                time.monotonic() - self._open_ts < ENGAGED_TIMEOUT_S:
+            return 'ENGAGED'
         idle_for = (self.get_clock().now() - self._last_activity).nanoseconds / 1e9
         if idle_for > IDLE_TIMEOUT_S:
             return 'IDLE'
@@ -241,6 +276,10 @@ class LedBehavior(Node):
                      (time.monotonic() - self._last_publish) >= REFRESH_S)
             if changed or stale:
                 effect, brightness, speed, color = STATE_LED[state]
+                if state in DOA_COLORS:
+                    colors = UInt32MultiArray()
+                    colors.data = list(DOA_COLORS[state])
+                    self.doa_colors_pub.publish(colors)
                 self._publish(effect, brightness, speed, color)
 
     def _animate_thinking(self):

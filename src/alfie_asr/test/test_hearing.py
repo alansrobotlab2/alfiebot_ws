@@ -47,9 +47,10 @@ def run(pipe, *chunks):
     return events
 
 
-def make(turn=None, **kw):
+def make(turn=None, early_ms=0, **kw):
     seg = SileroSegmenter(FakeVad(), min_silence_ms=380, speech_pad_ms=220, **kw)
-    return HearingPipeline(seg, turn, hold_timeout_ms=2200, hold_max_s=12.0)
+    return HearingPipeline(seg, turn, hold_timeout_ms=2200, hold_max_s=12.0,
+                           early_ms=early_ms)
 
 
 def turns(events):
@@ -128,6 +129,51 @@ def test_too_short_is_dropped_but_still_closes_the_vad_edge():
 
 VAD_PATH = os.path.expanduser('~/.alfie_asr/models/silero_vad.onnx')
 TURN_PATH = os.path.expanduser('~/.alfie_asr/models/turn-1-mini/onnx/turn-1-mini.step.onnx')
+
+
+def of(events, kind):
+    return [e for e in events if e.kind == kind]
+
+
+def test_early_event_covers_the_same_speech_as_the_turn():
+    pipe = make(early_ms=160)
+    ev = run(pipe, silence(0.5), speech(1.0), silence(0.8))
+    assert [e.kind for e in ev] == ['speech_start', 'early', 'speech_end', 'turn']
+    early, turn = of(ev, 'early')[0], turns(ev)[0]
+    assert (early.start_sample, early.end_sample) == (turn.start_sample, turn.end_sample)
+    # Offered ~160 ms into the silence, long before the 380 ms close.
+    assert turn.sample - early.sample >= int(0.2 * SAMPLE_RATE)
+    # The same speech: the early audio only lacks some closing silence.
+    assert abs(early.audio.size - turn.audio.size) <= int(0.1 * SAMPLE_RATE)
+
+
+def test_early_is_withdrawn_when_the_speaker_goes_on():
+    pipe = make(early_ms=160)
+    ev = run(pipe, silence(0.5), speech(1.0), silence(0.25), speech(0.5), silence(0.8))
+    assert [e.kind for e in ev] == [
+        'speech_start', 'early', 'resume', 'early', 'speech_end', 'turn']
+    first, second = of(ev, 'early')
+    turn = turns(ev)[0]
+    assert (second.start_sample, second.end_sample) == (turn.start_sample, turn.end_sample)
+    assert first.end_sample != turn.end_sample
+
+
+def test_early_covers_a_held_turn_and_what_is_glued_to_it():
+    turn_model = FakeTurn()             # score 0: unfinished, so the first close holds
+    pipe = make(turn_model, early_ms=160)
+    ev = run(pipe, silence(0.5), speech(1.0), silence(0.6))
+    assert turns(ev) == []
+    turn_model.score = 1.0
+    ev = run(pipe, speech(0.8), silence(0.8))
+    early, turn = of(ev, 'early')[-1], turns(ev)[0]
+    assert (early.start_sample, early.end_sample) == (turn.start_sample, turn.end_sample)
+    assert abs(early.audio.size - turn.audio.size) <= int(0.1 * SAMPLE_RATE)
+
+
+def test_no_early_event_for_a_blip_or_when_off():
+    assert of(run(make(early_ms=160), silence(0.5), speech(0.1), silence(0.6)), 'early') == []
+    kinds = [e.kind for e in run(make(), silence(0.5), speech(0.6), silence(0.6))]
+    assert kinds == ['speech_start', 'speech_end', 'turn']
 
 
 @pytest.mark.skipif(not (os.path.exists(VAD_PATH) and os.path.exists(TURN_PATH)),
