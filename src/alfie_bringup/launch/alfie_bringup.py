@@ -582,23 +582,13 @@ def generate_launch_description():
             respawn=True
         ),
 
-        # Navigation frames (PLACEHOLDERS — MEASURE ON HARDWARE). See constraint
-        # #7: reconcile the URDF neck kinematics before trusting camera/IMU poses.
-        # base_footprint: TODO z = base_link height above the floor.
-        static_tf('tf_base_footprint', '0', '0', '0.0', '0', '0', '0',
-                  'base_footprint', 'base_link'),
-        # IMU: static neck-top mount, treated as rigid to base. TODO x y z.
+        # base_footprint (the URDF root), stereo_camera_link and the two optical
+        # frames come from the URDF via robot_state_publisher; publishing them here
+        # too would give base_link two parents. Only imu_link is still a launch
+        # placeholder: the BNO085 mount isn't in the URDF yet. TODO x y z and the
+        # chip's axes (imu_bridge applies no remap, so imu_link = printed axes).
         static_tf('tf_imu_link', '0.0', '0.0', '0.0', '0', '0', '0',
                   'base_link', 'imu_link'),
-        # Camera body on the head. TODO x y z (and orientation if not level).
-        static_tf('tf_stereo_camera_link', '0.0', '0.0', '0.0', '0', '0', '0',
-                  'head_link', 'stereo_camera_link'),
-        # Optical frames: ROS optical convention (z fwd) = yaw=-pi/2, roll=-pi/2.
-        # Right is +baseline along optical x. TODO set right x = stereo baseline (m).
-        static_tf('tf_left_optical', '0', '0', '0', '-1.5707963', '0', '-1.5707963',
-                  'stereo_camera_link', 'left_camera_optical_frame'),
-        static_tf('tf_right_optical', '0.06', '0', '0', '-1.5707963', '0', '-1.5707963',
-                  'stereo_camera_link', 'right_camera_optical_frame'),
 
         Node(
             package='foxglove_bridge',

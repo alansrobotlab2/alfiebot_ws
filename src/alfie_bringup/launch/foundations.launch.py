@@ -92,10 +92,11 @@ def generate_launch_description():
         condition=IfCondition(enable_stereo_decode),
     )
 
-    # --- Navigation frames (PLACEHOLDERS — MEASURE ON HARDWARE) -----------
-    # These frames are missing from the canonical URDF. To avoid baking guessed
-    # numbers into the shared alfiebot.urdf, they are published here as static
-    # transforms. Replace every translation marked TODO with a real measurement.
+    # --- Navigation frames -------------------------------------------------
+    # base_footprint (the URDF root), stereo_camera_link and the optical frames
+    # are in the URDF (robot_state_publisher, from the hardware bringup). Only
+    # imu_link is published here, as a placeholder until the BNO085 mount is in
+    # the URDF.
     #
     # Constraint #7: the URDF models head_yaw as base->neck2 (whole neck yaws),
     # which contradicts the "static neck mast, only the head moves" hardware. Until
@@ -110,31 +111,16 @@ def generate_launch_description():
                        '--frame-id', parent, '--child-frame-id', child],
             remappings=tf_remaps)
 
-    # base_footprint: ground-projected base frame (Nav2/REP-105). TODO z = base_link
-    # height above the floor.
-    base_footprint = st('tf_base_footprint', '0', '0', '0.0', '0', '0', '0',
-                        'base_footprint', 'base_link')
     # IMU: static neck-top mount, treated as rigid to base. TODO x y z of the BNO085.
     imu_tf = st('tf_imu_link', '0.0', '0.0', '0.0', '0', '0', '0',
                 'base_link', 'imu_link')
-    # Camera body frame on the head. TODO x y z (and orientation if not level).
-    cam_tf = st('tf_stereo_camera_link', '0.0', '0.0', '0.0', '0', '0', '0',
-                'head_link', 'stereo_camera_link')
-    # Optical frames: ROS optical convention (z fwd, x right, y down) = RPY(-pi/2,0,-pi/2)
-    # => yaw=-pi/2, pitch=0, roll=-pi/2. Left optical is the stereo reference (identity
-    # translation); right is +baseline along the optical x axis. TODO set right x =
-    # stereo baseline in metres (placeholder 0.06).
-    left_optical = st('tf_left_optical', '0', '0', '0', '-1.5707963', '0', '-1.5707963',
-                      'stereo_camera_link', 'left_camera_optical_frame')
-    right_optical = st('tf_right_optical', '0.06', '0', '0', '-1.5707963', '0', '-1.5707963',
-                       'stereo_camera_link', 'right_camera_optical_frame')
 
     group = GroupAction([
         PushRosNamespace(ns),
         imu_bridge,
         odom_tf, odom_cov_relay, ekf,
         camera_info,
-        base_footprint, imu_tf, cam_tf, left_optical, right_optical,
+        imu_tf,
     ])
 
     return LaunchDescription(args + [group])
