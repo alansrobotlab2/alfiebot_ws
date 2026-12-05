@@ -3,15 +3,20 @@
 <package format="3">
   <name>alfie_tts</name>
   <version>0.0.0</version>
-  <description>TODO: Package description</description>
+  <description>Alfie's voice: Libra TTS (vendored, GPU) streamed to the reSpeaker speaker, with per-reply styles and sound tags. Needs a one-time `ros2 run alfie_tts setup_venv`.</description>
   <maintainer email="alansrobotlab@gmail.com">alfie</maintainer>
   <license>Apache-2.0</license>
 
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>alfie_msgs</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
   <exec_depend>python3-sounddevice-pip</exec_depend>
-  <exec_depend>python3-piper-tts-pip</exec_depend>
   <exec_depend>python3-alsaaudio</exec_depend>
   <!-- provides pactl, used to select the reSpeaker sink and set its volume -->
   <exec_depend>pulseaudio-utils</exec_depend>
+  <exec_depend>sox</exec_depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>

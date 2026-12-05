@@ -64,3 +64,18 @@ def test_strip_markup_handles_unterminated_think():
 
 def test_strip_markup_drops_dangling_tool_call():
     assert harness.strip_markup("hello <tool_call>{partial") == "hello"
+
+
+def test_parses_qwen4_native_xml_tool_call():
+    text = ('ok\n<tool_call>\n<function=vault_read>\n<parameter=path>\n'
+            'notes/todo.md\n</parameter>\n<parameter=limit>\n5\n</parameter>\n'
+            '</function>\n</tool_call>')
+    calls = harness.parse_tool_calls(text)
+    assert calls == [{"name": "vault_read",
+                      "arguments": {"path": "notes/todo.md", "limit": 5}}]
+
+
+def test_parses_qwen4_xml_call_without_parameters():
+    text = '<tool_call>\n<function=look_around>\n</function>\n</tool_call>'
+    calls = harness.parse_tool_calls(text)
+    assert calls == [{"name": "look_around", "arguments": {}}]

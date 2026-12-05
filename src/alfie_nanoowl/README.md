@@ -20,7 +20,7 @@ The agent's `look` tool (alfie_agent → tools/see.py) is the usual caller.
 
 `alfie_msgs/Detect` (service): request `string prompt`, `float32 threshold`;
 reply `bool ok`, `string message`, `Detections detections`. An empty request
-`prompt` keeps the detector's current prompt; `threshold <= 0` uses the node default.
+`prompt` uses the node's default `prompt` (not the previous caller's); `threshold <= 0` uses the node default.
 
 `alfie_msgs/Detections` carries the frame `header`, `source_topic`, `prompt`,
 `image_width/height`, and a `Detection[]` where each `Detection` has `label`,
@@ -37,6 +37,7 @@ reply `bool ok`, `string message`, `Detections detections`. An empty request
 | `model_name` | `google/owlvit-base-patch32` | HF OWL-ViT model |
 | `image_encoder_engine` | `~/nanoowl_data/...engine` if present | TensorRT engine path; empty = pure PyTorch |
 | `publish_annotated` | `false` | also publish a debug image with boxes on each detect |
+| `verbose` | `false` | log every detect call (pet_node polls ~1 Hz, so off by default) |
 | `jpeg_quality` | `70` | annotated image JPEG quality |
 
 ## Install NanoOWL
@@ -119,7 +120,7 @@ ros2 launch alfie_nanoowl nanoowl.launch.py
 Trigger a detection on demand (the agent's `look` tool does this for you):
 
 ```bash
-# use the detector's current prompt
+# use the node's default prompt
 ros2 service call /alfie/nanoowl/detect alfie_msgs/srv/Detect "{prompt: '', threshold: 0.0}"
 
 # or look for something specific (open-vocabulary)

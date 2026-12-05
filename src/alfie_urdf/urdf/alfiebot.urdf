@@ -54,76 +54,78 @@
     <parent link="base_link"/>
     <child link="back_link"/>
     <axis xyz="0. 0. 1."/>
-    <limit lower="0." upper="0.35" effort="10000000." velocity="0."/>
+    <limit lower="0." upper="0.35" effort="100" velocity="0.048"/>
   </joint>
   <joint name="head_pitch_joint" type="revolute">
     <origin xyz="-0.01875 -0. 0.053 " rpy="1.5707964 0.0 1.5707964"/>
     <parent link="neck2_link"/>
     <child link="neck3_link"/>
     <axis xyz="0. 0. 1."/>
-    <limit lower="-1.0471976" upper="1.0471976" effort="10000000." velocity="0."/>
+    <limit lower="-1.0471976" upper="1.0471976" effort="2.94" velocity="4.71"/>
   </joint>
-  <joint name="head_roll_joint" type="continuous">
+  <joint name="head_roll_joint" type="revolute">
     <origin xyz="0.0506271 0.0001069 0.0194332" rpy="-1.5707964 0. 1.5707964"/>
     <parent link="neck3_link"/>
     <child link="head_link"/>
     <axis xyz="0. 0. 1."/>
+    <limit lower="-0.5235988" upper="0.5235988" effort="2.94" velocity="4.71"/>
   </joint>
   <joint name="head_yaw_joint" type="revolute">
     <origin xyz="-0.0011403 0.0054173 0.8706568" rpy="0.0 0.0 0.0"/>
     <parent link="base_link"/>
     <child link="neck2_link"/>
     <axis xyz="0. 0. -1."/>
-    <limit lower="-3.1415927" upper="3.1415927" effort="10000000." velocity="0."/>
+    <limit lower="-3.1415927" upper="3.1415927" effort="2.94" velocity="4.71"/>
   </joint>
   <joint name="left_elbow_pitch_joint" type="revolute">
     <origin xyz="0.2368151 -0.0300024 0.0193 " rpy="0. 0. 1.5707964"/>
     <parent link="left_arm_upper_link"/>
     <child link="left_arm_lower_link"/>
     <axis xyz="0. 0. 1."/>
-    <limit lower="-1.5707963" upper="1.5707963" effort="10000000." velocity="0."/>
+    <limit lower="-1.5707963" upper="1.5707963" effort="2.94" velocity="4.71"/>
   </joint>
   <joint name="left_gripper_active_joint" type="revolute">
     <origin xyz="-0.0052 -0.015625 0.021 " rpy="-1.5707964 0. -1.5707964"/>
     <parent link="left_hand_link"/>
     <child link="left_gripper_active_link"/>
     <axis xyz="0. 0. 1."/>
-    <limit lower="-0.0872665" upper="0.7853982" effort="10000000." velocity="0."/>
+    <limit lower="-0.0872665" upper="0.7853982" effort="2.94" velocity="4.71"/>
   </joint>
   <joint name="left_gripper_passive_joint" type="revolute">
     <origin xyz="-0.0052 0.015625 0.021 " rpy="-1.5707964 0. -1.5707964"/>
     <parent link="left_hand_link"/>
     <child link="left_gripper_passive_link"/>
     <axis xyz="0. 0. 1."/>
-    <limit lower="-0.7853982" upper="0.0872665" effort="10000000." velocity="0."/>
+    <limit lower="-0.7853982" upper="0.0872665" effort="2.94" velocity="4.71"/>
+    <mimic joint="left_gripper_active_joint" multiplier="-1" offset="0"/>
   </joint>
   <joint name="left_shoulder_pitch_joint" type="revolute">
     <origin xyz="0.0379175 0.0000265 -0.0508856" rpy="0. 1.5707961 -3.1415927"/>
     <parent link="left_shoulder_link"/>
     <child link="left_arm_upper_link"/>
     <axis xyz="0. 0. 1."/>
-    <limit lower="-1.4835299" upper="1.4835299" effort="10000000." velocity="0."/>
+    <limit lower="-1.4835299" upper="1.4835299" effort="5.88" velocity="4.71"/>
   </joint>
   <joint name="left_shoulder_yaw_joint" type="revolute">
     <origin xyz="-0.098 -0.007 0.04 " rpy="0. 0. 0."/>
     <parent link="back_link"/>
     <child link="left_shoulder_link"/>
     <axis xyz="0. 0. 1."/>
-    <limit lower="-0.7853982" upper="0.7853982" effort="10000000." velocity="0."/>
+    <limit lower="-0.7853982" upper="0.7853982" effort="2.94" velocity="4.71"/>
   </joint>
   <joint name="left_wrist_pitch_joint" type="revolute">
     <origin xyz="-0.2158563 -0.005356 0.0004384" rpy="0. -0.0000002 -1.5707964"/>
     <parent link="left_arm_lower_link"/>
     <child link="left_wrist_link"/>
     <axis xyz="0. 0. 1."/>
-    <limit lower="-0.7853982" upper="1.5707963" effort="10000000." velocity="0."/>
+    <limit lower="-0.7853982" upper="1.5707963" effort="2.94" velocity="4.71"/>
   </joint>
   <joint name="left_wrist_roll_joint" type="revolute">
     <origin xyz="-0. -0.05525 0.019 " rpy="-1.5707964 -0.0000002 -3.1415927"/>
     <parent link="left_wrist_link"/>
     <child link="left_hand_link"/>
     <axis xyz="0. 0. 1."/>
-    <limit lower="-1.5707963" upper="1.5707963" effort="10000000." velocity="0."/>
+    <limit lower="-1.5707963" upper="1.5707963" effort="2.94" velocity="4.71"/>
   </joint>
   <joint name="mecanum_fl_joint" type="continuous">
     <origin xyz="0.0587987 -0.0400623 -0.0190932" rpy="1.5707964 0. 1.5707964"/>
@@ -154,57 +156,83 @@
     <parent link="right_arm_upper_link"/>
     <child link="right_arm_lower_link"/>
     <axis xyz="0. 0. 1."/>
-    <limit lower="-1.5707963" upper="1.5707963" effort="10000000." velocity="0."/>
+    <limit lower="-1.5707963" upper="1.5707963" effort="2.94" velocity="4.71"/>
   </joint>
   <joint name="right_gripper_active_joint" type="revolute">
     <origin xyz="0.0052 0.015625 0.021 " rpy="-1.5707964 0. 1.5707964"/>
     <parent link="right_hand_link"/>
     <child link="right_gripper_active_link"/>
     <axis xyz="0. 0. 1."/>
-    <limit lower="-0.0872665" upper="0.7853982" effort="10000000." velocity="0."/>
+    <limit lower="-0.0872665" upper="0.7853982" effort="2.94" velocity="4.71"/>
   </joint>
   <joint name="right_gripper_passive_joint" type="revolute">
     <origin xyz="0.0052 -0.015625 0.021 " rpy="-1.5707964 0. 1.5707964"/>
     <parent link="right_hand_link"/>
     <child link="right_gripper_passive_link"/>
     <axis xyz="0. 0. 1."/>
-    <limit lower="-0.7853982" upper="0.0872665" effort="10000000." velocity="0."/>
+    <limit lower="-0.7853982" upper="0.0872665" effort="2.94" velocity="4.71"/>
+    <mimic joint="right_gripper_active_joint" multiplier="-1" offset="0"/>
   </joint>
   <joint name="right_shoulder_pitch_joint" type="revolute">
     <origin xyz="0.0379175 0.0000265 -0.0508856" rpy="0. 1.5707961 3.1415927"/>
     <parent link="right_shoulder_link"/>
     <child link="right_arm_upper_link"/>
     <axis xyz="0. 0. 1."/>
-    <limit lower="-1.4835299" upper="1.4835299" effort="10000000." velocity="0."/>
+    <limit lower="-1.4835299" upper="1.4835299" effort="5.88" velocity="4.71"/>
   </joint>
   <joint name="right_shoulder_yaw_joint" type="revolute">
     <origin xyz="0.098 -0.007 0.04 " rpy="0. 0. 0."/>
     <parent link="back_link"/>
     <child link="right_shoulder_link"/>
     <axis xyz="0. 0. 1."/>
-    <limit lower="-0.7853982" upper="0.7853982" effort="10000000." velocity="0."/>
+    <limit lower="-0.7853982" upper="0.7853982" effort="2.94" velocity="4.71"/>
   </joint>
   <joint name="right_wrist_pitch_joint" type="revolute">
     <origin xyz="-0.2158563 -0.005356 0.0004384" rpy="-0.0000001 -0.0000001 -1.5707963"/>
     <parent link="right_arm_lower_link"/>
     <child link="right_wrist_link"/>
     <axis xyz="0. 0. 1."/>
-    <limit lower="-0.7853982" upper="1.5707963" effort="10000000." velocity="0."/>
+    <limit lower="-0.7853982" upper="1.5707963" effort="2.94" velocity="4.71"/>
   </joint>
   <joint name="right_wrist_roll_joint" type="revolute">
     <origin xyz="-0. -0.05525 0.0185 " rpy="1.5707964 0.0000002 -0. "/>
     <parent link="right_wrist_link"/>
     <child link="right_hand_link"/>
     <axis xyz="0. 0. 1."/>
-    <limit lower="-1.5707963" upper="1.5707963" effort="10000000." velocity="0."/>
+    <limit lower="-1.5707963" upper="1.5707963" effort="2.94" velocity="4.71"/>
   </joint>
 
 
+  <joint name="base_footprint_joint" type="fixed">
+    <origin xyz="0.0454377 0.001302 0.0580454" rpy="0 0 1.5707963"/>
+    <parent link="base_footprint"/>
+    <child link="base_link"/>
+  </joint>
+  <joint name="stereo_camera_joint" type="fixed">
+    <origin xyz="0.0121378 0.000087 0.1051431" rpy="0 -1.5707963 -3.1415927"/>
+    <parent link="head_link"/>
+    <child link="stereo_camera_link"/>
+  </joint>
+  <joint name="left_camera_optical_joint" type="fixed">
+    <origin xyz="0 0.0296 0" rpy="-1.5707963 0 -1.5707963"/>
+    <parent link="stereo_camera_link"/>
+    <child link="left_camera_optical_frame"/>
+  </joint>
+  <joint name="right_camera_optical_joint" type="fixed">
+    <origin xyz="0 -0.0296 0" rpy="-1.5707963 0 -1.5707963"/>
+    <parent link="stereo_camera_link"/>
+    <child link="right_camera_optical_frame"/>
+  </joint>
+  <joint name="imu_joint" type="fixed">
+    <origin xyz="-0.0011265 0.0144937 0.8179543" rpy="0 0 3.1415927"/>
+    <parent link="base_link"/>
+    <child link="imu_link"/>
+  </joint>
   <link name="back_link">
     <inertial>
-      <origin xyz="-0.051 -0.0073 0.053 " rpy="0. 0. 0."/>
-      <mass value="0.0114743"/>
-      <inertia ixx="0.0000005" ixy="-0." ixz="0." iyy="0.0000005" iyz="-0." izz="0.0000008"/>
+      <origin xyz="-1.37144796e-05 -0.0129320769 0.0586196373" rpy="0 0 0"/>
+      <mass value="0.392025459"/>
+      <inertia ixx="0.000321942564" ixy="-1.66549962e-07" ixz="7.85940958e-09" iyy="0.00301393838" iyz="-2.2095664e-05" izz="0.00284967747"/>
     </inertial>
     <visual>
       <origin xyz="-0.098 -0.007 0.05725" rpy="0. 0. 1.5707964"/>
@@ -280,284 +308,312 @@
 
   <link name="base_link">
     <inertial>
-      <origin xyz="-0.0846182 0.0894767 0.0393554" rpy="0. 0. 0."/>
-      <mass value="0.17555"/>
-      <inertia ixx="0.000074" ixy="0." ixz="0." iyy="0.0001197" iyz="0.0000151" izz="0.0000903"/>
+      <origin xyz="-0.00266551198 0.0493712803 0.207040293" rpy="0 0 0"/>
+      <mass value="6.67396403"/>
+      <inertia ixx="0.401724438" ixy="0.000357106738" ixz="-0.00194718899" iyy="0.392404834" iyz="0.0221460283" izz="0.0230313872"/>
     </inertial>
     <visual>
-      <origin xyz="-0.001302 0.0336644 0.2746568" rpy="0. 0. 3.1415927"/>
+      <origin xyz="-0.0011265 0.0194937 0.7974543" rpy="3.1415927 0 0"/>
       <geometry>
-        <mesh filename="package://alfie_urdf/meshes/optical_endstop_block.obj" scale="1. 1. 1."/>
+        <mesh filename="package://alfie_urdf/meshes/back_servo_frame.obj" scale="1. 1. 1."/>
       </geometry>
       <material name="body_black"/>
     </visual>
     <visual>
-      <origin xyz="-0.001302 0.0331644 0.0276568" rpy="0. 0. 1.5707964"/>
+      <origin xyz="-0.0011025 0.0016674 0.7186568" rpy="0 0 3.1415927"/>
       <geometry>
-        <mesh filename="package://alfie_urdf/meshes/buck_converter.obj" scale="1. 1. 1."/>
+        <mesh filename="package://alfie_urdf/meshes/flsun_rail.obj" scale="1. 1. 1."/>
       </geometry>
       <material name="aluminum"/>
     </visual>
     <visual>
-      <origin xyz="-0.0011033 0.0196107 0.8266568" rpy="0. 0. -0.0025961"/>
+      <origin xyz="-0.0011403 0.0054173 0.8514068" rpy="-3.1415927 0 -1.5733924"/>
       <geometry>
-        <mesh filename="package://alfie_urdf/meshes/neck_base.obj" scale="1. 1. 1."/>
-      </geometry>
-      <material name="body_black"/>
-    </visual>
-    <visual>
-      <origin xyz="-0.001302 0.0196644 0.0449068" rpy="0. 0. 3.1415927"/>
-      <geometry>
-        <mesh filename="package://alfie_urdf/meshes/battery_adapter_plate.obj" scale="1. 1. 1."/>
-      </geometry>
-      <material name="body_black"/>
-    </visual>
-    <visual>
-      <origin xyz="-0.001135 0.0916674 0.7974541" rpy="3.1415927 0. 0. "/>
-      <geometry>
-        <mesh filename="package://alfie_urdf/meshes/back_servo_cover.obj" scale="1. 1. 1."/>
-      </geometry>
-      <material name="body_black"/>
-    </visual>
-    <visual>
-      <origin xyz="0.0542753 0.0684031 0.0314471" rpy="0. 0. 0."/>
-      <geometry>
-        <mesh filename="package://alfie_urdf/meshes/wifi_antenna.obj" scale="1. 1. 1."/>
+        <mesh filename="package://alfie_urdf/meshes/st3215.obj" scale="1. 1. 1."/>
       </geometry>
       <material name="plastic_black"/>
     </visual>
     <visual>
-      <origin xyz="-0.001102 0.0196644 0.0271568" rpy="0. 0. 3.1415927"/>
-      <geometry>
-        <mesh filename="package://alfie_urdf/meshes/flsun_arm.obj" scale="1. 1. 1."/>
-      </geometry>
-      <material name="aluminum_black"/>
-    </visual>
-    <visual>
-      <origin xyz="-0.001135 0.0296674 0.7974541" rpy="1.5707964 0. 0. "/>
+      <origin xyz="-0.001135 0.0296674 0.7974541" rpy="1.5707963 0 0"/>
       <geometry>
         <mesh filename="package://alfie_urdf/meshes/jgb37_520.obj" scale="1. 1. 1."/>
       </geometry>
       <material name="aluminum"/>
     </visual>
     <visual>
-      <origin xyz="0.0542753 0.0684031 0.0314471" rpy="0. 0. 0."/>
+      <origin xyz="-0.001135 0.0916674 0.7974541" rpy="3.1415927 0 0"/>
       <geometry>
-        <mesh filename="package://alfie_urdf/meshes/wifi_nut.obj" scale="1. 1. 1."/>
-      </geometry>
-      <material name="brass"/>
-    </visual>
-    <visual>
-      <origin xyz="-0.001302 0.0463674 0.0241568" rpy="0. 0. 0."/>
-      <geometry>
-        <mesh filename="package://alfie_urdf/meshes/base_plate.obj" scale="1. 1. 1."/>
+        <mesh filename="package://alfie_urdf/meshes/back_servo_cover.obj" scale="1. 1. 1."/>
       </geometry>
       <material name="body_black"/>
     </visual>
     <visual>
-      <origin xyz="-0.0011403 0.0054173 0.8514068" rpy="-3.1415927 0. -1.5733924"/>
+      <origin xyz="-0.0011033 0.0196107 0.8266568" rpy="0 0 -0.0025961"/>
       <geometry>
-        <mesh filename="package://alfie_urdf/meshes/st3215.obj" scale="1. 1. 1."/>
+        <mesh filename="package://alfie_urdf/meshes/neck_base.obj" scale="1. 1. 1."/>
       </geometry>
-      <material name="plastic_black"/>
+      <material name="body_black"/>
     </visual>
     <visual>
-      <origin xyz="-0.0846183 0.0741196 0.0619034" rpy="-1.1724066 0. 0. "/>
+      <origin xyz="-0.001302 0.0331644 0.0276568" rpy="0 0 1.5707963"/>
       <geometry>
-        <mesh filename="package://alfie_urdf/meshes/speaker_accent.obj" scale="1. 1. 1."/>
+        <mesh filename="package://alfie_urdf/meshes/buck_converter.obj" scale="1. 1. 1."/>
       </geometry>
-      <material name="plastic_orange"/>
+      <material name="aluminum"/>
     </visual>
     <visual>
-      <origin xyz="0.0542854 0.0531264 0.0314244" rpy="0. 0. 0."/>
+      <origin xyz="-0.001102 0.0196644 0.0266568" rpy="0 0 -3.1415927"/>
       <geometry>
-        <mesh filename="package://alfie_urdf/meshes/wifi_antenna.obj" scale="1. 1. 1."/>
+        <mesh filename="package://alfie_urdf/meshes/flsun_arm.obj" scale="1. 1. 1."/>
       </geometry>
-      <material name="plastic_black"/>
+      <material name="aluminum_black"/>
     </visual>
     <visual>
-      <origin xyz="-0.001302 0.0454377 0.0241568" rpy="0. 0. 0."/>
+      <origin xyz="-0.001302 0.0454377 0.0241568" rpy="0 0 0"/>
       <geometry>
         <mesh filename="package://alfie_urdf/meshes/ugv_base.obj" scale="1. 1. 1."/>
       </geometry>
       <material name="aluminum_black"/>
     </visual>
     <visual>
-      <origin xyz="-0.0846183 0.0741196 0.0619034" rpy="-1.1724066 0. 0. "/>
+      <origin xyz="-0.0011025 0.0016674 0.7186568" rpy="0 0 3.1415927"/>
+      <geometry>
+        <mesh filename="package://alfie_urdf/meshes/optical_endstop_block.obj" scale="1. 1. 1."/>
+      </geometry>
+      <material name="body_black"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.0011025 0.0016674 0.7186568" rpy="0 0 3.1415927"/>
+      <geometry>
+        <mesh filename="package://alfie_urdf/meshes/battery_adapter_plate.obj" scale="1. 1. 1."/>
+      </geometry>
+      <material name="body_black"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.0011025 0.0016674 0.7186568" rpy="0 0 -3.1415926"/>
+      <geometry>
+        <mesh filename="package://alfie_urdf/meshes/agx_side_cover.obj" scale="1. 1. 1."/>
+      </geometry>
+      <material name="plastic_grey"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.0011025 0.0016674 0.7186568" rpy="0 0 3.1415927"/>
+      <geometry>
+        <mesh filename="package://alfie_urdf/meshes/agx_pad.obj" scale="1. 1. 1."/>
+      </geometry>
+      <material name="rubber_black"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.0011025 0.0016674 0.7186568" rpy="0 0 3.1415927"/>
+      <geometry>
+        <mesh filename="package://alfie_urdf/meshes/agx_pad_01.obj" scale="1. 1. 1."/>
+      </geometry>
+      <material name="rubber_black"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.0011025 0.0016674 0.7186568" rpy="0 0 -3.1415927"/>
+      <geometry>
+        <mesh filename="package://alfie_urdf/meshes/agx_base_1.obj" scale="1. 1. 1."/>
+      </geometry>
+      <material name="plastic_black"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.0011025 0.0016674 0.7186568" rpy="0 0 3.1415927"/>
+      <geometry>
+        <mesh filename="package://alfie_urdf/meshes/agx_orin.obj" scale="1. 1. 1."/>
+      </geometry>
+      <material name="plastic_grey"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.0846183 0.0741196 0.0619034" rpy="-1.1724066 0 0"/>
       <geometry>
         <mesh filename="package://alfie_urdf/meshes/speaker.obj" scale="1. 1. 1."/>
       </geometry>
       <material name="plastic_grey"/>
     </visual>
     <visual>
-      <origin xyz="-0.001102 0.0196644 0.0271568" rpy="0. 0. 3.1415927"/>
+      <origin xyz="-0.0011025 0.0016674 0.7186568" rpy="0 0 -3.1415927"/>
       <geometry>
-        <mesh filename="package://alfie_urdf/meshes/flsun_rail.obj" scale="1. 1. 1."/>
+        <mesh filename="package://alfie_urdf/meshes/agx_base_2.obj" scale="1. 1. 1."/>
       </geometry>
-      <material name="aluminum"/>
+      <material name="plastic_black"/>
     </visual>
     <visual>
-      <origin xyz="-0.001302 0.0832644 0.0241568" rpy="0. 0. 1.5707964"/>
-      <geometry>
-        <mesh filename="package://alfie_urdf/meshes/buckdown_spacer.obj" scale="1. 1. 1."/>
-      </geometry>
-      <material name="body_black"/>
-    </visual>
-    <visual>
-      <origin xyz="0.0542854 0.0531264 0.0314244" rpy="0. 0. 0."/>
-      <geometry>
-        <mesh filename="package://alfie_urdf/meshes/wifi_nut.obj" scale="1. 1. 1."/>
-      </geometry>
-      <material name="brass"/>
-    </visual>
-    <visual>
-      <origin xyz="-0.001135 0.0196674 0.7974541" rpy="3.1415927 0. 0. "/>
-      <geometry>
-        <mesh filename="package://alfie_urdf/meshes/back_servo_frame.obj" scale="1. 1. 1."/>
-      </geometry>
-      <material name="body_black"/>
-    </visual>
-    <visual>
-      <origin xyz="-0.0846183 0.0741196 0.0619034" rpy="-1.1724066 0. 0. "/>
-      <geometry>
-        <mesh filename="package://alfie_urdf/meshes/speaker.obj" scale="1. 1. 1."/>
-      </geometry>
-      <material name="plastic_grey"/>
-    </visual>
-    <visual>
-      <origin xyz="-0.001102 0.0196644 0.0271568" rpy="0. 0. 3.1415927"/>
-      <geometry>
-        <mesh filename="package://alfie_urdf/meshes/flsun_rail.obj" scale="1. 1. 1."/>
-      </geometry>
-      <material name="aluminum"/>
-    </visual>
-    <visual>
-      <origin xyz="-0.001302 0.0832644 0.0241568" rpy="0. 0. 1.5707964"/>
-      <geometry>
-        <mesh filename="package://alfie_urdf/meshes/buckdown_spacer.obj" scale="1. 1. 1."/>
-      </geometry>
-      <material name="body_black"/>
-    </visual>
-    <visual>
-      <origin xyz="0.0542854 0.0531264 0.0314244" rpy="0. 0. 0."/>
-      <geometry>
-        <mesh filename="package://alfie_urdf/meshes/wifi_nut.obj" scale="1. 1. 1."/>
-      </geometry>
-      <material name="brass"/>
-    </visual>
-    <visual>
-      <origin xyz="-0.001135 0.0196674 0.7974541" rpy="3.1415927 0. 0. "/>
-      <geometry>
-        <mesh filename="package://alfie_urdf/meshes/back_servo_frame.obj" scale="1. 1. 1."/>
-      </geometry>
-      <material name="body_black"/>
-    </visual>
-    <visual>
-      <origin xyz="-0.0010395 0.0334644 0.074102 " rpy="0. -1.5707964 0. "/>
+      <origin xyz="-0.0010395 0.0334644 0.109102" rpy="0 -1.5707963 0"/>
       <geometry>
         <mesh filename="package://alfie_urdf/meshes/6010_battery.obj" scale="1. 1. 1."/>
       </geometry>
       <material name="plastic_black"/>
     </visual>
     <visual>
-      <origin xyz="-0.0846183 0.0741196 0.0619034" rpy="-1.1724066 0. 0. "/>
+      <origin xyz="-0.0846183 0.0741196 0.0619034" rpy="-1.1724066 0 0"/>
       <geometry>
         <mesh filename="package://alfie_urdf/meshes/speaker_cover.obj" scale="1. 1. 1."/>
       </geometry>
       <material name="plastic_black"/>
     </visual>
     <visual>
-      <origin xyz="-0.0846183 0.0741196 0.0619034" rpy="-1.1724066 0. 0. "/>
+      <origin xyz="-0.0011025 0.0016674 0.7186568" rpy="0 0 -3.1415927"/>
+      <geometry>
+        <mesh filename="package://alfie_urdf/meshes/base_plate.obj" scale="1. 1. 1."/>
+      </geometry>
+      <material name="body_black"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.0846183 0.0741196 0.0619034" rpy="-1.1724066 0 0"/>
       <geometry>
         <mesh filename="package://alfie_urdf/meshes/speaker_base.obj" scale="1. 1. 1."/>
       </geometry>
       <material name="plastic_black"/>
     </visual>
+    <visual>
+      <origin xyz="-0.0846183 0.0741196 0.0619034" rpy="-1.1724066 0 0"/>
+      <geometry>
+        <mesh filename="package://alfie_urdf/meshes/speaker_accent.obj" scale="1. 1. 1."/>
+      </geometry>
+      <material name="plastic_orange"/>
+    </visual>
   </link>
 
   <link name="head_link">
     <inertial>
-      <origin xyz="-0. -0. -0.0354969" rpy="0. 0. 0."/>
-      <mass value="0.001042"/>
-      <inertia ixx="0." ixy="-0." ixz="-0." iyy="0." iyz="-0." izz="0."/>
+      <origin xyz="0.0152586303 -0.0140033641 0.0178614284" rpy="0 0 0"/>
+      <mass value="0.492500659"/>
+      <inertia ixx="0.00169271442" ixy="-2.09530657e-05" ixz="-5.14472307e-05" iyy="0.00100235046" iyz="-0.000135791031" izz="0.000807367842"/>
     </inertial>
     <visual>
-      <origin xyz="-0. -0. -0.01725" rpy="3.1415927 -0. 1.5707964"/>
+      <origin xyz="0 0 -0.01725" rpy="-3.1415927 0 -1.5707963"/>
       <geometry>
-        <mesh filename="package://alfie_urdf/meshes/st3215.obj" scale="1. 1. 1."/>
-      </geometry>
-      <material name="plastic_black"/>
-    </visual>
-    <visual>
-      <origin xyz="-0. -0. -0.01725" rpy="-3.1415927 0. -1.5707964"/>
-      <geometry>
-        <mesh filename="package://alfie_urdf/meshes/active_horn.obj" scale="1. 1. 1."/>
+        <mesh filename="package://alfie_urdf/meshes/passive_horn.obj" scale="1. 1. 1."/>
       </geometry>
       <material name="plastic_white"/>
     </visual>
     <visual>
-      <origin xyz="-0.0967828 0.0002681 0.0396251" rpy="-1.5707964 0. -1.5707964"/>
+      <origin xyz="0.0076 0 0.0341" rpy="-1.5707963 0 -1.5707963"/>
       <geometry>
-        <mesh filename="package://alfie_urdf/meshes/respeaker.obj" scale="1. 1. 1."/>
+        <mesh filename="package://alfie_urdf/meshes/face_frame.obj" scale="1. 1. 1."/>
       </geometry>
       <material name="plastic_black"/>
     </visual>
     <visual>
-      <origin xyz="-0.0944828 0.1128894 0.036915 " rpy="-1.5707964 0. -1.5707964"/>
-      <geometry>
-        <mesh filename="package://alfie_urdf/meshes/eye_glass.obj" scale="1. 1. 1."/>
-      </geometry>
-      <material name="glass_yellow"/>
-    </visual>
-    <visual>
-      <origin xyz="-0.0944828 0.0008894 0.036915 " rpy="-1.5707964 0. -1.5707964"/>
-      <geometry>
-        <mesh filename="package://alfie_urdf/meshes/eye_glass.obj" scale="1. 1. 1."/>
-      </geometry>
-      <material name="glass_yellow"/>
-    </visual>
-    <visual>
-      <origin xyz="0.00775 0.0002454 0.0365189" rpy="-1.5707964 0. -1.5707964"/>
+      <origin xyz="0.0076 0 0.0341" rpy="-1.5707963 0 -1.5707963"/>
       <geometry>
         <mesh filename="package://alfie_urdf/meshes/head_frame.obj" scale="1. 1. 1."/>
       </geometry>
       <material name="aluminum_black"/>
     </visual>
     <visual>
-      <origin xyz="-0.0944828 0.1128894 0.036915 " rpy="-1.5707964 0. -1.5707964"/>
-      <geometry>
-        <mesh filename="package://alfie_urdf/meshes/eye_frame.obj" scale="1. 1. 1."/>
-      </geometry>
-      <material name="aluminum_black"/>
-    </visual>
-    <visual>
-      <origin xyz="-0. -0. -0.0357" rpy="-1.5707964 0. -1.5707964"/>
+      <origin xyz="0 0 -0.0357" rpy="-1.5707963 0 -1.5707963"/>
       <geometry>
         <mesh filename="package://alfie_urdf/meshes/neck4_frame.obj" scale="1. 1. 1."/>
       </geometry>
       <material name="aluminum_black"/>
     </visual>
     <visual>
-      <origin xyz="-0.0944828 0.0008894 0.036915 " rpy="-1.5707964 0. -1.5707964"/>
+      <origin xyz="0.0121378 0.000087 0.0811431" rpy="0 0 -1.5707963"/>
+      <geometry>
+        <mesh filename="package://alfie_urdf/meshes/head_base.obj" scale="1. 1. 1."/>
+      </geometry>
+      <material name="plastic_black"/>
+    </visual>
+    <visual>
+      <origin xyz="0.024251 0.0004408 0.0385764" rpy="-1.5707963 0 -1.5707963"/>
+      <geometry>
+        <mesh filename="package://alfie_urdf/meshes/respeaker_xvf3800.obj" scale="1. 1. 1."/>
+      </geometry>
+      <material name="plastic_black"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.0944828 0.1128894 0.036915" rpy="-1.5707963 0 -1.5707963"/>
       <geometry>
         <mesh filename="package://alfie_urdf/meshes/eye_frame.obj" scale="1. 1. 1."/>
       </geometry>
       <material name="aluminum_black"/>
     </visual>
     <visual>
-      <origin xyz="-0. -0. -0.01725" rpy="-3.1415927 0. -1.5707964"/>
+      <origin xyz="0 0 -0.01725" rpy="-3.1415927 0 -1.5707963"/>
       <geometry>
-        <mesh filename="package://alfie_urdf/meshes/passive_horn.obj" scale="1. 1. 1."/>
+        <mesh filename="package://alfie_urdf/meshes/active_horn.obj" scale="1. 1. 1."/>
       </geometry>
       <material name="plastic_white"/>
+    </visual>
+    <visual>
+      <origin xyz="0.0121378 0.000087 0.0811431" rpy="0 0 -1.5707963"/>
+      <geometry>
+        <mesh filename="package://alfie_urdf/meshes/head_ic.obj" scale="1. 1. 1."/>
+      </geometry>
+      <material name="plastic_black"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.0944828 0.0008894 0.036915" rpy="-1.5707963 0 -1.5707963"/>
+      <geometry>
+        <mesh filename="package://alfie_urdf/meshes/eye_glass.obj" scale="1. 1. 1."/>
+      </geometry>
+      <material name="glass_yellow"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.0944828 0.0008894 0.036915" rpy="-1.5707963 0 -1.5707963"/>
+      <geometry>
+        <mesh filename="package://alfie_urdf/meshes/eye_frame.obj" scale="1. 1. 1."/>
+      </geometry>
+      <material name="aluminum_black"/>
+    </visual>
+    <visual>
+      <origin xyz="0 0 -0.01725" rpy="3.1415927 0 1.5707963"/>
+      <geometry>
+        <mesh filename="package://alfie_urdf/meshes/st3215.obj" scale="1. 1. 1."/>
+      </geometry>
+      <material name="plastic_black"/>
+    </visual>
+    <visual>
+      <origin xyz="0.0121378 0.000087 0.0811431" rpy="0 0 -1.5707963"/>
+      <geometry>
+        <mesh filename="package://alfie_urdf/meshes/head_pcb.obj" scale="1. 1. 1."/>
+      </geometry>
+      <material name="plastic_grey"/>
+    </visual>
+    <visual>
+      <origin xyz="0.0121378 0.000087 0.0811431" rpy="0 0 -1.5707963"/>
+      <geometry>
+        <mesh filename="package://alfie_urdf/meshes/head_base_01.obj" scale="1. 1. 1."/>
+      </geometry>
+      <material name="plastic_black"/>
+    </visual>
+    <visual>
+      <origin xyz="0.024251 0.0004408 0.0385764" rpy="-1.5707963 0 -1.5707963"/>
+      <geometry>
+        <mesh filename="package://alfie_urdf/meshes/head_light.obj" scale="1. 1. 1."/>
+      </geometry>
+      <material name="plastic_white"/>
+    </visual>
+    <visual>
+      <origin xyz="0.0121378 0.000087 0.0811431" rpy="0 0 -1.5707963"/>
+      <geometry>
+        <mesh filename="package://alfie_urdf/meshes/head_lens.obj" scale="1. 1. 1."/>
+      </geometry>
+      <material name="glass_black"/>
+    </visual>
+    <visual>
+      <origin xyz="0.0121378 0.000087 0.0811431" rpy="0 0 -1.5707963"/>
+      <geometry>
+        <mesh filename="package://alfie_urdf/meshes/head_lens_01.obj" scale="1. 1. 1."/>
+      </geometry>
+      <material name="glass_black"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.0944828 0.1128894 0.036915" rpy="-1.5707963 0 -1.5707963"/>
+      <geometry>
+        <mesh filename="package://alfie_urdf/meshes/eye_glass.obj" scale="1. 1. 1."/>
+      </geometry>
+      <material name="glass_yellow"/>
     </visual>
   </link>
 
   <link name="left_arm_lower_link">
     <inertial>
-      <origin xyz="-0.0133899 0. 0.0192034" rpy="0. 0. 0."/>
-      <mass value="0.0951702"/>
-      <inertia ixx="0.0000129" ixy="0." ixz="-0." iyy="0.0000204" iyz="-0." izz="0.0000236"/>
+      <origin xyz="-0.110745805 -0.00283657589 0.0189555712" rpy="0 0 0"/>
+      <mass value="0.151894008"/>
+      <inertia ixx="2.2661059e-05" ixy="-1.52473043e-05" ixz="-1.81535866e-06" iyy="0.00120537709" iyz="1.19736537e-07" izz="0.00120078025"/>
     </inertial>
     <visual>
       <origin xyz="0.0672499 0.5326688 -0.0786977" rpy="1.5707964 1.5707964 0. "/>
@@ -654,9 +710,9 @@
 
   <link name="left_arm_upper_link">
     <inertial>
-      <origin xyz="0.1212153 -0.0000903 0.03801 " rpy="0. 0. 0."/>
-      <mass value="0.1877193"/>
-      <inertia ixx="0.0009182" ixy="-0." ixz="-0." iyy="0.0008838" iyz="-0." izz="0.0000578"/>
+      <origin xyz="0.121210061 -8.7778597e-05 0.0380099792" rpy="0 0 0"/>
+      <mass value="0.187615542"/>
+      <inertia ixx="5.80353558e-05" ixy="1.66195046e-05" ixz="3.4459286e-10" iyy="0.000917241097" iyz="-5.04777123e-10" izz="0.000883136348"/>
     </inertial>
     <visual>
       <origin xyz="0.7760407 0.0370184 0.1359393" rpy="-0. -1.5707961 0. "/>
@@ -669,9 +725,9 @@
 
   <link name="left_gripper_active_link">
     <inertial>
-      <origin xyz="-0.0001356 -0.0333035 0.005 " rpy="0. 0. 0."/>
-      <mass value="0.0211625"/>
-      <inertia ixx="0.0000013" ixy="0." ixz="-0." iyy="0.0000198" iyz="0." izz="0.0000203"/>
+      <origin xyz="-0.0027635884 -0.0411317398 0.00499824563" rpy="0 0 0"/>
+      <mass value="0.0162049031"/>
+      <inertia ixx="1.38648993e-05" ixy="-2.31374624e-06" ixz="3.17363856e-10" iyy="1.27628616e-06" iyz="1.91258615e-09" izz="1.44759966e-05"/>
     </inertial>
     <visual>
       <origin xyz="-0.03125 0. 0.015 " rpy="3.1415927 0. 3.1415927"/>
@@ -697,9 +753,9 @@
 
   <link name="left_gripper_passive_link">
     <inertial>
-      <origin xyz="0.0001356 -0.0333035 0.005 " rpy="0. 0. 0."/>
-      <mass value="0.0211625"/>
-      <inertia ixx="0.0000013" ixy="0." ixz="0." iyy="0.0000198" iyz="0." izz="0.0000203"/>
+      <origin xyz="0.00276359031 -0.0411317406 0.00500175628" rpy="0 0 0"/>
+      <mass value="0.0162049031"/>
+      <inertia ixx="1.38648991e-05" ixy="2.31374683e-06" ixz="3.17256563e-10" iyy="1.27628638e-06" iyz="-1.91197354e-09" izz="1.44759966e-05"/>
     </inertial>
     <visual>
       <origin xyz="0.03125 -0. -0.005 " rpy="0. 0. 0."/>
@@ -726,9 +782,9 @@
 
   <link name="left_hand_link">
     <inertial>
-      <origin xyz="0.0009873 0.0011172 0.0124377" rpy="0. 0. 0."/>
-      <mass value="0.0225604"/>
-      <inertia ixx="0.0000078" ixy="0." ixz="0." iyy="0.0000033" iyz="-0." izz="0.0000065"/>
+      <origin xyz="-0.0127204827 -0.000701841261 0.0169275262" rpy="0 0 0"/>
+      <mass value="0.10192939"/>
+      <inertia ixx="2.98744093e-05" ixy="-1.72457788e-06" ixz="5.02173127e-06" iyy="3.25026975e-05" iyz="3.59119621e-07" izz="4.3840425e-05"/>
     </inertial>
     <visual>
       <origin xyz="-0.02245 -0.015625 0.021 " rpy="1.5707964 -0.0148905 -1.5707964"/>
@@ -748,9 +804,9 @@
 
   <link name="left_shoulder_link">
     <inertial>
-      <origin xyz="-0.035563 -0.0000007 -0.0509092" rpy="0. 0. 0."/>
-      <mass value="0.0014148"/>
-      <inertia ixx="0.0000001" ixy="0." ixz="-0." iyy="0." iyz="-0." izz="0."/>
+      <origin xyz="-9.32215084e-06 1.01569713e-05 -0.0329216452" rpy="0 0 0"/>
+      <mass value="0.14324293"/>
+      <inertia ixx="4.64646288e-05" ixy="-2.88321962e-08" ixz="-3.16216048e-08" iyy="0.000101275801" iyz="7.14664249e-09" izz="7.79427817e-05"/>
     </inertial>
     <visual>
       <origin xyz="-0.0001294 -0.0002184 -0.0003 " rpy="0. 0. 3.1415927"/>
@@ -812,9 +868,9 @@
 
   <link name="left_wrist_link">
     <inertial>
-      <origin xyz="0. -0.0528719 0.019 " rpy="0. 0. 0."/>
-      <mass value="0.0014148"/>
-      <inertia ixx="0." ixy="-0." ixz="-0." iyy="0.0000001" iyz="-0." izz="0."/>
+      <origin xyz="5.301974e-09 -0.0337664949 0.0311821329" rpy="0 0 0"/>
+      <mass value="0.0617219969"/>
+      <inertia ixx="2.09950683e-05" ixy="2.60120996e-11" ixz="-2.41601652e-11" iyy="1.51247588e-05" iyz="1.42613115e-06" izz="1.21275407e-05"/>
     </inertial>
     <visual>
       <origin xyz="0.0000108 -0.020328 0.0188602" rpy="-1.5707965 0. -1.5707964"/>
@@ -841,9 +897,9 @@
 
   <link name="mecanum_fl_link">
     <inertial>
-      <origin xyz="0.030705 -0.0004024 0.0282788" rpy="0. 0. 0."/>
-      <mass value="0.0152798"/>
-      <inertia ixx="0.0000015" ixy="0." ixz="-0." iyy="0.0000004" iyz="0." izz="0.0000015"/>
+      <origin xyz="8.49739538e-07 7.30988711e-07 0.0280192404" rpy="0 0 0"/>
+      <mass value="0.26491816"/>
+      <inertia ixx="0.000108703502" ixy="2.86611362e-09" ixz="3.8585356e-10" iyy="0.000108712329" iyz="-1.04814899e-09" izz="0.000138280937"/>
     </inertial>
     <visual>
       <origin xyz="0.0237753 0.0193919 0.0281856" rpy="3.1415927 0. -0.8726646"/>
@@ -973,9 +1029,9 @@
 
   <link name="mecanum_fr_link">
     <inertial>
-      <origin xyz="0. -0. -0.0279484" rpy="0. 0. 0."/>
-      <mass value="0.2098582"/>
-      <inertia ixx="0.0000781" ixy="0." ixz="0." iyy="0.0000822" iyz="-0." izz="0.0000781"/>
+      <origin xyz="-6.32446486e-07 -6.33485592e-07 -0.0279993079" rpy="0 0 0"/>
+      <mass value="0.26491906"/>
+      <inertia ixx="0.000108700209" ixy="2.62784991e-09" ixz="1.81314019e-09" iyy="0.000108711975" iyz="-8.29806346e-10" izz="0.000138281512"/>
     </inertial>
     <visual>
       <origin xyz="0.0290288 -0.0101091 -0.0282764" rpy="3.0898395 0.0013398 1.2734836"/>
@@ -1105,9 +1161,9 @@
 
   <link name="mecanum_rl_link">
     <inertial>
-      <origin xyz="0.0237801 0.0194285 0.0281847" rpy="0. 0. 0."/>
-      <mass value="0.0152798"/>
-      <inertia ixx="0.0000007" ixy="-0.0000001" ixz="-0.0000005" iyy="0.0000015" iyz="-0." izz="0.0000012"/>
+      <origin xyz="6.39990693e-07 -6.36115515e-07 0.027999313" rpy="0 0 0"/>
+      <mass value="0.26491906"/>
+      <inertia ixx="0.000108700265" ixy="-2.61761436e-09" ixz="1.8357133e-09" iyy="0.00010871194" iyz="8.12600938e-10" izz="0.000138281532"/>
     </inertial>
     <visual>
       <origin xyz="-0.0289972 -0.0100267 0.0282098" rpy="-1.2217305 -1.5707964 0. "/>
@@ -1237,9 +1293,9 @@
 
   <link name="mecanum_rr_link">
     <inertial>
-      <origin xyz="0.030705 0.0004024 -0.0282788" rpy="0. 0. 0."/>
-      <mass value="0.0152798"/>
-      <inertia ixx="0.0000015" ixy="-0." ixz="-0." iyy="0.0000004" iyz="-0." izz="0.0000015"/>
+      <origin xyz="8.43582536e-07 -7.29166463e-07 -0.028019245" rpy="0 0 0"/>
+      <mass value="0.26491816"/>
+      <inertia ixx="0.000108703479" ixy="-2.86302919e-09" ixz="-3.80008633e-10" iyy="0.000108712348" iyz="-1.08237972e-09" izz="0.000138280933"/>
     </inertial>
     <visual>
       <origin xyz="0.0238566 -0.0193678 -0.0282563" rpy="-1.5170586 -1.4634758 -0.644394 "/>
@@ -1369,9 +1425,9 @@
 
   <link name="neck2_link">
     <inertial>
-      <origin xyz="-0. 0. 0.0264545" rpy="0. 0. 0."/>
-      <mass value="0.0339002"/>
-      <inertia ixx="0.0000129" ixy="0." ixz="0." iyy="0.0000141" iyz="0." izz="0.0000245"/>
+      <origin xyz="1.00321375e-06 8.53210343e-09 0.0264386736" rpy="0 0 0"/>
+      <mass value="0.0155702828"/>
+      <inertia ixx="5.92488606e-06" ixy="4.84183687e-11" ixz="2.01631263e-10" iyy="1.12091863e-05" iyz="-4.79758704e-11" izz="6.45942918e-06"/>
     </inertial>
     <visual>
       <origin xyz="0. 0.015 -0.044" rpy="0. 0. 0."/>
@@ -1384,9 +1440,9 @@
 
   <link name="neck3_link">
     <inertial>
-      <origin xyz="0.0133899 0. 0.0195466" rpy="0. 0. 0."/>
-      <mass value="0.0951702"/>
-      <inertia ixx="0.0000129" ixy="0." ixz="-0." iyy="0.0000204" iyz="-0." izz="0.0000236"/>
+      <origin xyz="0.02494066 0.000192158751 0.0177364361" rpy="0 0 0"/>
+      <mass value="0.0797165901"/>
+      <inertia ixx="1.50838645e-05" ixy="3.97685686e-08" ixz="6.90567397e-06" iyy="6.07862121e-05" iyz="-1.05565211e-08" izz="5.37742779e-05"/>
     </inertial>
     <visual>
       <origin xyz="0. 0. 0.0215" rpy="3.1415927 0. 1.5707964"/>
@@ -1420,9 +1476,9 @@
 
   <link name="right_arm_lower_link">
     <inertial>
-      <origin xyz="-0.0133899 -0. 0.0192034" rpy="0. 0. 0."/>
-      <mass value="0.0951702"/>
-      <inertia ixx="0.0000129" ixy="-0." ixz="0." iyy="0.0000204" iyz="-0." izz="0.0000236"/>
+      <origin xyz="-0.110745783 -0.00283658441 0.0189555639" rpy="0 0 0"/>
+      <mass value="0.151894008"/>
+      <inertia ixx="2.26610529e-05" ixy="-1.52473108e-05" ixz="-1.81544403e-06" iyy="0.00120537708" iyz="1.19743346e-07" izz="0.00120078025"/>
     </inertial>
     <visual>
       <origin xyz="0.0672499 0.5326688 -0.0786977" rpy="1.5707961 1.5707963 0. "/>
@@ -1519,9 +1575,9 @@
 
   <link name="right_arm_upper_link">
     <inertial>
-      <origin xyz="0.1212154 -0.0000903 0.03801 " rpy="0. 0. 0."/>
-      <mass value="0.1877193"/>
-      <inertia ixx="0.0009182" ixy="-0." ixz="-0." iyy="0.0008838" iyz="-0." izz="0.0000578"/>
+      <origin xyz="0.121210161 -8.7778597e-05 0.0380099792" rpy="0 0 0"/>
+      <mass value="0.187615542"/>
+      <inertia ixx="5.80353558e-05" ixy="1.66195046e-05" ixz="3.4459286e-10" iyy="0.000917241097" iyz="-5.04777123e-10" izz="0.000883136348"/>
     </inertial>
     <visual>
       <origin xyz="0.7760408 0.0370184 0.1359393" rpy="-0. -1.5707961 0. "/>
@@ -1534,9 +1590,9 @@
 
   <link name="right_gripper_active_link">
     <inertial>
-      <origin xyz="-0.0001356 -0.0333035 0.005 " rpy="0. 0. 0."/>
-      <mass value="0.0211625"/>
-      <inertia ixx="0.0000013" ixy="-0." ixz="-0." iyy="0.0000198" iyz="0." izz="0.0000203"/>
+      <origin xyz="-0.00276359222 -0.0411317415 0.00499824181" rpy="0 0 0"/>
+      <mass value="0.0162049031"/>
+      <inertia ixx="1.38648989e-05" ixy="-2.31374741e-06" ixz="3.1714927e-10" iyy="1.27628659e-06" iyz="1.91136092e-09" izz="1.44759966e-05"/>
     </inertial>
     <visual>
       <origin xyz="-0.03125 0. 0.015 " rpy="-3.1415927 0. -3.1415927"/>
@@ -1563,9 +1619,9 @@
 
   <link name="right_gripper_passive_link">
     <inertial>
-      <origin xyz="0.006577 -0.0528765 0.0049983" rpy="0. 0. 0."/>
-      <mass value="0.0070743"/>
-      <inertia ixx="0.0000002" ixy="0." ixz="0." iyy="0.0000039" iyz="0." izz="0.000004"/>
+      <origin xyz="0.00276359031 -0.0411317406 0.00500175628" rpy="0 0 0"/>
+      <mass value="0.0162049031"/>
+      <inertia ixx="1.38648991e-05" ixy="2.31374683e-06" ixz="3.17256563e-10" iyy="1.27628638e-06" iyz="-1.91197354e-09" izz="1.44759966e-05"/>
     </inertial>
     <visual>
       <origin xyz="0.03125 -0. -0.005 " rpy="0. 0. 0."/>
@@ -1591,9 +1647,9 @@
 
   <link name="right_hand_link">
     <inertial>
-      <origin xyz="-0.0009873 -0.0011172 0.0124377" rpy="0. 0. 0."/>
-      <mass value="0.0225604"/>
-      <inertia ixx="0.0000078" ixy="0." ixz="-0." iyy="0.0000033" iyz="0." izz="0.0000065"/>
+      <origin xyz="0.0127204849 0.000701840675 0.0169275262" rpy="0 0 0"/>
+      <mass value="0.10192939"/>
+      <inertia ixx="2.98744095e-05" ixy="-1.72457709e-06" ixz="-5.02173121e-06" iyy="3.2502697e-05" iyz="-3.59119968e-07" izz="4.38404247e-05"/>
     </inertial>
     <visual>
       <origin xyz="0.02245 0.015625 0.021 " rpy="1.5707964 -0.0148905 1.5707964"/>
@@ -1613,9 +1669,9 @@
 
   <link name="right_shoulder_link">
     <inertial>
-      <origin xyz="-0.035563 -0.0000007 -0.0509092" rpy="0. 0. 0."/>
-      <mass value="0.0014148"/>
-      <inertia ixx="0.0000001" ixy="0." ixz="-0." iyy="0." iyz="-0." izz="0."/>
+      <origin xyz="1.82053537e-05 5.66176127e-05 -0.0328578257" rpy="0 0 0"/>
+      <mass value="0.14324293"/>
+      <inertia ixx="4.6800469e-05" ixy="-2.95323806e-08" ixz="-1.04384629e-07" iyy="0.000101611107" iyz="-1.15424961e-07" izz="7.79442663e-05"/>
     </inertial>
     <visual>
       <origin xyz="0. -0. 0." rpy="0. 0. 3.1415927"/>
@@ -1677,9 +1733,9 @@
 
   <link name="right_wrist_link">
     <inertial>
-      <origin xyz="-0. -0.0528718 0.0185 " rpy="0. 0. 0."/>
-      <mass value="0.0014148"/>
-      <inertia ixx="0." ixy="0." ixz="-0." iyy="0.0000001" iyz="0." izz="0."/>
+      <origin xyz="-5.01876149e-09 -0.0337664949 0.00631786711" rpy="0 0 0"/>
+      <mass value="0.0617219969"/>
+      <inertia ixx="2.09950683e-05" ixy="-2.63851144e-11" ixz="-2.4338653e-11" iyy="1.51247588e-05" iyz="-1.42613112e-06" izz="1.21275407e-05"/>
     </inertial>
     <visual>
       <origin xyz="-0.0000108 -0.020328 0.0186398" rpy="1.5707961 0. -1.5707964"/>
@@ -1704,40 +1760,9 @@
     </visual>
   </link>
 
-  <!-- Navigation and camera frames (hand-written, not from CAD).
-       base_footprint: on the floor at the wheelbase centre, x forward, y left
-       (REP-103). base_link is the CAD frame (forward = -y, left = +x), hence the
-       +90 deg yaw; z = 0.058 is the lowest point of the mecanum meshes. -->
   <link name="base_footprint"/>
-  <joint name="base_footprint_joint" type="fixed">
-    <origin xyz="0.0454 0.0013 0.058" rpy="0 0 1.5707963"/>
-    <parent link="base_footprint"/>
-    <child link="base_link"/>
-  </joint>
-
-  <!-- Stereo camera body: midpoint between the two lenses, x forward, y left,
-       z up at zero neck angles (head_link is x up / y back / z right).
-       PLACEHOLDER position (midpoint of the eye_glass meshes): MEASURE. -->
   <link name="stereo_camera_link"/>
-  <joint name="stereo_camera_joint" type="fixed">
-    <origin xyz="0.0073 0.0002 0.1021" rpy="-3.1415927 -1.5707963 0"/>
-    <parent link="head_link"/>
-    <child link="stereo_camera_link"/>
-  </joint>
-
-  <!-- Optical frames (z forward, x right, y down), +/- half the baseline.
-       PLACEHOLDER baseline 0.06 m: set from calibration (Tx = -fx * baseline). -->
   <link name="left_camera_optical_frame"/>
-  <joint name="left_camera_optical_joint" type="fixed">
-    <origin xyz="0 0.03 0" rpy="-1.5707963 0 -1.5707963"/>
-    <parent link="stereo_camera_link"/>
-    <child link="left_camera_optical_frame"/>
-  </joint>
   <link name="right_camera_optical_frame"/>
-  <joint name="right_camera_optical_joint" type="fixed">
-    <origin xyz="0 -0.03 0" rpy="-1.5707963 0 -1.5707963"/>
-    <parent link="stereo_camera_link"/>
-    <child link="right_camera_optical_frame"/>
-  </joint>
-
+  <link name="imu_link"/>
 </robot>

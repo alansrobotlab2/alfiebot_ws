@@ -1,0 +1,8 @@
+# Rename a person in one identity store (alfie_asr voiceprints: asr/rename_speaker;
+# alfie_face faces: face/rename). Case-insensitive match on old_name; if
+# new_name already exists the two are merged.
+string old_name
+string new_name
+---
+bool ok
+string message

@@ -11,6 +11,7 @@ This is the *single* owner of the pyusb control handle. Audio capture
 nodes can run side by side without fighting over the device.
 """
 import errno
+import math
 import re
 import subprocess
 
@@ -19,7 +20,7 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rcl_interfaces.msg import SetParametersResult
 
-from std_msgs.msg import Header
+from std_msgs.msg import Float32MultiArray, Header, UInt32MultiArray
 from alfie_msgs.msg import Doa, LedCommand
 
 from alfie_mic.xvf3800 import respeaker as xvf3800
@@ -87,10 +88,21 @@ class ReSpeakerControl(Node):
         # DOA publisher (best-effort, latest-sample telemetry).
         doa_qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.doa_pub = self.create_publisher(Doa, 'respeaker/doa', doa_qos)
+        # Diagnostics: the chip's per-beam azimuths and speech energies, which
+        # (unlike DOA_VALUE) don't wait for its own speech detector. Published
+        # with each DOA poll on respeaker/beams as Float32MultiArray:
+        #   [0:4]  AEC_AZIMUTH_VALUES deg (beam 1, beam 2, free-running, auto-select)
+        #   [4:8]  AEC_SPENERGY_VALUES (same beams)
+        #   [8:10] AUDIO_MGR_SELECTED_AZIMUTHS deg
+        self.publish_beams = bool(self.declare_parameter('publish_beams', True).value)
+        self.beams_pub = self.create_publisher(Float32MultiArray, 'respeaker/beams', doa_qos)
 
         # LED command subscriber (reliable — commands should not be dropped).
         self.led_sub = self.create_subscription(
             LedCommand, 'respeaker/led_command', self._on_led_command, 10)
+        # The DOA effect's two colours [ring, pointer] (it ignores LED_COLOR).
+        self.doa_colors_sub = self.create_subscription(
+            UInt32MultiArray, 'respeaker/led_doa_colors', self._on_doa_colors, 10)
 
         if not self._connect():
             self.get_logger().error(
@@ -255,6 +267,21 @@ class ReSpeakerControl(Node):
         msg.angle = int(angle)
         msg.speech_detected = bool(speech)
         self.doa_pub.publish(msg)
+        if self.publish_beams:
+            self._poll_beams()
+
+    def _poll_beams(self):
+        try:
+            az = self.mic.read("AEC_AZIMUTH_VALUES")
+            en = self.mic.read("AEC_SPENERGY_VALUES")
+            sel = self.mic.read("AUDIO_MGR_SELECTED_AZIMUTHS")
+        except Exception as e:
+            self._note_usb_error('beam read', e)
+            return
+        out = Float32MultiArray()
+        out.data = ([float(math.degrees(a)) for a in az] + [float(e) for e in en]
+                    + [float(math.degrees(a)) for a in sel])
+        self.beams_pub.publish(out)
 
     def _on_led_command(self, msg: LedCommand):
         if self.mic is None:
@@ -278,6 +305,18 @@ class ReSpeakerControl(Node):
                 self._note_usb_error(f'LED write {name}={value}', e)
                 if self.mic is None:
                     return
+
+    def _on_doa_colors(self, msg: UInt32MultiArray):
+        if self.mic is None or len(msg.data) != 2:
+            return
+        value = (int(msg.data[0]), int(msg.data[1]))
+        if self._led_last.get("LED_DOA_COLOR") == value:
+            return
+        try:
+            self.mic.write("LED_DOA_COLOR", list(value))
+            self._led_last["LED_DOA_COLOR"] = value
+        except Exception as e:
+            self._note_usb_error(f'LED write LED_DOA_COLOR={value}', e)
 
     def destroy_node(self):
         if self.mic is not None:

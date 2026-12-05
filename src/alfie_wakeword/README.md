@@ -77,14 +77,16 @@ The whole voice stack boots with no network:
   second path catches wake words openWakeWord misses (in lloyd it caught 40/48 against
   17–23 acoustically).
 - The window stays open while a turn runs or Alfie speaks, then reopens for
-  `followup_window_s` (6 s) after each reply — `question_window_s` (20 s) when the reply
+  `followup_window_s` (6 s) after each reply — `question_window_s` (10 s) when the reply
   ended with a question.
 - The leading wake phrase is stripped from the command; a bare wake ("Hey Alfie") or a
   very short mis-heard wake right after a detection is acknowledged, not answered.
 - An acoustic wake on a *mention* ("did Alfie finish?") is dropped: the transcript names
   him mid-sentence rather than addressing him.
-- Backchannels ("yeah", "okay", "great") are not turns unless Alfie just asked something;
-  closers ("that's all", "thanks Alfie") end the conversation.
+- Backchannels ("yeah", "okay", "great") are not turns unless Alfie just asked something.
+- End words ("thanks", "goodbye", "that's all", "never mind", "I wasn't talking to you")
+  close the conversation and keep it closed to everything but the wake word for
+  `closed_quiet_s` (see `alfie_agent/README.md`, "Ending a conversation").
 
 ## LED feedback (in `alfie_mic/led_behavior.py`)
 
@@ -92,7 +94,9 @@ The whole voice stack boots with no network:
 |---|---|
 | Wake detected (`hey_alfie`/`alfie`) | brief **green** flash |
 | Cancel / barge-in (`stop`, `bargein`) | brief **red** flash |
-| Listening (window open) | DOA — points at the speaker |
+| Conversation closed by an end word, or Alfie left it lost (`closed`, from the agent) | brief **red** flash |
+| Conversation open (`conversation/open` from the agent): just talk | DOA in **green** — points at the speaker |
+| Listening for the wake word | DOA in dim blue with a teal pointer |
 | Thinking (LLM generating) | cyan↔purple crossfade |
 | Speaking (TTS) | cyan pulse tracking voice amplitude |
 | Idle | dim solid |
@@ -118,7 +122,9 @@ Saying "Alfie"/"stop" *over* TTS does **not** reliably detect. Investigation:
 Two candidate signals, one decision (ported from lloyd's full-duplex barge-in):
 
 - **Energy gate** (here): while `speaking`, mic RMS above `barge_energy_threshold` for
-  `barge_hold_hops` hops (80 ms each) → publish `barge_in/soft`.
+  `barge_hold_hops` hops (80 ms each) → publish `barge_in/soft`. The agent pauses on it
+  only if the ASR node's VAD says speech, then or within 0.5 s: 6 of 8 logged energy
+  pauses were noise, each an audible hiccup in the reply.
 - **Sustained speech** (agent): `vad/speech` from the ASR node held for
   `barge_min_speech_s` (0.5 s), after `barge_warmup_s` (2 s) of the reply.
 

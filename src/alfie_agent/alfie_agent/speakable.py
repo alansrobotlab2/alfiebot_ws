@@ -51,6 +51,29 @@ _CODE = re.compile(r"`([^`]*)`")
 _SPACES = re.compile(r"\s+")
 
 
+# Voice markup for Libra TTS (see prompt_builder._SPOKEN_RULES): a reply may open
+# with <style:NAME> (optionally "NAME slow|fast"), and sound tags (<laugh>,
+# <sigh>, ...) sit inline. The TTS node performs them; history and echo checks
+# use the text without them.
+_STYLE_MARK = re.compile(r"<\s*style\s*[:=]\s*([A-Za-z ,]{1,40}?)\s*>", re.IGNORECASE)
+_VOICE_TAG = re.compile(r"<[^<>]{1,40}>")
+
+
+def take_style(clause: str):
+    """(style or None, clause without its <style:...> marker). The last marker in
+    the clause wins."""
+    found = _STYLE_MARK.findall(clause)
+    if not found:
+        return None, clause
+    text = _SPACES.sub(" ", _STYLE_MARK.sub(" ", clause)).strip()
+    return found[-1].strip().lower(), text
+
+
+def strip_voice_tags(text: str) -> str:
+    """Text as it is heard: style markers and sound tags removed."""
+    return _SPACES.sub(" ", _VOICE_TAG.sub(" ", text or "")).strip()
+
+
 def clean_inline(text: str) -> str:
     """Unwrap inline markdown and drop what cannot be said."""
     t = _IMAGE.sub(r"\1", text)

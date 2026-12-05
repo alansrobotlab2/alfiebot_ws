@@ -2,7 +2,7 @@
 agent_node — the conversation bridge with a tool-calling brain.
 
 Closes the loop between ASR and TTS: it subscribes to transcripts (`asrresult`),
-runs an agentic turn against the local MLC-LLM server (Qwen3.6 35B-A3B) — which
+runs an agentic turn against the local MLC-LLM server (Qwen4 35B-A3B) — which
 may call tools such as reading/writing notes in the obsidian vault — and
 publishes the spoken reply as `speechrequest`s for TTS, clause by clause while
 the model is still writing. It also publishes a `generating` flag (true while a
@@ -31,23 +31,42 @@ The voice behaviour is ported from lloyd's 2026-09/10 voice rework
     each reply: `followup_window_s`, or `question_window_s` when the reply ended
     with a question.
   * **Conversation words.** Backchannels ("yeah", "okay", "great") are not
-    turns unless Alfie just asked a question; closers ("that's all", "thanks
-    Alfie") end the conversation; stoppers stop him.
+    turns unless Alfie just asked a question; stoppers stop him.
+  * **Ending a conversation.** A closer ("thanks", "goodbye", "that's all",
+    "never mind", "I wasn't talking to you") stops him, shuts the window and
+    keeps it shut: for `closed_quiet_s` only the wake word reopens it (no
+    attention wake, no greeting). The polite ones get a short sign-off
+    ("You're welcome."), and the ring flashes red.
+  * **Leaving when lost.** A reply in which Alfie says he cannot tell what was
+    meant is followed by the short window only; a second one in a row
+    (`lost_limit`) is not spoken and closes the conversation, as an end word
+    would. Side talk he woke up into ends after one reply instead of seven.
+  * **One thought, two utterances.** A new utterance that arrives before the
+    listener has heard any of the reply to the last one (within
+    `merge_gap_s`) is the same thought continued: the two are answered as
+    one request, instead of the first half being thrown away.
   * **Barge-in: pause, then decide.** Sustained speech (`vad/speech` for
     `barge_min_speech_s`, after `barge_warmup_s` of the reply) or the
-    wakeword node's energy gate (`barge_in/soft`) *pauses* TTS. The transcript
+    wakeword node's energy gate (`barge_in/soft`, once the VAD agrees it is
+    speech) *pauses* TTS. The transcript
     that follows decides: words -> stop and answer them; empty, a backchannel,
     or Alfie's own echo -> resume where he paused; no words within
     `false_interruption_s` of the speaker going quiet -> resume. Hard
     `barge_in` (the "stop" word, or the wake word over speech) stops at once.
   * **Interruption note.** The next turn is told what the listener actually
     heard (from `tts/spoken`) and not to resume or repeat the interrupted reply.
+  * **Who is speaking.** `participants.Roster` weighs voice ID, the face the
+    speech came from and who spoke last for each turn; the model is told who
+    it is, and when that is no longer the person of the turn before, and every
+    turn in the history keeps its own speaker.
   * **Latency.** Every turn logs one `[latency]` line (timeline.py): end of
     speech -> transcript -> turn -> first token -> first clause -> first audio.
   * Turns are invalidated by a monotonically increasing turn id: a new request,
     a stopper or a barge-in bumps the id, and any in-flight worker notices
     (before each LLM call and tool call, and on every streamed chunk) and bails.
 """
+import dataclasses
+import json
 import threading
 import time
 from datetime import datetime, timezone
@@ -56,18 +75,22 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 
-from std_msgs.msg import Bool, Empty, String
-from alfie_msgs.msg import ASRResult, SpeechRequest, Speaking
-from alfie_msgs.srv import Detect, EnrollSpeaker
+from std_msgs.msg import Bool, Empty, Float32, String
+from alfie_msgs.msg import ASRResult, Faces, Pets, SpeechRequest, Speaking
+from alfie_msgs.srv import Detect, EnrollFace, EnrollSpeaker, RenamePerson
 from std_srvs.srv import Trigger
 
 from alfie_agent import conversation as convo
 from alfie_agent import harness, memory, prompt_builder, tools
+from alfie_agent.ambient import Ambient, where as where_in_view
+from alfie_agent.attention import Attention, FaceObs
 from alfie_agent.body import Body
+from alfie_agent.convlog import ConvLog
 from alfie_agent.prefetch import Prefetcher
 from alfie_agent.skills import SkillRegistry
 from alfie_agent.llm_client import LLMClient
-from alfie_agent.speakable import ClauseStream
+from alfie_agent.participants import UNKNOWN_VOICE, Roster, render_history, user_turn
+from alfie_agent.speakable import ClauseStream, strip_voice_tags, take_style
 from alfie_agent.tools import lloyd as lloyd_tool
 from alfie_agent.timeline import TurnTimeline
 
@@ -80,9 +103,24 @@ MAX_WAKE_UTTERANCE_WORDS = 2
 # Own-voice echo: transcripts arriving while Alfie speaks, or this long after,
 # are compared against the reply being spoken.
 ECHO_MEMORY_S = 2.0
+# A reply handed to TTS counts as under way for this long before its audio
+# starts (`speaking` rises ~0.25 s after the first clause).
+AUDIO_DUE_S = 2.0
 TICK_S = 0.1
-# _heard_speaker value for "speaker ID ran and this voice isn't enrolled".
-UNKNOWN_VOICE = '?'
+# A pending arrival greeting is dropped if Alfie stays busy this long.
+GREET_STALE_S = 15.0
+# A sign-off said after stopping a reply waits this long, so the TTS has
+# handled the stop before the sign-off reaches it.
+SIGNOFF_AFTER_STOP_S = 0.3
+# The energy gate's "loud mic" pauses the reply only if the VAD calls it speech,
+# now or within this long (a cough or a door is loud too).
+ENERGY_VAD_S = 0.5
+# `conversation/open` is re-published this often (the ring times it out, so a
+# dead agent cannot leave it showing "listening").
+OPEN_HEARTBEAT_S = 1.0
+# `wakeword/detection` key for a closed conversation (led_behavior: red flash;
+# idle_behavior: eye blink).
+CLOSED_DETECTION = 'closed'
 
 
 class AgentNode(Node):
@@ -93,7 +131,7 @@ class AgentNode(Node):
         self.llm_base_url = self.declare_parameter(
             'llm_base_url', 'http://localhost:8000/v1').value
         model_id_fallback = self.declare_parameter(
-            'model_id', 'dist/qwen3_6-35B-A3B-q4f16_1_fused').value
+            'model_id', 'dist/qwen4-35B-A3B-q4f16_1-dt').value
         # Shared-with-lloyd obsidian vault; point this at your placeholder folder
         # until the real vault is hooked up.
         self.vault_root = self.declare_parameter('vault_root', '~/obsidian').value
@@ -134,8 +172,20 @@ class AgentNode(Node):
         self.followup_window_s = float(
             self.declare_parameter('followup_window_s', 6.0).value)
         self.question_window_s = float(
-            self.declare_parameter('question_window_s', 20.0).value)
+            self.declare_parameter('question_window_s', 10.0).value)
         self.text_wake = bool(self.declare_parameter('text_wake', True).value)
+        # Ending a conversation (conversation.closer_kind): say a short
+        # sign-off after a polite closer, and for closed_quiet_s afterwards
+        # reopen only on the wake word (no attention wake, no greeting).
+        self.closer_ack = bool(self.declare_parameter('closer_ack', True).value)
+        self.closed_quiet_s = float(
+            self.declare_parameter('closed_quiet_s', 120.0).value)
+        # Replies in a row saying "I'm not sure what you mean" before Alfie
+        # takes the talk as not his and leaves, unspoken (0 = never).
+        self.lost_limit = int(self.declare_parameter('lost_limit', 2).value)
+        # An utterance starting within this long of the last one, before any
+        # of its reply was heard, continues it: both are answered as one.
+        self.merge_gap_s = float(self.declare_parameter('merge_gap_s', 3.0).value)
         # 'pause' (pause, then decide on the transcript) or 'off'.
         self.barge_mode = self.declare_parameter('barge_mode', 'pause').value
         self.barge_min_speech_s = float(
@@ -229,7 +279,71 @@ class AgentNode(Node):
                        durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.estop_reset_cli = self.create_client(Trigger, 'estop_reset')
         # Voice enrollment on the ASR node, for the `learn_voice` tool.
+        # People (tools/people.py): voices in alfie_asr, faces in alfie_face.
         self.enroll_cli = self.create_client(EnrollSpeaker, 'asr/enroll_speaker')
+        self.voice_rename_cli = self.create_client(RenamePerson, 'asr/rename_speaker')
+        self.voice_list_cli = self.create_client(Trigger, 'asr/list_speakers')
+        self.face_rename_cli = self.create_client(RenamePerson, 'face/rename')
+        self.face_list_cli = self.create_client(Trigger, 'face/list')
+        # Face recognition (alfie_face): `learn_face`, who is in view per turn,
+        # and a greeting when a known person arrives.
+        self.face_enroll_cli = self.create_client(EnrollFace, 'face/enroll')
+        # Pets (alfie_face pet_node): learn_pet, pets in view, hello on arrival.
+        self.pet_enroll_cli = self.create_client(EnrollFace, 'pet/enroll')
+        self.pet_rename_cli = self.create_client(RenamePerson, 'pet/rename')
+        self.pet_list_cli = self.create_client(Trigger, 'pet/list')
+        self._pets_seen = {}       # name -> (monotonic time last in view, species)
+        self._pets_unknown = {}    # species -> count in the latest pets message
+        self._pets_t = 0.0
+        self.face_seen_window_s = float(
+            self.declare_parameter('face_seen_window_s', 3.0).value)
+        self.greet_enabled = bool(self.declare_parameter('greet_enabled', True).value)
+        self._faces_seen = {}      # name -> (monotonic time last in view, image x)
+        self._faces_unknown = 0    # faces in the latest frame without a name
+        self._faces_t = 0.0        # monotonic time of the latest faces message
+        self._greet = None         # (name, monotonic time it arrived, is_pet), pending
+        # Attention (attention.py): which face in view said this (speaker
+        # bearing from idle_behavior vs face bearings), and whether someone
+        # facing Alfie was talking to him without the wake word.
+        #   attention_wake: 'off' | 'known' (face or voice names someone Alfie
+        #   knows) | 'any' (strangers too; a TV face can pass).
+        # Off by default: in its first two days (2026-12-02..04) it opened two
+        # conversations, both on talk between other people.
+        self.attention_wake = str(
+            self.declare_parameter('attention_wake', 'off').value)
+        self.attention_min_words = int(
+            self.declare_parameter('attention_min_words', 3).value)
+        self.attention = Attention(
+            hfov_deg=float(self.declare_parameter('camera_hfov_deg', 104.0).value),
+            match_deg=float(self.declare_parameter('attention_match_deg', 20.0).value),
+            engage_min_width=float(
+                self.declare_parameter('attention_min_face_width', 0.035).value),
+            facing_min=float(self.declare_parameter('attention_facing_min', 0.6).value))
+        self._heard_utt = None     # attention.Utterance of the transcript being handled
+        # Who is in this conversation and who said each turn (participants.py):
+        # voice, the face the speech came from and who spoke last, weighed per
+        # utterance, so a change of speaker is noticed and said to the model.
+        self.roster = Roster(
+            carry_s=float(self.declare_parameter('speaker_carry_s', 45.0).value))
+        # Ambient context (ambient.py): a background NanoOWL scan when a
+        # conversation opens and after each turn, plus the last identified
+        # room, as one '(Around you: ...)' line per turn.
+        self.ambient_enabled = bool(self.declare_parameter('ambient_enabled', True).value)
+        self.ambient = Ambient(
+            lambda prompt, thr: self._nanoowl_detect(prompt, thr),
+            threshold=float(self.declare_parameter('ambient_threshold', 0.2).value),
+            max_age_s=float(self.declare_parameter('ambient_max_age_s', 90.0).value),
+            allowed=lambda: not (self.body.groot_active() or self.body.task_running()),
+            log=lambda text: self.get_logger().info(text))
+
+        # Conversation log (convlog.py): every conversation as the model saw
+        # it, tool calls and results included, one JSONL file each, outside
+        # the vault. '' turns it off; files older than the retention go.
+        self.convlog = ConvLog(
+            self.declare_parameter('conversation_log_dir',
+                                   '~/.alfie_agent/conversations').value,
+            keep_days=float(self.declare_parameter('conversation_log_days', 30.0).value),
+            log=lambda text: self.get_logger().warn(text))
 
         # Robot-facing ROS I/O for the body tools; announcements (timers, task
         # timeouts) are spoken from _on_tick once Alfie is idle.
@@ -248,7 +362,7 @@ class AgentNode(Node):
                         weather_location=weather_location,
                         weather_units=weather_units,
                         lloyd_url=lloyd_url, lloyd_timeout=lloyd_timeout,
-                        enroll_voice=self._enroll_voice)
+                        people_backend=self._people_backend())
         # Warm the QMD daemon off the init path: the first vault search is ~1.2 s
         # (cold embedding-model load) vs ~75 ms warm, so pay that now on a
         # background thread instead of on the user's first turn.
@@ -280,10 +394,30 @@ class AgentNode(Node):
         self.create_subscription(Speaking, 'speaking', self.on_speaking, qos)
         self.create_subscription(Bool, 'vad/speech', self.on_vad, qos)
         self.create_subscription(String, 'tts/spoken', self.on_tts_spoken, speech_qos)
+        self.create_subscription(Faces, 'faces', self._on_faces, qos)
+        self.create_subscription(String, 'faces/arrived', self._on_arrived, speech_qos)
+        self.create_subscription(Float32, 'speaker_bearing', self._on_bearing, qos)
+        self.create_subscription(Pets, 'pets', self._on_pets, qos)
+        self.create_subscription(String, 'pets/arrived', self._on_pet_arrived, speech_qos)
+        self.create_subscription(
+            String, 'room', lambda m: self.ambient.set_room(m.data),
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL))
 
         # Wake events open the conversation window. RELIABLE to match wakeword_node.
         wake_qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
         self.create_subscription(String, 'wake', self.on_wake, wake_qos)
+        # Whether Alfie is taking speech without the wake word, for the ring
+        # (led_behavior). Latched, and repeated as a heartbeat.
+        self.open_pub = self.create_publisher(
+            Bool, 'conversation/open',
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self._open_sent = None      # last value published
+        self._open_sent_t = 0.0
+        # Shared with wakeword_node: LED ring flash and eye blink per event.
+        self.detection_pub = self.create_publisher(
+            String, 'wakeword/detection', wake_qos)
 
         # The LLM server (35B MoE) takes ~30 s to load. Gate on its latched
         # `llm/ready` so transcripts heard during startup are dropped instead of
@@ -301,11 +435,12 @@ class AgentNode(Node):
         # caught up. (uint32 on the wire: good until 2106.)
         self._turn = int(time.time())
         # Active context for the *live* episode only (reset on idle compaction).
-        self._episode_turns = []    # list of {"role", "content"}
+        # {"role", "content"}; user turns also carry who said them
+        # (participants.user_turn), rendered by participants.render_history.
+        self._episode_turns = []
         # Faithful history (see the parameter): one list of messages per turn.
         self._episode_model_groups = []
-        self._episode_speakers = set()  # voices recognized this episode
-        self._heard_speaker = ''    # speaker of the transcript being handled
+        self._heard_speaker = ''    # voice of the transcript being handled
         # System prompt for the live episode: the base prompt, or (on a fresh
         # wake) the base prompt with a recent-memory window folded in. Rebuilt at
         # episode start so the window rides inside the position-0 system message.
@@ -316,6 +451,14 @@ class AgentNode(Node):
         # The turn being generated and/or spoken (0 = none).
         self._active_turn = 0
         self._active_text = ''      # what the user asked in the active turn
+        self._active_who = None     # participants.Speaker of the active turn
+        self._active_end = 0.0      # wall-clock end of that utterance
+        self._active_recorded = False  # the active turn's pair is in the history
+        self._active_tools = False  # the active turn has called a tool
+        self._filler_said = []      # fillers of the active turn (not its reply)
+        self._lost = 0              # replies in a row that said "I don't follow"
+        self._energy_at = 0.0       # monotonic time of an energy barge the VAD hasn't confirmed
+        self._audio_due = 0.0       # monotonic time a reply's first clause went to TTS, until it plays
         self._turn_running = False  # the active turn's worker is still generating
         self._timeline = None       # TurnTimeline of the active turn
         self._timeline_logged = False
@@ -333,6 +476,8 @@ class AgentNode(Node):
         self._wake_time = 0.0       # monotonic time of the last wake event
         self._wake_fresh = False    # the last wake started a new conversation
         self._closed = False        # a closer ended the conversation
+        self._quiet_until = 0.0     # monotonic; until then only the wake word reopens
+        self._signoff = None        # (line, monotonic time to say it from), pending
         self._speaking = False
         self._speak_start = 0.0
         self._speak_end = 0.0
@@ -383,6 +528,8 @@ class AgentNode(Node):
         self._wake_time = now
         self._wake_fresh = fresh
         self._closed = False
+        self._quiet_until = 0.0
+        self._signoff = None
         if fresh:
             preamble = profile = None
             try:
@@ -402,9 +549,14 @@ class AgentNode(Node):
             if self.warm_episode:
                 threading.Thread(target=self._warm_episode_prefix,
                                  args=(episode_prompt,), daemon=True).start()
+            self._lost = 0
+            self.roster.reset()
             self.prefetcher.reset()
             lloyd_tool.reset_session()
+            if self.ambient_enabled:
+                self.ambient.refresh()
             loaded = [n for n, v in (('memory', profile), ('recent', preamble)) if v]
+            self.convlog.open(why, episode_prompt, loaded=loaded)
             self.get_logger().info(
                 f"{why}: new conversation, listening"
                 f"{' (' + ' + '.join(loaded) + ' loaded)' if loaded else ''}.")
@@ -413,6 +565,10 @@ class AgentNode(Node):
         return fresh
 
     def _window_open(self, now=None):
+        if self._closed:
+            # Ended by a closer: shut even while the sign-off (or a timer
+            # announcement) plays, until a wake reopens it.
+            return False
         now = time.monotonic() if now is None else now
         return now < self._listen_until or self._turn_running or self._speaking
 
@@ -422,6 +578,7 @@ class AgentNode(Node):
         now = time.monotonic()
         if msg.is_speaking and not was_speaking:
             self._speak_start = now
+            self._audio_due = 0.0
             if self._timeline is not None:
                 self._timeline.mark('first_audio')
                 self._maybe_log_timeline()
@@ -436,8 +593,10 @@ class AgentNode(Node):
             with self._lock:
                 active = bool(self._episode_turns)
             if active and not self._closed:
+                # A question keeps him listening longer — unless it was "what
+                # do you mean?": then the talk may not be his at all.
                 window = (self.question_window_s
-                          if convo.ends_with_question(self._last_reply)
+                          if convo.ends_with_question(self._last_reply) and not self._lost
                           else self.followup_window_s)
                 self._listen_until = now + window
                 self.get_logger().info(f'Reply done; follow-up window open ({window:.0f}s).')
@@ -446,8 +605,13 @@ class AgentNode(Node):
 
     def on_vad(self, msg):
         if bool(msg.data) != self._vad_speech:
+            now = time.monotonic()
             self._vad_speech = bool(msg.data)
-            self._vad_change = time.monotonic()
+            self._vad_change = now
+            # The speech the energy gate was waiting for.
+            if self._vad_speech and now - self._energy_at <= ENERGY_VAD_S \
+                    and self._barge_allowed(now):
+                self._pause('energy, then speech')
 
     def on_tts_spoken(self, msg):
         if msg.data:
@@ -455,9 +619,17 @@ class AgentNode(Node):
 
     def on_soft_barge(self, msg):
         # The wakeword node's energy gate: a loud mic while Alfie speaks. A
-        # candidate, not a verdict — pause and let the transcript decide.
-        if self._barge_allowed(time.monotonic()):
+        # candidate, not a verdict — pause and let the transcript decide. But
+        # only for speech: 6 of 8 logged energy pauses were noise, each an
+        # audible hiccup in the reply, so the VAD has to agree (now, or within
+        # ENERGY_VAD_S: see on_vad).
+        now = time.monotonic()
+        if not self._barge_allowed(now):
+            return
+        if self._vad_speech:
             self._pause('energy')
+        else:
+            self._energy_at = now
 
     def on_barge_in(self, msg):
         # Hard barge-in: the "stop" word, or the wake word said over speech.
@@ -475,6 +647,8 @@ class AgentNode(Node):
         # and matched nobody; '' when it couldn't tell (short, or ID off).
         self._heard_speaker = msg.speaker or (
             UNKNOWN_VOICE if msg.speaker_score > 0.0 else '')
+        end = msg.speech_end or time.time()
+        self._heard_utt = self.attention.utterance(end - float(msg.duration or 0.0), end)
         tl = TurnTimeline(msg.speech_end or None)
         tl.mark('asr_done')
         if msg.asr_seconds:
@@ -516,15 +690,19 @@ class AgentNode(Node):
         after_wake = convo.split_wake(text)
         if not self._window_open(now):
             if not (self.text_wake and after_wake is not None):
-                self.get_logger().info(f'No wake word; ignoring: {text}',
-                                       throttle_duration_sec=5.0)
-                return
-            self._open_conversation('transcript wake')
-            if not after_wake:
+                engaged, why = self._attention_engaged(text)
+                if not engaged:
+                    self.get_logger().info(f'No wake word ({why}); ignoring: {text}',
+                                           throttle_duration_sec=5.0)
+                    return
+                self._open_conversation(f'attention wake ({why})')
+            else:
+                self._open_conversation('transcript wake')
+            if after_wake is not None and not after_wake:
                 self.get_logger().info('Wake acknowledged; listening for a command.')
                 return
         elif self._wake_fresh and convo.mentions_name_midsentence(text) and \
-                self._wake_during(msg, now):
+                self._wake_during(msg, now) and not convo.is_closer(text):
             # The acoustic wake fired on a *mention* ("did Alfie finish?").
             self.get_logger().info(f'Mention, not an address; ignoring: {text}')
             with self._lock:
@@ -539,23 +717,30 @@ class AgentNode(Node):
             self.get_logger().info('Wake acknowledged; listening for a command.')
             return
         if after_wake is None and (now - self._wake_time) < WAKE_UTTERANCE_SUPPRESS_S \
-                and self._wake_fresh and len(command.split()) <= MAX_WAKE_UTTERANCE_WORDS:
+                and self._wake_fresh and len(command.split()) <= MAX_WAKE_UTTERANCE_WORDS \
+                and not convo.is_closer(command):
             # A short transcript right after a wake that did not match a wake
             # phrase = the (mis-heard) wake phrase itself. Keep listening.
+            # (An end word is not that: "Hey Alfie... never mind.")
             self._listen_until = now + self.followup_window_s
             self.get_logger().info(f'Ignoring wake utterance: {command}')
             return
 
-        busy = self._turn_running or self._speaking
+        # Busy also covers a short reply that is written but not yet audible:
+        # without that, a new utterance in the gap got a second reply spoken
+        # after the first instead of replacing it.
+        busy = self._turn_running or self._speaking or \
+            0.0 < now - self._audio_due < AUDIO_DUE_S
 
         # 4. Conversation words.
-        if convo.is_closer(command) or (busy and convo.is_stopper(command)):
-            self.get_logger().info(f'Closer: {command}')
+        closer = convo.closer_kind(command, after_question=self._last_asked(busy))
+        if closer or (busy and convo.is_stopper(command)):
+            self.get_logger().info(f'Closer ({closer or "stopper"}): {command}')
             if busy:
                 self.tts_stop_pub.publish(Empty())
                 self._cancel_active('closer')
-            if convo.is_closer(command):
-                self._close_conversation()
+            if closer:
+                self._close_conversation(closer, stopped=busy)
             return
         if convo.is_backchannel(command, after_question=self._last_asked(busy)):
             self.get_logger().info(f'Backchannel, not a turn: {command}')
@@ -563,23 +748,69 @@ class AgentNode(Node):
                 self._listen_until = max(self._listen_until, now + self.followup_window_s)
             return
 
-        # 5. A new request supersedes the running turn, speaking or silent.
+        # 5. A new request supersedes the running turn, speaking or silent —
+        #    or continues it, if none of its reply has been heard yet.
         if busy:
-            self.get_logger().info('New request interrupts the running turn.')
+            earlier = self._unheard_request(end - float(msg.duration or 0.0))
+            self.get_logger().info(
+                'The speaker went on; answering both utterances as one.' if earlier
+                else 'New request interrupts the running turn.')
             self.tts_stop_pub.publish(Empty())
-            self._cancel_active('new request')
+            self._cancel_active('continued' if earlier else 'new request',
+                                merged=bool(earlier))
+            if earlier:
+                command = f'{earlier} {command}'
+        self._active_end = end
         self._start_turn(command, tl)
 
-    def _close_conversation(self):
-        """A closer: shut the window and keep it shut when the reply's audio
-        stops (the stop's `speaking` edge must not reopen it)."""
+    def _unheard_request(self, start):
+        """The active turn's request, if this utterance (begun at wall-clock
+        ``start``) continues it: it began within `merge_gap_s` of that one's
+        end, no tool has run for it, and the listener has heard none of the
+        reply (fillers aside). The turn model split one thought in two; ''
+        otherwise."""
+        if not self._active_turn or not self._active_text or self.merge_gap_s <= 0:
+            return ''
+        if self._active_tools:
+            return ''   # a tool has run for it: asking again would do it twice
+        if any(h not in self._filler_said for h in self._heard):
+            return ''
+        if start - self._active_end > self.merge_gap_s:
+            return ''
+        return self._active_text
+
+    def _close_conversation(self, kind='', stopped=False):
+        """A closer of ``kind`` (conversation.closer_kind): shut the window and
+        keep it shut — when the reply's audio stops (the stop's `speaking`
+        edge must not reopen it), and against everything but the wake word for
+        `closed_quiet_s`. ``stopped``: a reply was just cut off for it.
+
+        The ring flashes and the eyes blink; a polite closer also gets a
+        spoken sign-off (from _on_tick, once the stop has settled).
+        """
+        now = time.monotonic()
         self._listen_until = 0.0
         self._closed = True
+        self._quiet_until = now + self.closed_quiet_s
+        self._greet = None
+        d = String()
+        d.data = CLOSED_DETECTION
+        self.detection_pub.publish(d)
+        line = convo.sign_off(kind) if self.closer_ack else ''
+        self._signoff = (
+            (line, now + (SIGNOFF_AFTER_STOP_S if stopped else 0.0)) if line else None)
+        self.convlog.event('closed', kind=kind, stopped=stopped)
+        self.get_logger().info(
+            f'Conversation ended ({kind}); wake word only for '
+            f'{self.closed_quiet_s:.0f}s.')
 
     # --- barge-in ---
 
     def _barge_allowed(self, now):
+        # Not once the conversation is closed: talk over a sign-off or a timer
+        # announcement is not for Alfie (the wake and stop words still cut in).
         return (self.barge_mode == 'pause' and self._speaking and not self._paused
+                and not self._closed
                 and now - self._speak_start >= self.barge_warmup_s)
 
     def _pause(self, why):
@@ -609,18 +840,21 @@ class AgentNode(Node):
         command = text if command is None else command
         if not command:
             return self._resume('bare wake')
-        if convo.is_backchannel(command, after_question=self._last_asked(True)):
+        asked = self._last_asked(True)
+        closer = convo.closer_kind(command, after_question=asked)
+        if not closer and convo.is_backchannel(command, after_question=asked):
             return self._resume(f'backchannel: {command!r}')
         self._paused = False
         self.tts_stop_pub.publish(Empty())
-        if convo.is_closer(command) or convo.is_stopper(command):
-            self.get_logger().info(f'Barge-in stop: {command}')
+        if closer or convo.is_stopper(command):
+            self.get_logger().info(f'Barge-in stop ({closer or "stopper"}): {command}')
             self._cancel_active('stopped')
-            if convo.is_closer(command):
-                self._close_conversation()
+            if closer:
+                self._close_conversation(closer, stopped=True)
             return
         self.get_logger().info(f'Barge-in committed: {command}')
         self._cancel_active('barge-in')
+        self._active_end = time.time()
         self._start_turn(command, tl)
 
     def _is_echo(self, text, now):
@@ -643,6 +877,12 @@ class AgentNode(Node):
 
     def _on_tick(self):
         now = time.monotonic()
+        is_open = self._window_open(now)
+        if is_open != self._open_sent or now - self._open_sent_t >= OPEN_HEARTBEAT_S:
+            m = Bool()
+            m.data = is_open
+            self.open_pub.publish(m)
+            self._open_sent, self._open_sent_t = is_open, now
         # Sustained speech over Alfie -> pause and decide.
         if self._vad_speech and self._barge_allowed(now) and \
                 now - self._vad_change >= self.barge_min_speech_s:
@@ -654,6 +894,13 @@ class AgentNode(Node):
                 self._resume('no words')
             elif now - self._pause_time >= self.max_pause_s:
                 self._resume('pause cap')
+        if self._greet is not None:
+            self._maybe_greet(now)
+        # The sign-off after a closer; the window stays shut behind it.
+        if self._signoff is not None and now >= self._signoff[1] and not (
+                self._turn_running or self._speaking or self._paused):
+            line, self._signoff = self._signoff[0], None
+            self._speak_announcement(line, listen=False)
         # Announcements (timers, task timeouts) wait for Alfie to be idle.
         if self._announcements and not (self._turn_running or self._speaking
                                         or self._paused):
@@ -678,31 +925,52 @@ class AgentNode(Node):
             self._turn += 1
             my_turn = self._turn
             note, self._interrupt_note = self._interrupt_note, None
+        # Who said it: decided here, once per turn, and remembered so the next
+        # turn can tell when the speaker has changed.
+        who = self.roster.hear(self._heard_speaker, self._heard_utt, now,
+                               in_view=self._in_view()[0])
+        self.roster.record(who, now)
+        self.get_logger().info(f'Speaker: {who.describe()}')
         self._active_turn = my_turn
         self._active_text = command
+        self._active_who = who
         self._turn_running = True
         self._said_any = False
         self._in_tools = False
         self._fillers = 0
+        self._filler_said = []
+        self._active_recorded = False
+        self._active_tools = False
         self._heard = []
         self._reply_said = []
         self._timeline = tl
         self._timeline_logged = False
         tl.mark('turn_start')
         threading.Thread(target=self._run_turn,
-                         args=(command, my_turn, note, tl, self._heard_speaker),
+                         args=(command, my_turn, note, tl, who),
                          daemon=True).start()
 
-    def _cancel_active(self, why):
-        """Invalidate the active turn; remember what the listener heard."""
+    def _cancel_active(self, why, merged=False):
+        """Invalidate the active turn; remember what the listener heard.
+
+        ``merged``: its request is being joined to the utterance that
+        followed (_unheard_request), so nothing of it is kept: no interrupt
+        note, and its unheard reply comes back out of the history.
+        """
         with self._lock:
             self._turn += 1
-        turn_id, text = self._active_turn, self._active_text
+        turn_id, text, who = self._active_turn, self._active_text, self._active_who
         if not turn_id:
             self.publish_generating(False)
             return
         heard = ' '.join(self._heard).strip()
-        if self._said_any or self._turn_running:
+        if merged:
+            with self._lock:
+                t = self._episode_turns
+                if self._active_recorded and len(t) >= 2 and t[-2]['content'] == text:
+                    del t[-2:]
+                    self._last_reply = ''
+        elif self._said_any or self._turn_running:
             if heard:
                 self._interrupt_note = (
                     'The listener interrupted your previous spoken reply. They heard '
@@ -719,20 +987,23 @@ class AgentNode(Node):
             # Nothing heard -> no pair (turns must stay user/assistant pairs).
             if heard:
                 with self._lock:
-                    self._episode_turns.append({"role": "user", "content": text})
+                    self._episode_turns.append(user_turn(text, who))
                     self._episode_turns.append(
                         {"role": "assistant", "content": heard + '—'})
-                    self._episode_model_groups.append([
-                        {"role": "user", "content": text},
-                        {"role": "assistant", "content": heard + '—'}])
+                    self._episode_model_groups.append(
+                        render_history([user_turn(text, who)])
+                        + [{"role": "assistant", "content": heard + '—'}])
         self.get_logger().info(f'Turn {turn_id} cancelled ({why}); heard: {heard!r}')
+        self.convlog.event('cancel', turn=turn_id, why=why, heard=heard, merged=merged)
+        self._audio_due = 0.0
         self._active_turn = 0
         self._turn_running = False
         self._timeline = None
         self.publish_generating(False)
 
-    def _say(self, clause, turn_id, filler=False):
-        """Publish one clause of ``turn_id``'s reply to TTS."""
+    def _say(self, clause, turn_id, filler=False, style=''):
+        """Publish one clause of ``turn_id``'s reply to TTS, in ``style`` (the
+        reply's <style:...>, '' = the normal voice)."""
         if not clause or not self._is_current(turn_id):
             return
         if self._timeline is not None and self._active_turn == turn_id:
@@ -745,23 +1016,30 @@ class AgentNode(Node):
         out.volume = SPEAK_VOLUME
         out.turn_id = turn_id
         out.more_follows = True
+        out.style = style
         self.speech_pub.publish(out)
         now = time.monotonic()
+        if not self._said_any:
+            self._audio_due = now
         self._said_any = True
         self._last_said = now
         if filler:
             self._fillers += 1
-        self._reply_said.append(clause)
+            self._filler_said.append(strip_voice_tags(clause))
+        self._reply_said.append(strip_voice_tags(clause))
 
     def _announce(self, text):
         """Queue something to say unprompted (any thread); spoken from _on_tick."""
         self._announcements.append(text)
 
-    def _speak_announcement(self, text):
+    def _speak_announcement(self, text, listen=True):
+        """Say ``text`` unprompted. ``listen``: leave a follow-up window open
+        behind it, as after a reply (not while a closer's quiet period runs)."""
         with self._lock:
             self._turn += 1
             turn_id = self._turn
         self.get_logger().info(f'Announce: {text}')
+        self.convlog.event('say', turn=turn_id, text=text)
         out = SpeechRequest()
         out.text = text
         out.volume = SPEAK_VOLUME
@@ -770,9 +1048,13 @@ class AgentNode(Node):
         self.speech_pub.publish(out)
         self._end_reply(turn_id)
         self._last_reply = text
-        # Leave a follow-up window open, as after a reply.
-        self._listen_until = max(self._listen_until,
-                                 time.monotonic() + self.followup_window_s)
+        # His own line leaking past the AEC is echo, like a reply's.
+        self._reply_said = [strip_voice_tags(text)]
+        now = time.monotonic()
+        if not listen or now < self._quiet_until:
+            return
+        self._closed = False
+        self._listen_until = max(self._listen_until, now + self.followup_window_s)
 
     def _end_reply(self, turn_id):
         out = SpeechRequest()
@@ -782,22 +1064,26 @@ class AgentNode(Node):
         out.more_follows = False
         self.speech_pub.publish(out)
 
-    def _run_turn(self, text, my_turn, note, tl, speaker=''):
+    def _run_turn(self, text, my_turn, note, tl, who):
         self.publish_generating(True)
         with self._lock:
             if self.faithful_history:
                 history = [m for g in self._episode_model_groups for m in g]
             else:
-                history = list(self._episode_turns)
+                history = render_history(self._episode_turns)
             system_prompt = self._episode_system_prompt
-        trace = {}
+        transcript = {}
         # The interruption note and the prefetched <context> block ride in the
         # model's copy of the user message only (the prompt's tail, so the
         # cached prefix is untouched); history keeps exactly what was said.
-        context = ''
+        context, st = '', None
+        seen, unknown = self._in_view()
+        pets, pets_unknown = self._pets_in_view()
         if self.prefetch_enabled:
             try:
-                context, st = self.prefetcher.build(text, speaker=speaker)
+                # First-person questions are answered from the speaker's facts
+                # (nobody's, when the speaker may be someone else).
+                context, st = self.prefetcher.build(text, speaker=who.facts_for)
                 if not st.get('skipped') or st['skills']:
                     late = f", late={','.join(st['late'])}" if st['late'] else ''
                     self.get_logger().info(
@@ -809,23 +1095,42 @@ class AgentNode(Node):
                 self.get_logger().warn(f'prefetch failed: {e}')
         tl.mark('prefetch')
         model_text = f'({note})\n\n{text}' if note else text
-        if speaker == UNKNOWN_VOICE:
-            model_text = ("(Voice not recognized: don't assume who is speaking.)\n"
-                          + model_text)
-        elif speaker:
-            # A recognized voice (alfie_asr speaker ID).
-            model_text = f'(Speaking: {speaker})\n{model_text}'
-            with self._lock:
-                self._episode_speakers.add(speaker)
+        if who.line:
+            # Who is speaking now, and whether that changed (participants.py).
+            model_text = f'{who.line}\n{model_text}'
+        seeing = self._seeing_line(self._placed(seen, unknown), unknown,
+                                   pets, pets_unknown)
+        if seeing:
+            model_text = f'{seeing}\n{model_text}'
+        around = self.ambient.line() if self.ambient_enabled else ''
+        if around:
+            model_text = f'{around}\n{model_text}'
         if context:
             model_text = f'{context}\n\n{model_text}'
+        self.convlog.event('turn', turn=my_turn, heard=text,
+                           speaker=dataclasses.asdict(who), message=model_text,
+                           history=history, prefetch=st)
         clauses = ClauseStream()
         spoken = []
+        style = ['']   # set by a <style:...> marker, kept for the rest of the reply
+        struck = ['']      # a second "I don't follow" in a row: unsaid, and he leaves
 
         def say_all(cs):
             for c in cs:
+                if struck[0]:
+                    return
+                st, c = take_style(c)
+                if st is not None:
+                    style[0] = st
+                if not c:
+                    continue
+                if not spoken and self.lost_limit > 0 and \
+                        self._lost >= self.lost_limit - 1 and \
+                        convo.is_lost_reply(strip_voice_tags(c)):
+                    struck[0] = c
+                    return
                 spoken.append(c)
-                self._say(c, my_turn)
+                self._say(c, my_turn, style=style[0])
 
         def on_text(t):
             self._in_tools = False
@@ -834,6 +1139,8 @@ class AgentNode(Node):
         def on_tool(name):
             # Whatever the model said before the call is heard before it runs.
             say_all(clauses.flush())
+            if self._active_turn == my_turn:
+                self._active_tools = True
             if not self._said_any:
                 self._say(convo.TOOL_FILLERS.get(name, convo.GENERIC_FILLER),
                           my_turn, filler=True)
@@ -846,7 +1153,7 @@ class AgentNode(Node):
                 system_prompt=system_prompt,
                 llm=self.llm,
                 call_tool=tools.call_tool,
-                is_current=lambda: self._is_current(my_turn),
+                is_current=lambda: self._is_current(my_turn) and not struck[0],
                 logger=self.get_logger().info,
                 max_tool_iters=self.max_tool_iters,
                 on_text=on_text,
@@ -854,41 +1161,70 @@ class AgentNode(Node):
                 on_first_delta=lambda: tl.mark('first_delta'),
                 taint_tools=tools.TAINTING_TOOLS,
                 motion_tools=tools.MOTION_TOOLS,
-                trace=trace,
+                tools=self._tool_specs,
+                trace=lambda ev, **f: self.convlog.event(ev, turn=my_turn, **f),
+                transcript=transcript,
             )
             if reply is not None:
                 say_all(clauses.flush())
         except Exception as e:
             self.get_logger().error(f'Turn failed: {e}')
+            self.convlog.event('error', turn=my_turn, error=str(e))
         finally:
             # Always close the reply so TTS drops `speaking` after the last clause.
             self._end_reply(my_turn)
 
         if not self._is_current(my_turn):
+            self.convlog.event('reply', turn=my_turn, superseded=True,
+                               spoken=spoken, reply=reply)
             return  # superseded by a newer turn or a barge-in
+        self.convlog.event('reply', turn=my_turn, spoken=spoken, reply=reply,
+                           unsaid=struck[0] or None, timeline=tl.marks)
 
         tl.mark('done')
         self._turn_running = False
         self._in_tools = False
         self.publish_generating(False)
-        said = ' '.join(spoken).strip() or (reply or '').strip()
+        if struck[0]:
+            self._leave_lost(f'unsaid: {struck[0]!r}')
+            self._maybe_log_timeline(final=True)
+            return
+        if self.ambient_enabled:
+            self.ambient.refresh()   # fresh for the next turn; rate-limited
+        raw = ' '.join(spoken).strip() or (reply or '').strip()
+        # History holds what was heard: the model copies its own past turns, and
+        # tags left there multiply.
+        said = strip_voice_tags(take_style(raw)[1])
         if said:
             self._last_reply = said
             with self._lock:
-                self._episode_turns.append({"role": "user", "content": text})
+                self._episode_turns.append(user_turn(text, who))
                 self._episode_turns.append({"role": "assistant", "content": said})
                 # Bound active depth by tokens, not a fixed pair count.
                 self._episode_turns = harness.budget_trim(
                     self._episode_turns, self.active_token_budget)
-                if trace.get("messages") and not trace.get("tainted"):
-                    group = trace["messages"]
+                if transcript.get("messages") and not transcript.get("tainted"):
+                    group = transcript["messages"]
                 else:
                     group = [{"role": "user", "content": model_text},
                              {"role": "assistant", "content": said}]
                 self._episode_model_groups = harness.budget_trim_groups(
                     self._episode_model_groups + [group], self.active_token_budget)
-            self.get_logger().info(f'Reply: {said}')
+            self._active_recorded = True
+            self.get_logger().info(f'Reply: {raw}')
+            self._lost = self._lost + 1 if convo.is_lost_reply(said) else 0
+            if 0 < self.lost_limit <= self._lost:
+                # Not caught at its first clause, so it is being said; no more.
+                self._leave_lost('after this reply')
         self._maybe_log_timeline(final=not self._said_any)
+
+    def _leave_lost(self, how):
+        """Alfie could not follow `lost_limit` replies in a row: the talk is
+        not his. Close as an end word would, silently."""
+        self.get_logger().info(
+            f'Lost {self.lost_limit} replies in a row; leaving the conversation ({how}).')
+        self._lost = 0
+        self._close_conversation('lost')
 
         # No re-warm needed: the base system prompt is pinned once at startup and
         # stays resident, so the next turn forks from it directly (the pin is never
@@ -957,25 +1293,194 @@ class AgentNode(Node):
             ],
         }
 
-    def _enroll_voice(self, name, forget=False):
-        """Learn or forget a voice via the ASR node, for tools/voice.py.
+    def _call_service(self, cli, req, what, timeout=5.0):
+        """Call a ROS service from a tool worker thread (see _nanoowl_detect).
 
-        Runs on a tool worker thread (see _nanoowl_detect): call_async + wait.
+        Returns the response, or an ``{"error"}`` dict naming ``what``.
         """
-        if not self.enroll_cli.wait_for_service(timeout_sec=0.5):
-            return {"error": "voice recognition isn't running."}
-        req = EnrollSpeaker.Request()
-        req.name = name
-        req.forget = bool(forget)
+        if not cli.wait_for_service(timeout_sec=0.5):
+            return {"error": f"{what} isn't running."}
         done = threading.Event()
-        future = self.enroll_cli.call_async(req)
+        future = cli.call_async(req)
         future.add_done_callback(lambda _f: done.set())
-        if not done.wait(timeout=5.0):
-            return {"error": "voice recognition timed out."}
+        if not done.wait(timeout=timeout):
+            return {"error": f"{what} timed out."}
         resp = future.result()
         if resp is None:
-            return {"error": "voice recognition call failed."}
-        return {"ok": resp.ok, "result": resp.message}
+            return {"error": f"{what} call failed."}
+        return resp
+
+    def _people_backend(self):
+        """Service calls behind tools/people.py (voices: alfie_asr; faces: alfie_face)."""
+        def result(resp):
+            return resp if isinstance(resp, dict) else {"ok": resp.ok, "result": resp.message}
+
+        def enroll(cli, srv, what, timeout):
+            def call(name, forget=False):
+                req = srv.Request()
+                req.name = name
+                req.forget = bool(forget)
+                return result(self._call_service(cli, req, what, timeout))
+            return call
+
+        def rename(cli, what):
+            def call(old, new):
+                req = RenamePerson.Request()
+                req.old_name, req.new_name = old, new
+                return result(self._call_service(cli, req, what))
+            return call
+
+        def listing(cli, what):
+            def call():
+                resp = self._call_service(cli, Trigger.Request(), what)
+                if isinstance(resp, dict):
+                    return resp
+                try:
+                    return json.loads(resp.message or '{}')
+                except ValueError:
+                    return {"error": f"{what} sent a bad list."}
+            return call
+
+        voice, face, pet = 'voice recognition', 'face recognition', 'pet recognition'
+        return {
+            "enroll_voice": enroll(self.enroll_cli, EnrollSpeaker, voice, 5.0),
+            # The face node waits up to ~4 s for a clear view.
+            "enroll_face": enroll(self.face_enroll_cli, EnrollFace, face, 8.0),
+            "rename_voice": rename(self.voice_rename_cli, voice),
+            "rename_face": rename(self.face_rename_cli, face),
+            "list_voices": listing(self.voice_list_cli, voice),
+            "list_faces": listing(self.face_list_cli, face),
+            # pet_node detects faster while enrolling and waits up to ~8 s.
+            "enroll_pet": enroll(self.pet_enroll_cli, EnrollFace, pet, 12.0),
+            "rename_pet": rename(self.pet_rename_cli, pet),
+            "list_pets": listing(self.pet_list_cli, pet),
+        }
+
+    # --- faces ---
+
+    def _on_bearing(self, msg):
+        self.attention.add_bearing(time.time(), msg.data)
+
+    def _attention_engaged(self, text):
+        """(engaged, why): was this no-wake-word utterance said to Alfie?"""
+        if self.attention_wake == 'off':
+            return False, 'attention wake off'
+        if time.monotonic() < self._quiet_until:
+            return False, 'conversation was ended'
+        if self._heard_utt is None:
+            return False, 'no attention data'
+        if len(text.split()) < self.attention_min_words:
+            return False, 'too short'
+        if convo.is_backchannel(text, after_question=False) or convo.is_closer(text):
+            return False, 'backchannel'
+        voice = '' if self._heard_speaker == UNKNOWN_VOICE else self._heard_speaker
+        return self.attention.engagement(self._heard_utt, voice, mode=self.attention_wake)
+
+    def _on_faces(self, msg):
+        self.attention.add_faces(time.time(), [
+            FaceObs(f.track_id, f.name, (f.x0 + f.x1) / 2.0, f.x1 - f.x0, f.facing)
+            for f in msg.faces])
+        now = time.monotonic()
+        unknown = 0
+        for f in msg.faces:
+            if f.name:
+                self._faces_seen[f.name] = (now, (f.x0 + f.x1) / 2.0)
+            else:
+                unknown += 1
+        self._faces_unknown = unknown
+        self._faces_t = now
+
+    def _in_view(self):
+        """Known names in view within the window, and unnamed faces now."""
+        now = time.monotonic()
+        w = self.face_seen_window_s
+        names = sorted(n for n, (t, _) in list(self._faces_seen.items())
+                       if now - t <= w)
+        unknown = self._faces_unknown if now - self._faces_t <= w else 0
+        return names, unknown
+
+    def _placed(self, names, unknown=0):
+        """``names`` with where each is ('Alan ahead'), when there is more
+        than one face to tell apart."""
+        if len(names) + unknown < 2:
+            return list(names)
+        seen = dict(self._faces_seen)
+        return [f'{n} {where_in_view(seen[n][1])}' if n in seen else n
+                for n in names]
+
+    def _on_pets(self, msg):
+        now = time.monotonic()
+        unknown = {}
+        for p in msg.pets:
+            if p.name:
+                self._pets_seen[p.name] = (now, p.species or 'pet')
+            else:
+                sp = p.species or 'animal'
+                unknown[sp] = unknown.get(sp, 0) + 1
+        self._pets_unknown = unknown
+        self._pets_t = now
+
+    def _pets_in_view(self):
+        """[(name, species)] of known pets in view, and {species: n} unnamed."""
+        now = time.monotonic()
+        # pet_node detects about once a second: a wider window than faces.
+        w = max(self.face_seen_window_s, 4.0)
+        named = sorted((n, sp) for n, (t, sp) in list(self._pets_seen.items())
+                       if now - t <= w)
+        unknown = self._pets_unknown if now - self._pets_t <= w else {}
+        return named, dict(unknown)
+
+    @staticmethod
+    def _seeing_line(names, unknown, pets=(), pets_unknown=None):
+        parts = list(names)
+        if unknown:
+            parts.append(f'{unknown} face{"s" if unknown > 1 else ""} you haven\'t '
+                         'recognized')
+        parts += [f'{n} (the {sp})' for n, sp in pets]
+        for sp, n in sorted((pets_unknown or {}).items()):
+            parts.append(f'a {sp} you don\'t know' if n == 1
+                         else f'{n} {sp}s you don\'t know')
+        if not parts:
+            return ''
+        if len(parts) == 1:
+            return f'(Seeing: {parts[0]}.)'
+        return f'(Seeing: {", ".join(parts[:-1])}, and {parts[-1]}.)'
+
+    def _on_arrived(self, msg):
+        name = (msg.data or '').strip()
+        if name and self.greet_enabled:
+            self._greet = (name, time.monotonic(), False)
+
+    def _on_pet_arrived(self, msg):
+        name = (msg.data or '').strip()
+        # A person's greeting waiting to be said wins over a pet's.
+        if name and self.greet_enabled and (self._greet is None or self._greet[2]):
+            self._greet = (name, time.monotonic(), True)
+
+    def _maybe_greet(self, now):
+        """Greet a known face that just arrived, once Alfie is free (from _on_tick).
+
+        Only while nothing else is going on: not mid-reply or mid-turn, nobody
+        talking, no task or GR00T run, no e-stop. A greeting that can't be said
+        within GREET_STALE_S is dropped rather than said late.
+        """
+        name, t, is_pet = self._greet
+        if now - t > GREET_STALE_S:
+            self.get_logger().info(f'Greeting for {name} dropped (busy)')
+            self._greet = None
+            return
+        if now < self._quiet_until:
+            # Sent away a moment ago: a hello would open the window again.
+            self.get_logger().info(f'Greeting for {name} dropped (conversation was ended)')
+            self._greet = None
+            return
+        if (not self._llm_ready or self._turn_running or self._speaking or self._paused
+                or self._vad_speech or self._announcements or self._estopped
+                or self.body.task_running() or self.body.groot_active()):
+            return
+        self._greet = None
+        self._speak_announcement(convo.pet_greeting(name) if is_pet
+                                 else convo.greeting(name))
 
     def _on_estop_state(self, msg):
         engaged = bool(msg.data)
@@ -1021,30 +1526,33 @@ class AgentNode(Node):
         Fires when the follow-up window has lapsed with un-compacted turns: hands
         the episode off for background summarization and resets active context.
         """
-        if not self.compaction_enabled:
-            return
+        self.convlog.maybe_purge()
         now = time.monotonic()
         with self._lock:
             if self._window_open(now):
                 return                      # window still open / turn running
-            if not self._episode_turns:
-                return                      # nothing to compact
+            if not self._episode_turns or not self.compaction_enabled:
+                # Nothing to compact: the conversation (if any) is over.
+                if not self._episode_turns and not (self._generating or self._speaking):
+                    self.convlog.close('idle')
+                return
             if self._compacting or self._generating or self._speaking:
                 return                      # a turn/TTS/compaction is in flight
             turns = self._episode_turns
-            speakers = sorted(self._episode_speakers)
+            speakers = self.roster.names()
             self._episode_turns = []        # hard reset of active context
             self._episode_model_groups = []
-            self._episode_speakers = set()
+            self.roster.reset()
             self._episode_system_prompt = self.system_prompt
             self._interrupt_note = None
             self._compacting = True
         self.get_logger().info(
             f'Episode idle; compacting {len(turns) // 2} turn(s) into memory.')
-        threading.Thread(target=self._compact, args=(turns, speakers),
+        logged = self.convlog.close('idle')
+        threading.Thread(target=self._compact, args=(turns, speakers, logged),
                          daemon=True).start()
 
-    def _compact(self, turns, speakers=()):
+    def _compact(self, turns, speakers=(), logged=None):
         try:
             res = memory.record_episode(
                 turns,
@@ -1054,6 +1562,8 @@ class AgentNode(Node):
             )
             if res:
                 self.get_logger().info(f"Stored memory: {res['summary']}")
+                self.convlog.write_to(logged, 'summary', summary=res['summary'],
+                                      facts=res['facts'])
         except Exception as e:
             self.get_logger().error(f'Compaction failed: {e}')
         finally:

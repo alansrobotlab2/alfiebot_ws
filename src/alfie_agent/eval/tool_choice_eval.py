@@ -61,7 +61,10 @@ CASES = [
     ("What do you see?", "look"),
     ("What's seventeen times twenty three?", "calculate"),
     ("Remember that my sister Maria is allergic to peanuts.", "memory_add"),
-    ("Learn my voice, I'm Alan.", "learn_voice"),
+    ("Learn my voice, I'm Alan.", "learn_person"),
+    ("Remember my face, I'm Sam.", "learn_person"),
+    ("Who do you know?", "who_do_you_know"),
+    ("You've got my name wrong, it's Alan, not new voice.", "rename_person"),
     ("Tell me a joke.", None),
     ("What's the capital of France?", None),
     ("Good morning!", None),
@@ -90,7 +93,10 @@ FAKE = {
     "look": {"seeing": True, "summary": "a cup (ahead of you, close)"},
     "calculate": {"result": 391},
     "memory_add": {"success": True},
-    "learn_voice": {"ok": True, "result": "learned Alan's voice"},
+    "learn_person": {"voice": {"ok": True, "result": "learned Alan's voice"}},
+    "who_do_you_know": {"people": [{"name": "Alan", "voice": True, "face": True}]},
+    "rename_person": {"voice": {"ok": True, "result": "renamed the voice called new voice to Alan"},
+                      "face": {"ok": True, "result": "renamed the face called new voice to Alan"}},
 }
 
 
@@ -102,7 +108,7 @@ def main():
     specs = tools.list_tools()
     system = prompt_builder.build_system_prompt(
         prompt_builder.load_soul(None), specs)
-    llm = LLMClient(args.llm, "dist/qwen3_6-35B-A3B-q4f16_1_fused",
+    llm = LLMClient(args.llm, "dist/qwen4-35B-A3B-q4f16_1-dt",
                     timeout=(5, 60), temperature=0.0, max_tokens=200)
     prefetcher = Prefetcher(skills=SkillRegistry())
     passed = 0
@@ -118,7 +124,7 @@ def main():
         model_text = f"{context}\n\n{text}" if context else text
         reply = harness.run_turn(model_text, [], system_prompt=system, llm=llm,
                                  call_tool=call_tool, is_current=lambda: True,
-                                 max_tool_iters=2)
+                                 max_tool_iters=2, tools=specs)
         got = calls[0] if calls else None
         ok = got in want if isinstance(want, tuple) else got == want
         passed += ok

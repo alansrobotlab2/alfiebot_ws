@@ -2,7 +2,7 @@
 
 The conversation **brain** for Alfie. It bridges ASR and TTS: it takes a
 transcript (`asrresult`), runs an agentic turn against the local MLC-LLM server
-(Qwen3.6 35B-A3B) — which can call **tools** such as reading, writing, and
+(Qwen4 35B-A3B) — which can call **tools** such as reading, writing, and
 searching notes in a shared Obsidian vault — and publishes the spoken reply as
 `speechrequest`s, clause by clause while the model is still writing. Ported
 (minimal slice) from the [lloyd](https://github.com/alansrobotlab2/lloyd) agent;
@@ -30,8 +30,13 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
   wake, mention and echo detection, tool fillers.
 - **`timeline.py`** — the per-turn `[latency]` line.
 - **`harness.py`** — the tool-calling loop. MLC-LLM can't do native OpenAI
-  tool-calling, so tools are described in the system prompt and Qwen emits
-  `<tool_call>{...}</tool_call>` blocks that the harness parses and dispatches.
+  tool-calling, so tools are declared in the system prompt in Qwen4's native
+  layout (JSON schemas inside `<tools>`). Qwen4 emits
+  `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`
+  blocks (string parameters raw, others JSON; the Qwen3 JSON form is still
+  parsed), and each result goes back as a `tool`-role message. Measured
+  2026-12-04 with `eval/tool_choice_eval.py`: 39/40 against a pinned server,
+  vs 26/40 with the old Qwen3 JSON prompt.
 - **`llm_client.py`** — streaming client for the MLC-LLM OpenAI-compatible server.
 - **`prompt_builder.py`** — assembles the system prompt: anti-compliance directive
   + SOUL personality + tool protocol. Loads `SOUL.md` from the vault
@@ -63,7 +68,8 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
   - `web.py` — `web_search` (DuckDuckGo via `ddgs`) and `web_fetch`
     (trafilatura), voice-sized (see [Web and lloyd](#web-and-lloyd)).
   - `lloyd.py` — `ask_lloyd`: relay a request to lloyd's agent API.
-  - `voice.py` — `learn_voice`: enroll or forget a voice (see [Speaker ID](#speaker-id)).
+  - `people.py` — `learn_person` (voice, face or both; or forget), `who_do_you_know`,
+    `rename_person` (both stores at once); see [People](#people).
 
 ### ROS interface
 
@@ -72,7 +78,7 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 | in | `asrresult` | `alfie_msgs/ASRResult` |
 | in | `wake` | `std_msgs/String` (RELIABLE) |
 | in | `barge_in` | `std_msgs/Empty` — hard stop (stop word / wake over speech) |
-| in | `barge_in/soft` | `std_msgs/Empty` — energy-gate candidate: pause, then decide |
+| in | `barge_in/soft` | `std_msgs/Empty` — energy-gate candidate: pause (once the VAD agrees it is speech), then decide |
 | in | `vad/speech` | `std_msgs/Bool` — ASR node's VAD edges (sustained-speech barge-in) |
 | in | `speaking` | `alfie_msgs/Speaking` |
 | in | `tts/spoken` | `std_msgs/String` — clauses TTS finished playing (what was heard) |
@@ -81,6 +87,8 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 | out | `tts/pause` | `std_msgs/Bool` — true pauses, false resumes |
 | out | `tts/stop` | `std_msgs/Empty` — stop and drop queued clauses |
 | out | `generating` | `std_msgs/Bool` |
+| out | `conversation/open` | `std_msgs/Bool` (latched, repeated every second) — speech is taken without the wake word; the ring shows it |
+| out | `wakeword/detection` | `std_msgs/String` — `closed` when a conversation ends on an end word or by leaving (red flash, eye blink) |
 | in | `low/headstate` | `alfie_msgs/HeadState` — head pose for `turn_head` / `gesture` |
 | in | `robotlowstate` | `alfie_msgs/RobotLowState` — servos and back, for `robot_status` |
 | in | `low/jetsonstate` | `alfie_msgs/JetsonState` — temperatures, power, wifi |
@@ -88,13 +96,17 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 | out | `groot_client/task_description` | `std_msgs/String` — task for the GR00T policy |
 | out | `groot_client/activate` | `std_msgs/Bool` — start / stop the policy |
 | in | `groot_client/status` | `std_msgs/String` — GR00T client state (1 Hz) |
+| in | `faces` / `faces/arrived` | `alfie_msgs/Faces` / `std_msgs/String` — alfie_face: who is in view, arrivals to greet |
+| in | `pets` / `pets/arrived` | `alfie_msgs/Pets` / `std_msgs/String` — alfie_face pet_node |
+| in | `speaker_bearing` | `std_msgs/Float32` — idle_behavior: head-relative speech bearing (rad, CCW+) |
+| in | `room` | `std_msgs/String` (latched) — alfie_room: last identified room |
 
 ### ROS parameters (declared with defaults)
 
 | Param | Default | Notes |
 |---|---|---|
 | `llm_base_url` | `http://localhost:8000/v1` | MLC-LLM OpenAI API |
-| `model_id` | `dist/qwen3_6-35B-A3B-q4f16_1` | fallback if `/v1/models` fails |
+| `model_id` | `dist/qwen4-35B-A3B-q4f16_1-dt` | fallback if `/v1/models` fails |
 | `vault_root` | `~/obsidian` | shared-with-lloyd Obsidian vault |
 | `qmd_url` | `http://localhost:8181/query` | QMD search daemon |
 | `qmd_skip_rerank` | `true` | skip the cross-encoder reranker (unneeded in agent use; much faster on CPU) |
@@ -118,8 +130,12 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 | `primary_user` | `''` | entity whose facts a first-person question ("what's *my*...") loads when speaker ID can't tell (short utterance, or ID off). e.g. `Alan` |
 | `max_tokens` / `temperature` | `200` / `0.7` | generation |
 | `followup_window_s` | `6.0` | listening window after a wake / after each reply |
-| `question_window_s` | `20.0` | window after a reply that ended with a question |
+| `question_window_s` | `10.0` | window after a reply that ended with a question (not after a "what do you mean?" reply: that gets `followup_window_s`) |
+| `lost_limit` | `2` | replies in a row saying he can't tell what was meant before Alfie leaves the conversation, the last one unspoken (0 = never) |
+| `merge_gap_s` | `3.0` | an utterance starting this soon after the last one, before any of its reply was heard, is answered together with it (0 = off) |
 | `text_wake` | `true` | a transcript that opens with a wake phrase wakes Alfie |
+| `closer_ack` | `true` | say a short sign-off ("You're welcome.", "Bye!") after a polite end word |
+| `closed_quiet_s` | `120.0` | after an end word, only the wake word reopens the conversation for this long (see [Ending a conversation](#ending-a-conversation)) |
 | `barge_mode` | `pause` | `pause` (pause, then decide on the transcript) or `off` |
 | `barge_min_speech_s` | `0.5` | sustained speech needed to pause |
 | `barge_warmup_s` | `2.0` | no speech-triggered pause in the first seconds of a reply |
@@ -128,6 +144,18 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 | `echo_overlap` | `0.6` | word overlap (plus a 3-word run) that marks a transcript as own echo |
 | `filler_after_s` | `2.5` | say "One moment." if nothing has been said by then |
 | `progress_every_s` | `8.0` | progress line during a long tool phase |
+| `attention_wake` | `off` | talk without the wake word when facing Alfie: `off`, `known` (face or voice names someone Alfie knows) or `any` (see [Attention](#attention)). Off since 2026-12-04: both conversations it had opened were talk between other people |
+| `attention_min_words` | `3` | shorter utterances never wake by attention |
+| `attention_facing_min` | `0.6` | how squarely the speaker must face Alfie (alfie_face `facing`) |
+| `attention_min_face_width` | `0.035` | normalized face width, about 1.6 m away |
+| `attention_match_deg` | `20.0` | speech bearing within this of a face picks it as the speaker |
+| `conversation_log_dir` | `~/.alfie_agent/conversations` | per-conversation JSONL record ([Conversation log](#conversation-log)); `''` = off |
+| `conversation_log_days` | `30.0` | conversation log files older than this are deleted |
+| `speaker_carry_s` | `45.0` | a follow-up too short for voice ID, this soon after the last turn and with nobody else about, is taken to be the same person (`participants.py`) |
+| `camera_hfov_deg` | `104.0` | wide-eye field of view, for face bearings |
+| `ambient_enabled` | `true` | `(Around you: ...)` line per turn (see [Ambient context](#ambient-context)) |
+| `ambient_threshold` | `0.2` | NanoOWL score for an ambient object; 0.1 names things that aren't there |
+| `ambient_max_age_s` | `90.0` | older scans are not described |
 
 ## Voice behaviour
 
@@ -144,9 +172,57 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
   request — including one made during a silent tool phase — supersedes the running
   turn, and the next turn is told what the listener actually heard and not to
   resume or repeat the interrupted reply.
+- **One thought, two utterances.** The turn model sometimes commits half a
+  sentence, and the rest arrives as a second utterance while the first is
+  being answered (23% of logged turns were cancelled this way, half of them
+  before anything was heard). If the second starts within `merge_gap_s` of the
+  first, no tool has run and none of the reply has been heard, the two are
+  answered as one request; otherwise it is a new request, as before.
+- **Leaving when lost.** A reply in which Alfie says he can't tell what was
+  meant (`conversation.is_lost_reply`: "Flip what?", "I'm not sure what you
+  mean", "Could you clarify?") is followed by the short window only. A second
+  one in a row is not spoken: he leaves the conversation as if told "never
+  mind" (red flash, wake word only for `closed_quiet_s`). Talk he woke up into
+  by mistake costs one reply, not seven.
+- **No trailing questions.** The spoken rules tell the model to answer and
+  stop, and to ask only when it needs the answer. 64% of logged replies ended
+  with a question, which kept the long window open most of the time.
+- **Ending a conversation.** See [below](#ending-a-conversation).
 - **Latency.** Each turn logs one line, e.g.
   `[latency] eos->audio 1.30s | speech_end -> asr_done +451ms -> turn_start +1ms -> first_delta +479ms -> first_clause +303ms -> first_audio +56ms -> done +550ms | asr 120ms/1.5s (complete, p=0.50)`.
   `eos->audio` is end of speech to the first sound Alfie makes.
+
+## Ending a conversation
+
+While the window is open, an end word closes it (`conversation.closer_kind`).
+The whole utterance must be end words, acknowledgements and the name, so "say
+thank you to Danny" and "stop the music" are still requests.
+
+| Kind | Examples | Alfie says |
+|---|---|---|
+| thanks | "thanks", "thank you", "okay cool, thanks Alfie" | "You're welcome." / "Anytime." / "No problem." |
+| bye | "goodbye", "bye", "see you later" | "Bye!" / "See you later." / "Talk to you later." |
+| night | "good night" | "Good night." / "Night!" |
+| done | "that's all", "that's it", "I'm good", "no thanks", "go to sleep" | "Okay." / "Alright." |
+| quiet | "stop", "be quiet", "never mind" | nothing |
+| dismiss | "not you", "go away", "ignore that"; anywhere in a sentence: "I wasn't talking to you", "nobody asked you", "mind your own business" | nothing |
+
+What an end word does:
+
+- Stops the reply or the turn in progress, if there is one.
+- Shuts the window at once. Speech during the sign-off is not heard as a turn.
+- Starts a quiet period (`closed_quiet_s`, 120 s) in which only the wake word
+  (spoken, or opening a transcript) starts a new conversation: no attention
+  wake, no arrival greeting, and a timer announcement leaves no follow-up
+  window behind it.
+- Flashes the ring red and blinks the eyes (`wakeword/detection` = `closed`).
+- Ends the episode, so it is compacted into memory as usual.
+
+After Alfie asked something, thanks behind an answer is the answer ("Want me
+to save it?" "Yes, thank you" is a turn); a bare "thank you" still closes.
+Alfie's own "thanks" or "bye" leaking past the AEC is dropped as echo.
+`closer_ack: false` turns the spoken sign-off off. The vocabulary is `CLOSERS`
+and `SIGN_OFFS` in `conversation.py`.
 
 ## Context management & memory
 
@@ -311,16 +387,16 @@ because the ASR node must not import torch) and matches it against enrolled
 voiceprints by cosine similarity. `ASRResult` carries `speaker` and
 `speaker_score`.
 
-- **Enroll:** "Alfie, learn my voice, I'm Alan" → `learn_voice` →
-  `asr/enroll_speaker` (`alfie_msgs/EnrollSpeaker`), which averages the
-  utterances heard in the last 90 s (at least 3 s of speech; utterances that
-  don't resemble the rest are dropped). `forget=true` deletes a voice.
-- **Per turn:** a recognized voice reaches the model as `(Speaking: Alan)`, the
-  prefetch's first-person facts come from that person, and the summarizer is
-  told who the user was, so facts are filed under the right entity. A voice that
-  was long enough to check but matched nobody is marked
-  `(Voice not recognized: don't assume who is speaking.)`, and `primary_user` is
-  not used for it.
+- **Enroll:** "Alfie, learn my voice, I'm Alan" → `learn_person` (what=voice) →
+  `asr/enroll_speaker` (`alfie_msgs/EnrollSpeaker`). The request is the newest
+  utterance, so its voice is the one learned: of the utterances heard in the
+  last 90 s, only those in that voice count (at least 3 s of speech), whoever
+  else talked in between. If that voice is already enrolled under another name
+  the request is refused ("that was Alan's voice asking"): a voice is learned
+  from its owner, not from someone introducing them. `forget=true` deletes a
+  voice.
+- **Per turn:** the voice is one of the inputs to who is speaking (see
+  "Who is speaking" below); it is not passed to the model on its own.
 - **Storage:** `~/.alfie_asr/voiceprints.json` (mode 600), outside the vault:
   voiceprints are biometric data and the vault may be shared.
 - **ASR params:** `speaker_id_enabled` (`true`), `speaker_threshold` (`0.5`),
@@ -328,9 +404,176 @@ voiceprints by cosine similarity. `ASRResult` carries `speaker` and
   `~/.alfie_asr/models/speaker/` on first start.
 - **Measured** (Piper LibriTTS-R voices fed through `audio_frames`, 2026-10-22):
   the enrolled voice matched at 0.58–0.79; unknown voices scored 0.13–0.44.
-  Real microphone audio will differ, so tune `speaker_threshold` live. Within one
-  conversation the model can repeat its earlier answer even after the voice
-  changes; recognition itself is per utterance.
+  Real microphone audio will differ, so tune `speaker_threshold` live.
+- **Check the voiceprints** when names come out wrong: two people's
+  voiceprints should have a cosine similarity well under 0.5. On 2026-12-05
+  Alan and Danny were at 0.83, because Danny's had been enrolled in the middle
+  of Alan's talk (the old enrollment averaged the whole 90 s window), and Alan
+  was heard as Danny about half the time. The fix for a mixed voiceprint is
+  `learn_person(name, what=voice, forget=true)` and enrolling again.
+
+## Face ID
+
+`alfie_face` (YuNet + SFace on the CPU; see its README) publishes `faces` with a
+name per tracked face.
+
+- **Per turn:** names in view in the last `face_seen_window_s` (3 s) reach the
+  model as `(Seeing: Alan, and 1 face you haven't recognized.)`; with more
+  than one face in view each name says where it is: `(Seeing: Alan ahead, and
+  Danny to your left.)`.
+- **Enroll:** "remember my face, I'm Sam" → `learn_person` (what=face) → `face/enroll`
+  (`alfie_msgs/EnrollFace`; waits up to ~4 s for a clear view). `forget=true`
+  deletes a face. Faces are also linked from recognized voices automatically
+  (see alfie_face).
+- **Greeting:** `faces/arrived` (a known person not seen for 30 min) makes
+  Alfie say a short time-of-day hello (`conversation.greeting`), but only when
+  idle: no turn or speech, nobody talking, no task or GR00T run, no e-stop. A
+  greeting it can't say within 15 s is dropped. `greet_enabled` (`true`) turns
+  greetings off.
+
+## Attention
+
+`attention.py` keeps the last minute of `faces` (with each face's `facing`,
+from alfie_face) and `speaker_bearing` (idle_behavior: each accepted DOA fix as
+a head-relative bearing, the same frame as a face's position in the wide eye,
+because mic ring and cameras both ride on the head). For each transcript it
+gathers what was in view while it was said and picks the speaker:
+
+- **by DOA:** the face within `attention_match_deg` (20) of the speech bearing
+  and at least 10 deg nearer it than any other face;
+- **only face:** no bearing heard, and exactly one face in view;
+- **off camera:** a bearing that matches no face. Nobody is picked.
+
+Two uses:
+
+- **Who is talking:** the face the speech came from is the second input to
+  "Who is speaking" below.
+- **Talking without the wake word** (`attention_wake`): with the window shut, a
+  transcript still starts a conversation when the speaker faced Alfie
+  (`facing` ≥ 0.6) through at least 60% of it, close enough, with nobody else
+  in view facing Alfie too. The utterance must be 3+ words and not a
+  backchannel or closer. In `known` mode face or voice must name someone Alfie
+  knows, and agree if both do. That keeps a face on the TV or a passing
+  stranger from waking him. Every refusal is logged as `No wake word (<why>)`.
+
+## Who is speaking
+
+`participants.py` decides who said each turn and keeps track of the
+conversation's speakers, so that when the speaker changes Alfie notices
+instead of going on calling everyone by the first name he heard. Per
+utterance it weighs the voice (speaker ID), the face the speech came from
+(attention: by DOA, or the only face in view) and who spoke last:
+
+| voice | face the speech came from | result | the model sees |
+|---|---|---|---|
+| a name | the same, or none | that name | `(Speaking: Alan)` |
+| a name | another, by DOA, and the voice's owner is not in view | the face | `(Speaking: Alan, recognized by face)` |
+| a name | another, otherwise | not identified | `(Speaker not identified: could be Alan or Danny. Don't use a name.)` |
+| unknown or too short | a known face, by DOA | the face | `(Speaking: Alan, recognized by face)` |
+| unknown or too short | the only face in view | a guess | `(Speaking: probably Alan)` |
+| too short | none, nobody else about, within `speaker_carry_s` of the last turn | the last speaker, as a guess | `(Speaking: probably Alan)` |
+| unknown | none | not identified | `(Voice not recognized: don't assume who is speaking.)` |
+| too short | none (otherwise) | not identified | `(Speaker not identified: don't assume it is Alan.)` |
+
+- **A change of speaker is said outright:** `(Speaking: Alan now, not Danny.)`.
+- **History stays attributed.** Each user turn is stored with who said it and
+  sent to the model under its own `(Speaking: ...)` line
+  (`participants.render_history`); before, only the newest turn had one, so
+  everything earlier read as one person's.
+- **Names.** SOUL tells the model to use a name only when the current turn's
+  line gives one. A guess or an unidentified speaker gets no name.
+- **Facts and memory.** The prefetch's first-person facts follow the result
+  (nobody's when the speaker is not identified and others are about), and the
+  summarizer gets a transcript with a name per line (`Someone` where there was
+  none), so facts are filed under whoever said them.
+- **Log:** every turn logs `Speaker: Alan [face; voice: Danny; face: Alan by
+  doa, was Danny]`: the result, then the evidence. Start here when a name
+  comes out wrong.
+
+The roster lasts one conversation.
+
+## Conversation log
+
+`convlog.py` keeps a complete record of every conversation as the model saw
+it: one JSONL file per conversation under
+`~/.alfie_agent/conversations/<YYYY-MM-DD>/<HHMMSS>.jsonl`, one event per line.
+
+| `ev` | what |
+|---|---|
+| `open` | why it started, the system prompt it ran on (memory and recent sections included) |
+| `turn` | what was heard, the speaker verdict with its evidence, the history and the user message exactly as sent, prefetch stats |
+| `gen` | each generation's raw output (tool calls, style tags, text never spoken) |
+| `tool` / `refused` / `bad_call` | each tool call: name, arguments, result, seconds |
+| `reply` | what was spoken, the full reply, a reply left unsaid, the latency marks |
+| `cancel` | a turn cut off: why, and what the listener heard |
+| `say` | greetings, sign-offs, announcements |
+| `closed` / `close` | a closer ended it / the file was closed |
+| `summary` | the memory summary and facts it was compacted into |
+
+- Outside the vault (dirs 700, files 600): it holds voice and face IDs.
+- Files older than `conversation_log_days` (30) are deleted at start and once
+  a day. `conversation_log_dir: ''` turns the log off.
+- Speech Alfie ignored (no wake word) is not here; it is in the ASR log.
+
+```bash
+# the latest conversation, turn by turn
+f=$(ls -t ~/.alfie_agent/conversations/*/*.jsonl | head -1)
+jq -c 'select(.ev=="turn" or .ev=="tool" or .ev=="reply")
+       | {ev, heard, who: .speaker.name, name, args, result, spoken}' "$f"
+```
+
+## Ambient context
+
+`ambient.py`: when a conversation opens and after each turn (at most every
+20 s, never during a GR00T run or skill), a background NanoOWL detection with a
+household list (`AMBIENT_PROMPT`) runs. Each turn then carries
+
+    (Around you: a laptop ahead, 2 chairs to your left; room: kitchen, identified 4 min ago.)
+
+People are left out (they are in `Seeing`). Scans older than 90 s are dropped,
+and the room is the last one `identify_room` / `learn_room` published on
+`room`. NanoOWL's scores are low on the dim 352x256 eye: measured 2026-12-03 in
+the hallway, 0.1 reported a couch and keys that weren't there, so the threshold
+is 0.2. Expect nothing in dim rooms rather than wrong things.
+
+## Pets
+
+alfie_face's `pet_node` (see its README) recognizes the household's dogs and
+publishes `pets`.
+
+- **Per turn:** known pets join the Seeing line, e.g. `(Seeing: Alan, and
+  Biscuit (the dog).)`, and unknown ones appear as `a dog you don't know`. The
+  window is 4 s, because pets are detected about once a second.
+- **Learn:** "this is Biscuit" → `learn_pet(name, forget)` → `pet/enroll`. It
+  learns the dog nearest the middle of the view, waiting up to ~8 s.
+  `who_do_you_know` lists `pets`, and `rename_person` falls back to `pet/rename`
+  when no voice or face has the old name.
+- **Hello:** `pets/arrived` (a known pet not seen for 30 min) gets a short
+  hello (`conversation.pet_greeting`) under the same idle rules as a person's
+  greeting. A person's pending greeting wins.
+
+## People
+
+The only link between a person's voice (alfie_asr), face (alfie_face) and vault
+facts is the **name**. `tools/people.py` keeps the voice and face stores in step:
+
+- `learn_person(name, what=both|voice|face, forget)`: "learn me, I'm Sam"
+  teaches both (`asr/enroll_speaker` and `face/enroll`), and each part reports
+  its own result.
+- `who_do_you_know`: merges `asr/list_speakers` and `face/list` (both
+  `std_srvs/Trigger`, JSON in `message`) into `[{name, voice, face}]`.
+- `rename_person(old_name, new_name)`: `asr/rename_speaker` and `face/rename`
+  (`alfie_msgs/RenamePerson`). It merges if the new name exists, and fixes a
+  misheard name such as "new voice" in one step. Vault facts are not renamed.
+- **The stores teach each other:**
+  - Voice to face (alfie_face `AutoLinker`): a recognized voice adds samples
+    to the single face in view.
+  - Face to voice (alfie_asr `SpeakerID.vouch`, `voice_link_enabled`): an
+    unrecognized utterance of 2 s or more, said while exactly one recognized
+    face is near the middle of the view, and not while Alfie was talking or
+    within 1 s after, counts towards that person's voice. If they already have
+    a voiceprint, it is folded in only if it already resembles it (≥ 0.4). If
+    they don't, 3 agreeing utterances create one.
 
 ## Prefix caching — fast first turns (`_pin_base_prefix`)
 

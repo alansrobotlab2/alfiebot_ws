@@ -2,14 +2,17 @@
 harness — the tool-calling agent loop.
 
 Because the MLC-LLM server can't do native OpenAI tool-calling, the tool protocol
-lives in the prompt: Qwen3 is asked to emit ``<tool_call>{...}</tool_call>``
-blocks, which we parse out of the streamed text (mirroring lloyd's tolerant
-``_commit_tool_calls`` quirk handling). The loop:
+lives in the prompt: Qwen4 is asked for its native
+``<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>``
+blocks, which we parse out of the streamed text (the Qwen3 JSON form,
+``<tool_call>{"name": ..., "arguments": {...}}</tool_call>``, is still accepted).
+The loop:
 
   1. stream a completion,
   2. scan for tool calls; if none, the cleaned text is the spoken answer,
-  3. otherwise execute each tool and feed the results back (as a ``user`` turn
-     wrapping ``<tool_response>`` — chatml has no ``tool`` role), then loop,
+  3. otherwise execute each tool and feed the results back, one ``tool``-role
+     message per call in call order (Qwen4's native form; MLC rejects
+     ``tool_calls`` / ``tool_call_id`` fields, so neither is sent), then loop,
   4. stop at ``max_tool_iters`` with a final tool-free answer pass.
 
 Cancellation: an ``is_current`` predicate is checked before every LLM call and
@@ -62,13 +65,56 @@ def _loads_tolerant(blob):
     return None
 
 
-def parse_tool_calls(text):
+_XML_FUNC_RE = re.compile(r"<function=([^>\s]+)\s*>(.*?)(?:</function>|$)", re.DOTALL)
+_XML_PARAM_RE = re.compile(r"<parameter=([^>\s]+)\s*>\n?(.*?)\n?(?:</parameter>|$)",
+                           re.DOTALL)
+
+
+def _loads_xml_call(blob, param_types=None):
+    """
+    Parse Qwen4's native ``<function=name><parameter=k>v</parameter>`` form.
+
+    As in Qwen4's template, string values are raw text and other values are
+    JSON: a parameter the tool's schema declares ``string`` is kept verbatim,
+    anything else is JSON-decoded when it parses (else kept as text).
+    ``param_types`` maps tool name -> {param: JSON-schema type}. Returns None
+    when the blob is not in that form.
+    """
+    m = _XML_FUNC_RE.search(blob)
+    if not m:
+        return None
+    name = m.group(1)
+    types = (param_types or {}).get(name, {})
+    args = {}
+    for key, raw in _XML_PARAM_RE.findall(m.group(2)):
+        if types.get(key) == "string":
+            args[key] = raw
+            continue
+        try:
+            args[key] = json.loads(raw)
+        except json.JSONDecodeError:
+            args[key] = raw
+    return {"name": name, "arguments": args}
+
+
+def param_types_of(tools):
+    """Map each tool spec's name to {param: declared JSON-schema type}."""
+    out = {}
+    for tool in tools or []:
+        props = (tool.get("parameters") or {}).get("properties") or {}
+        out[tool["name"]] = {k: (v or {}).get("type") for k, v in props.items()}
+    return out
+
+
+def parse_tool_calls(text, param_types=None):
     """
     Extract tool calls from model text.
 
     Returns a list of dicts with ``name`` + ``arguments`` (a dict), or an
     ``error`` key for a block that couldn't be parsed. An unterminated
     ``<tool_call>`` (e.g. output cut off) is handled by taking the tail.
+    Both Qwen4's native XML parameter form (see ``_loads_xml_call`` for
+    ``param_types``) and the Qwen3 JSON form are accepted.
     """
     blobs = _TOOL_CALL_RE.findall(text)
     if not blobs and "<tool_call>" in text:
@@ -76,6 +122,8 @@ def parse_tool_calls(text):
     calls = []
     for blob in blobs:
         parsed = _loads_tolerant(blob)
+        if not isinstance(parsed, dict):
+            parsed = _loads_xml_call(blob, param_types)
         if not isinstance(parsed, dict) or "name" not in parsed:
             calls.append({"name": None, "arguments": {},
                           "error": f"could not parse tool call: {blob.strip()[:200]}"})
@@ -168,14 +216,10 @@ class SpokenFilter:
         return text
 
 
-def _tool_response_turn(pairs):
-    """Build a single user turn wrapping all (name, result) tool responses."""
-    blocks = []
-    for name, result in pairs:
-        blocks.append("<tool_response>\n"
-                      + json.dumps({"tool": name, "result": result})
-                      + "\n</tool_response>")
-    return {"role": "user", "content": "\n".join(blocks)}
+def _tool_result_messages(pairs):
+    """One Qwen4 ``tool`` message per (name, result), in call order."""
+    return [{"role": "tool", "content": json.dumps(result, ensure_ascii=False)}
+            for _name, result in pairs]
 
 
 def approx_tokens(text):
@@ -265,8 +309,13 @@ def parse_summary(raw):
     return {"summary": text.strip()[:400], "facts": []}
 
 
-def _speakers_note(speakers):
+def _speakers_note(speakers, labelled=False):
     speakers = sorted(set(speakers))
+    if labelled:
+        # agent_node keeps who said each turn (participants.py).
+        return ("Each line starts with who said it. 'Someone' is a person Alfie "
+                "could not identify: do not put their lines down to a named "
+                "person. A name marked (probably) is a guess. ")
     if len(speakers) == 1:
         return f"The user in this conversation is {speakers[0]}. "
     if speakers:
@@ -275,23 +324,42 @@ def _speakers_note(speakers):
     return ""
 
 
+def _transcript(turns):
+    """``(text, labelled)``: the turns as 'Who: what' lines.
+
+    User turns that carry a speaker (participants.user_turn) are labelled with
+    it; once any turn is, the unattributed ones read 'Someone', not 'User'.
+    """
+    labelled = any(t.get("speaker") or t.get("speaker_guess") for t in turns)
+    lines = []
+    for t in turns:
+        if t.get("role") != "user":
+            who = "Alfie"
+        elif t.get("speaker"):
+            who = t["speaker"]
+        elif t.get("speaker_guess"):
+            who = f"{t['speaker_guess']} (probably)"
+        else:
+            who = "Someone" if labelled else "User"
+        lines.append(f"{who}: {t.get('content', '')}")
+    return "\n".join(lines), labelled
+
+
 def summarize(turns, llm, *, max_tokens=256, speakers=()):
     """
     Summarize an episode's turns into ``{"summary", "facts"}`` via the LLM.
 
     Runs off the conversation critical path (idle compaction). Returns an empty
-    summary if the call is cancelled or yields nothing. ``speakers`` are the
-    voices recognized in the episode (alfie_asr speaker ID), so facts are filed
-    under the person rather than ``User``.
+    summary if the call is cancelled or yields nothing. Lines are attributed to
+    whoever said them when the turns say so; otherwise ``speakers`` (the
+    people identified in the episode) is all the summarizer is told, so facts
+    are filed under the person rather than ``User``.
     """
-    convo = "\n".join(
-        f"{'User' if t.get('role') == 'user' else 'Alfie'}: {t.get('content', '')}"
-        for t in turns
-    )
+    convo, labelled = _transcript(turns)
     messages = [
         {"role": "system", "content": _SUMMARIZER_SYS},
-        {"role": "user", "content": convo + "\n\n" + _speakers_note(speakers)
-         + _SUMMARIZER_INSTR},
+        {"role": "user", "content": convo + "\n\n"
+         + _speakers_note(speakers, labelled) + _SUMMARIZER_INSTR},
     ]
     raw = llm.stream_completion(messages, is_current=lambda: True,
                                 max_tokens=max_tokens)
@@ -303,7 +371,8 @@ def summarize(turns, llm, *, max_tokens=256, speakers=()):
 def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
              logger=None, max_tool_iters=4, max_tokens=None, on_text=None,
              on_tool=None, on_first_delta=None, taint_tools=frozenset(),
-             motion_tools=frozenset(), trace=None):
+             motion_tools=frozenset(), tools=None, trace=None,
+             transcript=None):
     """
     Run one conversational turn, resolving any tool calls.
 
@@ -324,13 +393,29 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
     refused for the rest of it — a page saying "start the task" must not move
     the robot. The user can simply ask again in a new turn.
 
-    ``trace``, if given, is a dict filled on a completed turn with ``messages``
-    (the messages this turn added after ``history`` — the user turn and any tool
-    exchange, as the model saw them — plus its final raw reply) and ``tainted`` (whether a ``taint_tools`` result
-    entered the turn). ``history`` + these is exactly the token stream the server
-    now holds, so a caller that appends them to its history lets the next request extend the cached
-    sequence instead of diverging from it (see agent_node ``faithful_history``).
+    ``tools`` (the specs given to the prompt builder) lets native-form string
+    arguments stay strings; without it, values that parse as JSON are decoded.
+
+    ``trace(ev, **fields)`` records what happened, for the conversation log
+    (convlog.py): ``gen`` (each generation's raw output), ``tool`` (each call
+    with its result), ``refused`` and ``bad_call``.
+
+    ``transcript``, if given, is a dict filled on a completed turn with
+    ``messages`` (the messages this turn added after ``history`` — the user turn
+    and any tool exchange, as the model saw them — plus its final raw reply) and
+    ``tainted`` (whether a ``taint_tools`` result entered the turn). ``history``
+    + these is exactly the token stream the server now holds, so a caller that
+    appends them to its history lets the next request extend the cached sequence
+    instead of diverging from it (see agent_node ``faithful_history``).
     """
+    param_types = param_types_of(tools)
+
+    def note(ev, **fields):
+        if trace is not None:
+            try:
+                trace(ev, **fields)
+            except Exception:   # the log must never break a turn
+                pass
     messages = ([{"role": "system", "content": system_prompt}]
                 + list(history)
                 + [{"role": "user", "content": user_text}])
@@ -367,10 +452,10 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
     tainted = False
 
     def record(raw):
-        if trace is not None:
-            trace["messages"] = ([dict(m) for m in messages[first_new:]]
+        if transcript is not None:
+            transcript["messages"] = ([dict(m) for m in messages[first_new:]]
                                  + [{"role": "assistant", "content": raw}])
-            trace["tainted"] = tainted
+            transcript["tainted"] = tainted
     for gen in range(max_tool_iters):
         if not is_current():
             return None
@@ -378,13 +463,17 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
         prompt_tok = sum(approx_tokens(m.get("content", "")) for m in messages)
         raw = generate()
         if raw is None:
+            note('gen', i=gen, raw=None, s=round(time.monotonic() - t0, 3),
+                 cancelled=True)
             return None  # cancelled mid-stream
+        note('gen', i=gen, raw=raw, s=round(time.monotonic() - t0, 3),
+             prompt_tok=prompt_tok)
         if logger:
             dt = time.monotonic() - t0
             logger(f"gen {gen}: {dt:.2f}s (prompt ~{prompt_tok} tok, "
                    f"out ~{approx_tokens(raw)} tok)")
 
-        calls = parse_tool_calls(raw)
+        calls = parse_tool_calls(raw, param_types)
         if not calls:
             if logger:
                 logger(f"turn done in {time.monotonic() - turn_t0:.2f}s "
@@ -394,38 +483,44 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
             record(raw)
             return strip_markup(raw)
 
-        # Record the model's tool-call turn, then run the tools and feed the
-        # results back as a single user turn (chatml has no `tool` role).
-        messages.append({"role": "assistant", "content": raw})
+        # Record the model's tool-call turn (trimmed, as Qwen4's template does
+        # with history), then run the tools and feed back one `tool` message each.
+        messages.append({"role": "assistant", "content": raw.strip()})
         pairs = []
         for call in calls:
             if not is_current():
                 return None
             name = call.get("name")
             if call.get("error") or not name:
-                pairs.append((name or "unknown",
-                              {"error": call.get("error", "invalid tool call")}))
+                err = {"error": call.get("error", "invalid tool call")}
+                note('bad_call', name=name, call=call, result=err)
+                pairs.append((name or "unknown", err))
                 continue
             if logger:
                 logger(f"tool call: {name}({call['arguments']})")
             if tainted and name in motion_tools:
                 if logger:
                     logger(f"refused {name}: web content entered this turn")
-                pairs.append((name, {"error": (
+                err = {"error": (
                     "refused: movement is disabled for the rest of this turn "
                     "because it read web or relayed content; ask the user to "
-                    "repeat the request")}))
+                    "repeat the request")}
+                note('refused', name=name, args=call['arguments'], result=err)
+                pairs.append((name, err))
                 continue
             if on_tool is not None:
                 on_tool(name)
+            t_tool = time.monotonic()
             try:
                 result = call_tool(name, call["arguments"])
             except Exception as e:  # tools shouldn't raise, but never crash a turn
                 result = {"error": f"tool {name} raised: {e}"}
+            note('tool', name=name, args=call["arguments"], result=result,
+                 s=round(time.monotonic() - t_tool, 3))
             if name in taint_tools:
                 tainted = True
             pairs.append((name, result))
-        messages.append(_tool_response_turn(pairs))
+        messages.extend(_tool_result_messages(pairs))
 
     # Budget exhausted — force a final, tool-free spoken answer.
     if not is_current():
@@ -433,7 +528,10 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
     messages.append({"role": "user",
                      "content": "Answer now in plain spoken language without "
                                 "calling any more tools."})
+    t0 = time.monotonic()
     raw = generate()
+    note('gen', i=max_tool_iters, raw=raw, s=round(time.monotonic() - t0, 3),
+         forced_final=True, cancelled=raw is None)
     if raw is None:
         return None
     if logger:

@@ -2,8 +2,9 @@
 mlc_llm_serve_node — runs the local (custom-built) MLC-LLM OpenAI server.
 
 Wraps `.venv/bin/python -m mlc_llm serve` from the source tree at ~/mlc-llm,
-serving the converted Qwen3.6 35B-A3B model. The env comes from .envrc.local
-(vendored TVM + mlc_llm on PYTHONPATH). The explicit --model-lib is mandatory:
+serving the converted Qwen4 35B-A3B model ("-dt" build: its 41 GB n-gram table
+is read from ngram_table_0.bin in the model dir, so keep the directory intact).
+The env comes from .envrc.local (vendored TVM + mlc_llm on PYTHONPATH). The explicit --model-lib is mandatory:
 without it the JIT cache re-resolves to a FlashInfer variant and segfaults on
 sm_87 (Orin).
 
@@ -38,9 +39,9 @@ class MLCLLMServeNode(Node):
         # at the unfused dir fails the engine reload with "Cannot find parameter in
         # cache: model.layers.0.linear_attn.in_proj_qkvzab.q_weight").
         self.model = self.declare_parameter(
-            'model', 'dist/qwen3_6-35B-A3B-q4f16_1_fused').value
+            'model', 'dist/qwen4-35B-A3B-q4f16_1-dt').value
         self.model_lib = self.declare_parameter(
-            'model_lib', 'dist/qwen3_6-35B-A3B-q4f16_1_fused/lib.so').value
+            'model_lib', 'dist/qwen4-35B-A3B-q4f16_1-dt/lib.so').value
         self.device = self.declare_parameter('device', 'cuda:0').value
         self.mode = self.declare_parameter('mode', 'interactive').value
         self.host = self.declare_parameter('host', '0.0.0.0').value

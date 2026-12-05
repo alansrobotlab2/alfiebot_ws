@@ -2,7 +2,7 @@
 llm_client — streaming client for the local MLC-LLM OpenAI-compatible server.
 
 Extracted from the original agent_node's ``_stream_llm``. Talks to the MLC-LLM
-server (Qwen3.6 35B-A3B) at ``<base_url>/chat/completions`` with ``stream=True``
+server (Qwen4 35B-A3B) at ``<base_url>/chat/completions`` with ``stream=True``
 and returns the raw accumulated text. Note: no ``tools`` field is sent — MLC's
 chatml serving doesn't do native OpenAI tool-calling, so tool calls are prompted
 into the text and parsed downstream (see harness.py). Cleaning of <think>/

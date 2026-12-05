@@ -23,6 +23,12 @@ Pipeline, per 16 kHz frame:
     ``hold_timeout_ms`` if they simply trailed off, and never while they are
     still mid-utterance (releasing at the deadline mid-word cut people off).
     Everything fails open: no turn model means every close commits.
+  * With ``early_ms`` set, the pipeline also says when the speaker has been
+    quiet that long (well before a segment can close): an ``early`` event with
+    the audio so far, so transcription can start while the silence is still
+    being counted. If the turn then commits with the same speech
+    (``start_sample`` / ``end_sample`` equal), that transcript is the turn's.
+    A ``resume`` event (or the next ``speech_start``) says the speaker went on.
 
 Time is counted in samples since the stream opened, so behaviour is
 deterministic under replay.
@@ -130,6 +136,20 @@ class SileroSegmenter:
     @property
     def silence_run(self):
         return self._st.silence_run
+
+    def snapshot(self):
+        """The open segment so far: ``(audio, start_sample, speech_end_sample,
+        speech_samples)``, or None outside speech. ``speech_end_sample`` is
+        what a close after unbroken silence would report."""
+        st = self._st
+        if not st.triggered or not st.buf:
+            return None
+        end = st.start_sample + st.buf_len - st.silence_run
+        return np.concatenate(st.buf), st.start_sample, end, end - st.onset_sample
+
+    @property
+    def min_utterance(self):
+        return self._min_utt
 
     def feed_frame(self, frame):
         """Feed one 512-sample float32 frame.
@@ -266,7 +286,7 @@ class Turn1Mini:
 
 @dataclass
 class HearingEvent:
-    kind: str                       # "speech_start" | "speech_end" | "turn"
+    kind: str     # "speech_start" | "speech_end" | "turn" | "early" | "resume"
     sample: int                     # stream position the event refers to
     audio: Optional[np.ndarray] = None
     turn_prob: float = -1.0
@@ -274,14 +294,26 @@ class HearingEvent:
     #: Samples between the end of speech and the moment of this event (the
     #: closing silence plus any hold) — lets the node back out speech_end time.
     lag_samples: int = 0
+    #: The speech a "turn" or "early" event covers: where its first segment
+    #: began and where its last one stopped. Equal on both = the same speech.
+    start_sample: int = 0
+    end_sample: int = 0
 
 
 class HearingPipeline:
     """Frames in, ``HearingEvent``s out. One per audio stream; not thread-safe."""
 
-    def __init__(self, segmenter, turn=None, hold_timeout_ms=2200, hold_max_s=12.0):
+    def __init__(self, segmenter, turn=None, hold_timeout_ms=2200, hold_max_s=12.0,
+                 early_ms=0, early_max_s=8.0):
         self.segmenter = segmenter
         self.turn = turn
+        # Quiet this long inside a segment -> an "early" event (0 = never), for
+        # speech up to early_max_s (a long transcription that turns out stale
+        # would hold up the real one).
+        self._early = int(early_ms / 1000 * SAMPLE_RATE)
+        self._early_max = int(early_max_s * SAMPLE_RATE)
+        self._early_sent = False
+        self._held_start = 0        # start sample of the first held segment
         self._hold_timeout = int(hold_timeout_ms / 1000 * SAMPLE_RATE)
         self._hold_max = int(hold_max_s * SAMPLE_RATE)
         self._held = []             # list of Segment audio arrays
@@ -322,11 +354,40 @@ class HearingPipeline:
             events.append(HearingEvent('speech_start', now))
         if closed_at is not None:
             events.append(HearingEvent('speech_end', closed_at))
+        if self._early:
+            events.extend(self._check_early(now, onset or closed_at is not None
+                                            or seg is not None))
         if seg is not None:
             events.extend(self._on_segment(seg, now))
         elif self.holding and not seg_.in_speech:
             events.extend(self._check_hold(now))
         return events
+
+    def _check_early(self, now, edge):
+        """The "early" / "resume" events for this frame (see module docstring)."""
+        seg_ = self.segmenter
+        if edge or not seg_.in_speech:
+            self._early_sent = False
+            return []
+        if seg_.silence_run == 0:
+            if self._early_sent:
+                self._early_sent = False
+                return [HearingEvent('resume', now)]
+            return []
+        if self._early_sent or seg_.silence_run < self._early:
+            return []
+        snap = seg_.snapshot()
+        if snap is None:
+            return []
+        audio, start, end, speech = snap
+        if not self._held and speech < seg_.min_utterance:
+            return []       # would be dropped as too short at the close
+        if self._held_len + audio.size > self._early_max:
+            return []
+        self._early_sent = True
+        return [HearingEvent(
+            'early', now, audio=np.concatenate(self._held + [audio]),
+            start_sample=self._held_start if self._held else start, end_sample=end)]
 
     def _score(self):
         if self.turn is None:
@@ -339,6 +400,8 @@ class HearingPipeline:
             return None
 
     def _on_segment(self, seg, now):
+        if not self._held:
+            self._held_start = seg.start_sample
         self._held.append(seg.audio)
         self._held_len += seg.audio.size
         self._held_end = seg.end_sample
@@ -371,7 +434,8 @@ class HearingPipeline:
     def _release(self, now, p, reason):
         audio = np.concatenate(self._held) if self._held else np.zeros(0, np.float32)
         ev = HearingEvent('turn', now, audio=audio, turn_prob=p, reason=reason,
-                          lag_samples=max(0, now - self._held_end))
+                          lag_samples=max(0, now - self._held_end),
+                          start_sample=self._held_start, end_sample=self._held_end)
         self._held, self._held_len, self._held_deadline = [], 0, None
         return ev
 
@@ -385,7 +449,7 @@ class HearingPipeline:
 def build_pipeline(vad_model_path, turn_model_path=None, *, vad_threshold=0.45,
                    min_silence_ms=None, speech_pad_ms=220, min_utterance_ms=250,
                    max_utterance_ms=30000, turn_threshold=0.06,
-                   hold_timeout_ms=2200, hold_max_s=12.0, log=None):
+                   hold_timeout_ms=2200, hold_max_s=12.0, early_ms=0, log=None):
     """Build a pipeline; the turn model is optional and fails open.
 
     ``min_silence_ms`` defaults to 380 with a turn model and 500 without: 380
@@ -411,4 +475,4 @@ def build_pipeline(vad_model_path, turn_model_path=None, *, vad_threshold=0.45,
                           min_utterance_ms=min_utterance_ms,
                           max_utterance_ms=max_utterance_ms)
     return HearingPipeline(seg, turn, hold_timeout_ms=hold_timeout_ms,
-                           hold_max_s=hold_max_s)
+                           hold_max_s=hold_max_s, early_ms=early_ms)

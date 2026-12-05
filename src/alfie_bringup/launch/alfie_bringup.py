@@ -44,17 +44,6 @@ def generate_launch_description():
     # /tf remaps so TF-broadcasting nodes join the namespaced tree.
     tf_remaps = [('/tf', '/alfie/tf'), ('/tf_static', '/alfie/tf_static')]
 
-    def static_tf(name, x, y, z, yaw, pitch, roll, parent, child):
-        return Node(
-            package='tf2_ros', namespace='alfie',
-            executable='static_transform_publisher', name=name,
-            arguments=['--x', x, '--y', y, '--z', z,
-                       '--yaw', yaw, '--pitch', pitch, '--roll', roll,
-                       '--frame-id', parent, '--child-frame-id', child],
-            remappings=tf_remaps,
-            output='screen', emulate_tty=True,
-            sigterm_timeout='5', sigkill_timeout='10', respawn=True)
-
     def microros_agent(name, dev_suffix, delay):
         return TimerAction(period=delay, actions=[Node(
             package='micro_ros_agent', namespace='alfie',
@@ -66,6 +55,9 @@ def generate_launch_description():
 
     return LaunchDescription([
 
+        DeclareLaunchArgument(
+            'tts_voice', default_value='sam',
+            description='Libra voice: nina sofia aliya maya omar jon bob sam'),
         DeclareLaunchArgument(
             'launch_init', default_value='true',
             description='Run robot_init at startup (head zero, arm tuck, back calibration)'),
@@ -274,11 +266,16 @@ def generate_launch_description():
             respawn=True
         ),
 
+        # TTS: Libra TTS on the GPU (alfie_tts); the node runs itself on the
+        # ~/libra-tts venv's interpreter, where PyTorch and libra_tts live.
         Node(
             package='alfie_tts',
             namespace='alfie',
             executable='alfietts',
             name='tts_node',
+            # Sam a little quicker and younger for a small robot (sox tempo + pitch)
+            parameters=[{'libra_voice': LaunchConfiguration('tts_voice'),
+                         'libra_tempo': 1.10, 'libra_pitch': 0.5}],
             output='screen',
             emulate_tty=True,
             sigterm_timeout='5',  # Wait 5 seconds for graceful shutdown
@@ -457,6 +454,50 @@ def generate_launch_description():
             respawn=True
         ),
 
+        # Face recognition (alfie_face/README.md): YuNet + SFace on the CPU over
+        # the left eye's wide + center streams, ~4 Hz. Publishes faces (who is in
+        # view) and faces/arrived (the agent greets), serves face/enroll for the
+        # agent's learn_person tool, and links faces and voices both ways.
+        Node(
+            package='alfie_face',
+            namespace='alfie',
+            executable='face_node',
+            name='face_node',
+            parameters=[{
+                'process_hz': 4.0,
+                'match_threshold': 0.42,
+                'greet_after_sec': 1800.0,
+                'autolink_enabled': True,
+            }],
+            output='screen',
+            emulate_tty=True,
+            sigterm_timeout='5',
+            sigkill_timeout='10',
+            respawn=True
+        ),
+
+        # Pet recognition (alfie_face/README.md "Pets"): asks nanoowl/detect for
+        # "a dog" about once a second (paused while the agent generates or a
+        # GR00T policy runs), tells the dogs apart with alfie_room's DINOv2.
+        # Publishes pets and pets/arrived, serves pet/enroll for learn_pet.
+        Node(
+            package='alfie_face',
+            namespace='alfie',
+            executable='pet_node',
+            name='pet_node',
+            parameters=[{
+                'prompt': 'a dog',
+                'detect_hz': 1.0,
+                'match_threshold': 0.6,
+                'greet_after_sec': 1800.0,
+            }],
+            output='screen',
+            emulate_tty=True,
+            sigterm_timeout='5',
+            sigkill_timeout='10',
+            respawn=True
+        ),
+
         # On-demand open-vocabulary object detection (NanoOWL / OWL-ViT). Keeps
         # the model warm and holds the latest center-eye frame, but runs inference
         # only when its nanoowl/detect service is called (by the agent's `look`
@@ -537,13 +578,9 @@ def generate_launch_description():
             respawn=True
         ),
 
-        # base_footprint, the stereo camera and its optical frames are in the URDF.
-        # See constraint #7 (foundations.launch.py): reconcile the URDF neck
-        # kinematics before trusting camera/IMU poses.
-        # IMU: static neck-top mount, treated as rigid to base. The -90 deg yaw keeps
-        # imu_link aligned with base_footprint (as before the base_link fix). TODO x y z.
-        static_tf('tf_imu_link', '0.0', '0.0', '0.0', '-1.5707963', '0', '0',
-                  'base_link', 'imu_link'),
+        # base_footprint (the URDF root), stereo_camera_link, the optical frames
+        # and imu_link all come from the URDF via robot_state_publisher. Don't
+        # publish them here: a second publisher gives a frame two parents.
 
         Node(
             package='foxglove_bridge',

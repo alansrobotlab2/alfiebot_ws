@@ -92,35 +92,16 @@ def generate_launch_description():
         condition=IfCondition(enable_stereo_decode),
     )
 
-    # --- Navigation frames ------------------------------------------------
-    # base_footprint, the stereo camera and its optical frames are in the URDF
-    # (robot_state_publisher, from the hardware bringup). Only imu_link is here.
-    #
-    # Constraint #7: the URDF models head_yaw as base->neck2 (whole neck yaws),
-    # which contradicts the "static neck mast, only the head moves" hardware. Until
-    # that is reconciled, imu_link is parented to base_link (the IMU is torso/base-
-    # fixed) and the camera to head_link. Revisit parents when the URDF is fixed.
-    #
-    def st(name, x, y, z, yaw, pitch, roll, parent, child):
-        return Node(
-            package='tf2_ros', executable='static_transform_publisher', name=name,
-            arguments=['--x', x, '--y', y, '--z', z,
-                       '--yaw', yaw, '--pitch', pitch, '--roll', roll,
-                       '--frame-id', parent, '--child-frame-id', child],
-            remappings=tf_remaps)
-
-    # IMU: static neck-top mount, treated as rigid to base. The -90 deg yaw keeps
-    # imu_link aligned with base_footprint (as before the base_link fix).
-    # TODO x y z of the BNO085.
-    imu_tf = st('tf_imu_link', '0.0', '0.0', '0.0', '-1.5707963', '0', '0',
-                'base_link', 'imu_link')
+    # --- Navigation frames -------------------------------------------------
+    # base_footprint, stereo_camera_link, the optical frames and imu_link are all
+    # in the URDF (robot_state_publisher, from the hardware bringup); nothing here
+    # publishes them.
 
     group = GroupAction([
         PushRosNamespace(ns),
         imu_bridge,
         odom_tf, odom_cov_relay, ekf,
         camera_info,
-        imu_tf,
     ])
 
     return LaunchDescription(args + [group])

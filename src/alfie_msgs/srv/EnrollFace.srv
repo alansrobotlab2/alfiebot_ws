@@ -1,0 +1,8 @@
+# Learn (or forget) a face. Learning uses the face alfie_face has been tracking
+# nearest the middle of the view over the last few seconds; the person should be
+# facing the robot, within about 1.5 m.
+string name
+bool forget false
+---
+bool ok
+string message

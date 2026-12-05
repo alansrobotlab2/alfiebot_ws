@@ -190,15 +190,63 @@ def test_body_timers_fire_and_cancel():
     assert "no timers" in b.timer_cancel()["error"]
 
 
-def test_learn_voice_tool():
-    from alfie_agent.tools import voice
-    voice.configure()
-    assert "isn't available" in voice.call_tool("learn_voice", {"name": "Alan"})["error"]
-    got = []
-    voice.configure(enroll=lambda n, f: got.append((n, f)) or {"ok": True})
-    voice.call_tool("learn_voice", {"name": " Alan ", "forget": True})
-    assert got == [("Alan", True)]
-    assert "name" in voice.call_tool("learn_voice", {})["error"]
+def _people(**over):
+    from alfie_agent.tools import people
+    calls = []
+
+    def rec(key, reply):
+        return lambda *a: calls.append((key,) + a) or reply
+
+    backend = {
+        "enroll_voice": rec("enroll_voice", {"ok": True, "result": "voice ok"}),
+        "enroll_face": rec("enroll_face", {"ok": True, "result": "face ok"}),
+        "rename_voice": rec("rename_voice", {"ok": True, "result": "renamed"}),
+        "rename_face": rec("rename_face", {"ok": False, "result": "no face"}),
+        "list_voices": rec("list_voices", {"Alan": 7, "Sam": 3}),
+        "list_faces": rec("list_faces", {"alan": 24, "Lena": 12}),
+    }
+    backend.update(over)
+    people.configure(backend)
+    return people, calls
+
+
+def test_learn_person_tool():
+    from alfie_agent.tools import people
+    people.configure({})
+    res = people.call_tool("learn_person", {"name": "Alan"})
+    assert "error" in res["voice"] and "error" in res["face"]
+    people, calls = _people()
+    res = people.call_tool("learn_person", {"name": " Sam  Lee "})
+    assert res == {"voice": {"ok": True, "result": "voice ok"},
+                   "face": {"ok": True, "result": "face ok"}}
+    assert calls == [("enroll_voice", "Sam Lee", False), ("enroll_face", "Sam Lee", False)]
+    calls.clear()
+    res = people.call_tool("learn_person", {"name": "Sam", "what": "face", "forget": True})
+    assert list(res) == ["face"] and calls == [("enroll_face", "Sam", True)]
+    assert "name" in people.call_tool("learn_person", {})["error"]
+
+
+def test_who_do_you_know_merges_voice_and_face():
+    people, _ = _people()
+    res = people.call_tool("who_do_you_know", {})
+    assert res["people"] == [
+        {"name": "Alan", "voice": True, "face": True},
+        {"name": "Lena", "voice": False, "face": True},
+        {"name": "Sam", "voice": True, "face": False},
+    ]
+    people, _ = _people(list_faces=lambda: {"error": "face recognition isn't running."})
+    res = people.call_tool("who_do_you_know", {})
+    assert "face" in res["note"] and len(res["people"]) == 2
+
+
+def test_rename_person_renames_both():
+    people, calls = _people()
+    res = people.call_tool("rename_person", {"old_name": "new voice", "new_name": "Alan"})
+    assert res["voice"]["ok"] and "error" not in res
+    assert calls == [("rename_voice", "new voice", "Alan"), ("rename_face", "new voice", "Alan")]
+    people, _ = _people(rename_voice=lambda o, n: {"ok": False, "result": "unknown"})
+    assert "error" in people.call_tool("rename_person", {"old_name": "x", "new_name": "y"})
+    assert "error" in people.call_tool("rename_person", {"old_name": "x"})
 
 
 # --- clean the room ----------------------------------------------------------------
@@ -395,3 +443,37 @@ def test_skill_is_a_motion_tool_and_stop_phrases():
     assert not hasattr(convo, "is_clean_room")
     assert convo.is_motion_stop("cancel that")
     assert convo.is_motion_stop("Alfie stop")
+
+
+def test_learn_pet_and_pets_in_who_and_rename():
+    people, calls = _people(
+        enroll_pet=lambda n, f: calls.append(("enroll_pet", n, f)) or {"ok": True},
+        list_pets=lambda: {"Max": 9, "biscuit": 12},
+        rename_pet=lambda o, n: {"ok": True, "result": f"renamed the pet called {o} to {n}"})
+    assert people.call_tool("learn_pet", {"name": " Biscuit "}) == {"ok": True}
+    assert calls[-1] == ("enroll_pet", "Biscuit", False)
+    people.call_tool("learn_pet", {"name": "Max", "forget": True})
+    assert calls[-1] == ("enroll_pet", "Max", True)
+    assert "name" in people.call_tool("learn_pet", {})["error"]
+    assert people.call_tool("who_do_you_know", {})["pets"] == ["biscuit", "Max"]
+    # Voice and face don't know "Bisket": the pet store does.
+    people, _ = _people(rename_voice=lambda o, n: {"ok": False},
+                        rename_pet=lambda o, n: {"ok": True, "result": "renamed"})
+    assert people.call_tool("rename_person", {"old_name": "Bisket", "new_name": "Biscuit"}) \
+        == {"pet": {"ok": True, "result": "renamed"}}
+
+
+def test_seeing_line_with_pets():
+    from alfie_agent.agent_node import AgentNode
+    line = AgentNode._seeing_line
+    assert line([], 0) == ''
+    assert line(['Alan'], 1) == "(Seeing: Alan, and 1 face you haven't recognized.)"
+    assert line(['Alan'], 0, [('Biscuit', 'dog')]) == '(Seeing: Alan, and Biscuit (the dog).)'
+    assert line([], 0, [], {'dog': 2}) == "(Seeing: 2 dogs you don't know.)"
+    assert line([], 0, [('Max', 'dog')], {'dog': 1}) == \
+        "(Seeing: Max (the dog), and a dog you don't know.)"
+
+
+def test_pet_greeting():
+    from alfie_agent import conversation as convo
+    assert convo.pet_greeting('Max', pick=lambda xs: xs[0]) == 'Hi Max!'
