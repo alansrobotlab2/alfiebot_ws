@@ -1,0 +1,15 @@
+# Bounds NVMe lost-interrupt stalls (30 s -> ~50 ms) on the Jetson Orin; see nvme_irq_heartbeat.py.
+#
+# User service (no root; starts at boot because the account has linger on).
+# Install: systemd/nvme-irq-heartbeat/install.sh   Remove: install.sh --remove
+# Check:   systemctl --user status nvme-irq-heartbeat
+[Unit]
+Description=NVMe lost-interrupt heartbeat (one O_DIRECT read per CPU every 50 ms)
+
+[Service]
+ExecStart=/usr/bin/python3 -I %h/.local/lib/nvme-irq-heartbeat/nvme_irq_heartbeat.py /boot/Image --interval-ms 50
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

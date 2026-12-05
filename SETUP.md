@@ -85,6 +85,23 @@ gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-timeout 
 gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-battery-timeout 0
 ```
 
+### 6. NVMe Lost-Interrupt Heartbeat
+
+The Orin's NVMe drive sometimes loses a completion interrupt (a known Jetson issue,
+NVIDIA forum thread 380388). The kernel log shows
+`nvme nvme0: I/O tag ... timeout, completion polled`. When it happens, a read hangs for up
+to 30 s, and the root filesystem is on that drive. A small user service keeps every CPU's
+NVMe queue busy with one 4 KiB `O_DIRECT` read every 50 ms, so a lost interrupt now costs
+about 50 ms instead. It uses about 1% of one core. Install it once the workspace is cloned
+(see [Alfiebot Workspace Setup](#-alfiebot-workspace-setup)):
+
+```bash
+sudo loginctl enable-linger $USER           # user services start at boot
+~/alfiebot_ws/systemd/nvme-irq-heartbeat/install.sh
+systemctl --user status nvme-irq-heartbeat  # check
+# remove: ~/alfiebot_ws/systemd/nvme-irq-heartbeat/install.sh --remove
+```
+
 ---
 
 ## 🔧 Development Tools
