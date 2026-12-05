@@ -2,14 +2,17 @@
 harness — the tool-calling agent loop.
 
 Because the MLC-LLM server can't do native OpenAI tool-calling, the tool protocol
-lives in the prompt: Qwen3 is asked to emit ``<tool_call>{...}</tool_call>``
-blocks, which we parse out of the streamed text (mirroring lloyd's tolerant
-``_commit_tool_calls`` quirk handling). The loop:
+lives in the prompt: Qwen4 is asked for its native
+``<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>``
+blocks, which we parse out of the streamed text (the Qwen3 JSON form,
+``<tool_call>{"name": ..., "arguments": {...}}</tool_call>``, is still accepted).
+The loop:
 
   1. stream a completion,
   2. scan for tool calls; if none, the cleaned text is the spoken answer,
-  3. otherwise execute each tool and feed the results back (as a ``user`` turn
-     wrapping ``<tool_response>`` — chatml has no ``tool`` role), then loop,
+  3. otherwise execute each tool and feed the results back, one ``tool``-role
+     message per call in call order (Qwen4's native form; MLC rejects
+     ``tool_calls`` / ``tool_call_id`` fields, so neither is sent), then loop,
   4. stop at ``max_tool_iters`` with a final tool-free answer pass.
 
 Cancellation: an ``is_current`` predicate is checked before every LLM call and
@@ -62,13 +65,56 @@ def _loads_tolerant(blob):
     return None
 
 
-def parse_tool_calls(text):
+_XML_FUNC_RE = re.compile(r"<function=([^>\s]+)\s*>(.*?)(?:</function>|$)", re.DOTALL)
+_XML_PARAM_RE = re.compile(r"<parameter=([^>\s]+)\s*>\n?(.*?)\n?(?:</parameter>|$)",
+                           re.DOTALL)
+
+
+def _loads_xml_call(blob, param_types=None):
+    """
+    Parse Qwen4's native ``<function=name><parameter=k>v</parameter>`` form.
+
+    As in Qwen4's template, string values are raw text and other values are
+    JSON: a parameter the tool's schema declares ``string`` is kept verbatim,
+    anything else is JSON-decoded when it parses (else kept as text).
+    ``param_types`` maps tool name -> {param: JSON-schema type}. Returns None
+    when the blob is not in that form.
+    """
+    m = _XML_FUNC_RE.search(blob)
+    if not m:
+        return None
+    name = m.group(1)
+    types = (param_types or {}).get(name, {})
+    args = {}
+    for key, raw in _XML_PARAM_RE.findall(m.group(2)):
+        if types.get(key) == "string":
+            args[key] = raw
+            continue
+        try:
+            args[key] = json.loads(raw)
+        except json.JSONDecodeError:
+            args[key] = raw
+    return {"name": name, "arguments": args}
+
+
+def param_types_of(tools):
+    """Map each tool spec's name to {param: declared JSON-schema type}."""
+    out = {}
+    for tool in tools or []:
+        props = (tool.get("parameters") or {}).get("properties") or {}
+        out[tool["name"]] = {k: (v or {}).get("type") for k, v in props.items()}
+    return out
+
+
+def parse_tool_calls(text, param_types=None):
     """
     Extract tool calls from model text.
 
     Returns a list of dicts with ``name`` + ``arguments`` (a dict), or an
     ``error`` key for a block that couldn't be parsed. An unterminated
     ``<tool_call>`` (e.g. output cut off) is handled by taking the tail.
+    Both Qwen4's native XML parameter form (see ``_loads_xml_call`` for
+    ``param_types``) and the Qwen3 JSON form are accepted.
     """
     blobs = _TOOL_CALL_RE.findall(text)
     if not blobs and "<tool_call>" in text:
@@ -76,6 +122,8 @@ def parse_tool_calls(text):
     calls = []
     for blob in blobs:
         parsed = _loads_tolerant(blob)
+        if not isinstance(parsed, dict):
+            parsed = _loads_xml_call(blob, param_types)
         if not isinstance(parsed, dict) or "name" not in parsed:
             calls.append({"name": None, "arguments": {},
                           "error": f"could not parse tool call: {blob.strip()[:200]}"})
@@ -168,14 +216,10 @@ class SpokenFilter:
         return text
 
 
-def _tool_response_turn(pairs):
-    """Build a single user turn wrapping all (name, result) tool responses."""
-    blocks = []
-    for name, result in pairs:
-        blocks.append("<tool_response>\n"
-                      + json.dumps({"tool": name, "result": result})
-                      + "\n</tool_response>")
-    return {"role": "user", "content": "\n".join(blocks)}
+def _tool_result_messages(pairs):
+    """One Qwen4 ``tool`` message per (name, result), in call order."""
+    return [{"role": "tool", "content": json.dumps(result, ensure_ascii=False)}
+            for _name, result in pairs]
 
 
 def approx_tokens(text):
@@ -288,7 +332,7 @@ def summarize(turns, llm, *, max_tokens=256, speakers=()):
 def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
              logger=None, max_tool_iters=4, max_tokens=None, on_text=None,
              on_tool=None, on_first_delta=None, taint_tools=frozenset(),
-             motion_tools=frozenset()):
+             motion_tools=frozenset(), tools=None):
     """
     Run one conversational turn, resolving any tool calls.
 
@@ -308,7 +352,11 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
     relayed answers) has returned in this turn, tools in ``motion_tools`` are
     refused for the rest of it — a page saying "start the task" must not move
     the robot. The user can simply ask again in a new turn.
+
+    ``tools`` (the specs given to the prompt builder) lets native-form string
+    arguments stay strings; without it, values that parse as JSON are decoded.
     """
+    param_types = param_types_of(tools)
     messages = ([{"role": "system", "content": system_prompt}]
                 + list(history)
                 + [{"role": "user", "content": user_text}])
@@ -355,7 +403,7 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
             logger(f"gen {gen}: {dt:.2f}s (prompt ~{prompt_tok} tok, "
                    f"out ~{approx_tokens(raw)} tok)")
 
-        calls = parse_tool_calls(raw)
+        calls = parse_tool_calls(raw, param_types)
         if not calls:
             if logger:
                 logger(f"turn done in {time.monotonic() - turn_t0:.2f}s "
@@ -364,9 +412,9 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
                        f"({gen + 1} generation(s))")
             return strip_markup(raw)
 
-        # Record the model's tool-call turn, then run the tools and feed the
-        # results back as a single user turn (chatml has no `tool` role).
-        messages.append({"role": "assistant", "content": raw})
+        # Record the model's tool-call turn (trimmed, as Qwen4's template does
+        # with history), then run the tools and feed back one `tool` message each.
+        messages.append({"role": "assistant", "content": raw.strip()})
         pairs = []
         for call in calls:
             if not is_current():
@@ -395,7 +443,7 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
             if name in taint_tools:
                 tainted = True
             pairs.append((name, result))
-        messages.append(_tool_response_turn(pairs))
+        messages.extend(_tool_result_messages(pairs))
 
     # Budget exhausted — force a final, tool-free spoken answer.
     if not is_current():

@@ -3,7 +3,7 @@ alfie_chat — the voice-to-voice conversation stack only.
 
 Brings up just the speech pipeline (no micro-ROS drivers, cameras, or Foxglove):
 
-  mic capture -> ASR -> agent -> LLM (Qwen3.6 35B-A3B) -> TTS -> reSpeaker
+  mic capture -> ASR -> agent -> LLM (Qwen4 35B-A3B) -> TTS -> reSpeaker
   + DOA / LED conversational feedback
 
 Use this for developing or demoing the conversation loop on its own. The full
@@ -30,7 +30,7 @@ def voice_node(package, executable, name):
 
 def generate_launch_description():
     return LaunchDescription([
-        # Local LLM server (custom mlc_llm build, Qwen3.6 35B-A3B). Takes ~30 s to
+        # Local LLM server (custom mlc_llm build, Qwen4 35B-A3B). Takes ~30 s to
         # load; publishes /alfie/llm/ready when the endpoint is up.
         voice_node('alfie_llm', 'mlc_llm_serve_node', 'mlc_llm_node'),
 

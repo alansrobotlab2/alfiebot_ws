@@ -41,11 +41,45 @@ def test_tool_call_then_answer():
                            call_tool=call_tool, is_current=_always_current)
     assert out == "It says hello."
     assert seen == {"name": "vault_read", "args": {"path": "a.md"}}
-    # Second LLM call must include the tool response fed back as a user turn.
+    # Second LLM call must carry the result as a Qwen4 `tool` message.
     second = llm.calls[1]
-    assert second[-1]["role"] == "user"
-    assert "<tool_response>" in second[-1]["content"]
+    assert second[-1]["role"] == "tool"
     assert "hello" in second[-1]["content"]
+    assert "tool_call_id" not in second[-1]
+
+
+def test_native_call_keeps_string_args_and_returns_results_in_order():
+    llm = FakeLLM([
+        "Checking.\n<tool_call>\n<function=vault_read>\n<parameter=path>\n2024\n"
+        "</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=turn>\n"
+        "<parameter=degrees>\n90\n</parameter>\n</function>\n</tool_call>\n",
+        "Done.",
+    ])
+    seen = []
+
+    def call_tool(name, args):
+        seen.append((name, args))
+        return {"n": len(seen)}
+
+    specs = [
+        {"name": "vault_read", "description": "d",
+         "parameters": {"type": "object",
+                        "properties": {"path": {"type": "string"}}}},
+        {"name": "turn", "description": "d",
+         "parameters": {"type": "object",
+                        "properties": {"degrees": {"type": "number"}}}},
+    ]
+    out = harness.run_turn("go", [], system_prompt="SYS", llm=llm,
+                           call_tool=call_tool, is_current=_always_current,
+                           tools=specs)
+    assert out == "Done."
+    assert seen == [("vault_read", {"path": "2024"}), ("turn", {"degrees": 90})]
+    second = llm.calls[1]
+    assert second[-3]["role"] == "assistant"
+    assert second[-3]["content"].endswith("</tool_call>")
+    assert [m["role"] for m in second[-2:]] == ["tool", "tool"]
+    assert second[-2]["content"] == '{"n": 1}'
+    assert second[-1]["content"] == '{"n": 2}'
 
 
 def test_cancelled_before_first_call_returns_none():

@@ -108,7 +108,7 @@ def main():
     specs = tools.list_tools()
     system = prompt_builder.build_system_prompt(
         prompt_builder.load_soul(None), specs)
-    llm = LLMClient(args.llm, "dist/qwen3_6-35B-A3B-q4f16_1_fused",
+    llm = LLMClient(args.llm, "dist/qwen4-35B-A3B-q4f16_1-dt",
                     timeout=(5, 60), temperature=0.0, max_tokens=200)
     prefetcher = Prefetcher(skills=SkillRegistry())
     passed = 0
@@ -124,7 +124,7 @@ def main():
         model_text = f"{context}\n\n{text}" if context else text
         reply = harness.run_turn(model_text, [], system_prompt=system, llm=llm,
                                  call_tool=call_tool, is_current=lambda: True,
-                                 max_tool_iters=2)
+                                 max_tool_iters=2, tools=specs)
         got = calls[0] if calls else None
         ok = got in want if isinstance(want, tuple) else got == want
         passed += ok

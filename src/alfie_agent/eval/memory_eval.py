@@ -158,7 +158,8 @@ def run_arm(arm, llm, base_prompt, soul, specs):
 
         text = f"{context}\n\n{q}" if context else q
         reply = harness.run_turn(text, [], system_prompt=system, llm=llm,
-                                 call_tool=call_tool, is_current=lambda: True)
+                                 call_tool=call_tool, is_current=lambda: True,
+                                 tools=specs)
         dt = time.monotonic() - t0
         ok = any(k in (reply or "").lower() for k in expect)
         rows.append({"q": q, "ok": ok, "s": round(dt, 2), "tools": calls,
@@ -187,7 +188,7 @@ def main():
             specs = tools.list_tools()
             soul = prompt_builder.load_soul(root)
             base = prompt_builder.build_system_prompt(soul, specs)
-            llm = LLMClient(args.llm, "dist/qwen3_6-35B-A3B-q4f16_1_fused",
+            llm = LLMClient(args.llm, "dist/qwen4-35B-A3B-q4f16_1-dt",
                             timeout=(5, 60), temperature=0.0, max_tokens=200)
             results = {}
             for arm in args.arms.split(","):

@@ -2,7 +2,7 @@
 
 The conversation **brain** for Alfie. It bridges ASR and TTS: it takes a
 transcript (`asrresult`), runs an agentic turn against the local MLC-LLM server
-(Qwen3.6 35B-A3B) — which can call **tools** such as reading, writing, and
+(Qwen4 35B-A3B) — which can call **tools** such as reading, writing, and
 searching notes in a shared Obsidian vault — and publishes the spoken reply as
 `speechrequest`s, clause by clause while the model is still writing. Ported
 (minimal slice) from the [lloyd](https://github.com/alansrobotlab2/lloyd) agent;
@@ -30,8 +30,13 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
   wake, mention and echo detection, tool fillers.
 - **`timeline.py`** — the per-turn `[latency]` line.
 - **`harness.py`** — the tool-calling loop. MLC-LLM can't do native OpenAI
-  tool-calling, so tools are described in the system prompt and Qwen emits
-  `<tool_call>{...}</tool_call>` blocks that the harness parses and dispatches.
+  tool-calling, so tools are declared in the system prompt in Qwen4's native
+  layout (JSON schemas inside `<tools>`). Qwen4 emits
+  `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`
+  blocks (string parameters raw, others JSON; the Qwen3 JSON form is still
+  parsed), and each result goes back as a `tool`-role message. Measured
+  2026-12-04 with `eval/tool_choice_eval.py`: 39/40 against a pinned server,
+  vs 26/40 with the old Qwen3 JSON prompt.
 - **`llm_client.py`** — streaming client for the MLC-LLM OpenAI-compatible server.
 - **`prompt_builder.py`** — assembles the system prompt: anti-compliance directive
   + SOUL personality + tool protocol. Loads `SOUL.md` from the vault
@@ -99,7 +104,7 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 | Param | Default | Notes |
 |---|---|---|
 | `llm_base_url` | `http://localhost:8000/v1` | MLC-LLM OpenAI API |
-| `model_id` | `dist/qwen3_6-35B-A3B-q4f16_1` | fallback if `/v1/models` fails |
+| `model_id` | `dist/qwen4-35B-A3B-q4f16_1-dt` | fallback if `/v1/models` fails |
 | `vault_root` | `~/obsidian` | shared-with-lloyd Obsidian vault |
 | `qmd_url` | `http://localhost:8181/query` | QMD search daemon |
 | `qmd_skip_rerank` | `true` | skip the cross-encoder reranker (unneeded in agent use; much faster on CPU) |

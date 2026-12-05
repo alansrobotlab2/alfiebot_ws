@@ -16,6 +16,7 @@ cached; they only change when a new conversation (episode) starts. SOUL is loade
 ``prompts/SOUL.default.md`` — so the agent runs even against an empty placeholder
 vault.
 """
+import json
 from pathlib import Path
 
 _ANTI_COMPLIANCE = (
@@ -55,58 +56,50 @@ def load_soul(vault_root=None):
         return "You are Alfie, a friendly desktop robot."
 
 
-# Short type names for compact tool signatures (full JSON-schema envelopes cost
-# ~300 prefill tokens for no behavioural gain; a typed signature carries the same
-# information the model needs — arg names, types, and which are required).
-_TYPE_ABBR = {"string": "str", "integer": "int", "number": "num",
-              "boolean": "bool", "array": "list", "object": "obj"}
-
-
-def _tool_signature(tool):
-    """Render a tool as ``name(arg:type, optional?:type)`` from its JSON schema.
-
-    ``?`` marks an optional (non-required) argument.
-    """
-    schema = tool.get("parameters", {}) or {}
-    props = schema.get("properties", {}) or {}
-    required = set(schema.get("required", []) or [])
-    parts = []
-    for name, spec in props.items():
-        typ = _TYPE_ABBR.get(spec.get("type"), spec.get("type") or "any")
-        opt = "" if name in required else "?"
-        parts.append(f"{name}{opt}:{typ}")
-    return f"{tool['name']}({', '.join(parts)})"
+def _tool_schema_line(tool):
+    """One tool as the release chat template's ``tojson`` renders it."""
+    fn = {k: tool[k] for k in ("name", "description", "parameters") if k in tool}
+    if "description" in fn:
+        fn["description"] = fn["description"].strip()
+    return json.dumps({"type": "function", "function": fn}, ensure_ascii=False)
 
 
 def _render_tools(tools):
-    """Render the tool-use protocol and compact tool signatures into a block.
+    """Render the tools the way Qwen4's chat template declares them.
 
-    Kept deliberately terse: this text is prefilled on every cache miss, so each
-    token here is latency. Tools are rendered as typed signatures rather than full
-    JSON schemas, and the "answer directly" guidance discourages the speculative
-    tool calls that double a turn's latency.
+    MLC cannot put tools in Qwen4's first system block (the fixed reasoning-
+    effort line), so they ride in our system prompt, but with the release
+    wording, one JSON function schema per line inside <tools></tools>, and the
+    native XML call format the model was trained on. Our "answer directly"
+    guidance follows; it discourages speculative calls that double a turn's
+    latency.
     """
     if not tools:
         return ""
     lines = [
         "# Tools",
         "",
-        "Most questions need NO tool — just answer directly. But when a listed tool "
-        "fits the request, USE it rather than guessing or working it out yourself; "
-        "each tool's description says when it applies. Never tell the user you lack "
-        "a capability that a listed tool provides, and never assume a tool will "
-        "fail because it failed earlier — call it and see.",
+        "You may call one or more functions to assist with the user query.",
         "",
-        "To call a tool, emit exactly one tool call on its own and then stop:",
-        '<tool_call>{"name": "<tool_name>", "arguments": {<json args>}}</tool_call>',
-        "You then get a <tool_response>; after that call another tool or answer in "
-        "plain spoken language (no tool call). '?' marks an optional argument.",
-        "",
-        "Tools:",
+        "You are provided with function signatures within <tools></tools> XML tags:",
+        "<tools>",
     ]
-    for tool in tools:
-        lines.append(
-            f"- {_tool_signature(tool)} — {tool.get('description', '').strip()}")
+    lines += [_tool_schema_line(tool) for tool in tools]
+    lines += [
+        "</tools>",
+        "",
+        "If you choose to call a function, use exactly this format:",
+        "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+        "{parameter-value}\n</parameter>\n</function>\n</tool_call>",
+        "",
+        "Most questions need NO tool — just answer directly. But when a listed tool "
+        "fits the request, CALL it rather than guessing, working it out yourself, or "
+        "saying you did it: an action only happens through its tool call. Each "
+        "tool's description says when it applies. Never tell the user you lack a "
+        "capability that a listed tool provides, and never assume a tool will fail "
+        "because it failed earlier — call it and see. After the tool results come "
+        "back, call another tool or answer in plain spoken language.",
+    ]
     return "\n".join(lines)
 
 

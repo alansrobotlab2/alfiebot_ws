@@ -2,7 +2,7 @@
 agent_node — the conversation bridge with a tool-calling brain.
 
 Closes the loop between ASR and TTS: it subscribes to transcripts (`asrresult`),
-runs an agentic turn against the local MLC-LLM server (Qwen3.6 35B-A3B) — which
+runs an agentic turn against the local MLC-LLM server (Qwen4 35B-A3B) — which
 may call tools such as reading/writing notes in the obsidian vault — and
 publishes the spoken reply as `speechrequest`s for TTS, clause by clause while
 the model is still writing. It also publishes a `generating` flag (true while a
@@ -98,7 +98,7 @@ class AgentNode(Node):
         self.llm_base_url = self.declare_parameter(
             'llm_base_url', 'http://localhost:8000/v1').value
         model_id_fallback = self.declare_parameter(
-            'model_id', 'dist/qwen3_6-35B-A3B-q4f16_1_fused').value
+            'model_id', 'dist/qwen4-35B-A3B-q4f16_1-dt').value
         # Shared-with-lloyd obsidian vault; point this at your placeholder folder
         # until the real vault is hooked up.
         self.vault_root = self.declare_parameter('vault_root', '~/obsidian').value
@@ -925,6 +925,7 @@ class AgentNode(Node):
                 on_first_delta=lambda: tl.mark('first_delta'),
                 taint_tools=tools.TAINTING_TOOLS,
                 motion_tools=tools.MOTION_TOOLS,
+                tools=self._tool_specs,
             )
             if reply is not None:
                 say_all(clauses.flush())
