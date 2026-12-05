@@ -149,6 +149,9 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 | `attention_facing_min` | `0.6` | how squarely the speaker must face Alfie (alfie_face `facing`) |
 | `attention_min_face_width` | `0.035` | normalized face width, about 1.6 m away |
 | `attention_match_deg` | `20.0` | speech bearing within this of a face picks it as the speaker |
+| `conversation_log_dir` | `~/.alfie_agent/conversations` | per-conversation JSONL record ([Conversation log](#conversation-log)); `''` = off |
+| `conversation_log_days` | `30.0` | conversation log files older than this are deleted |
+| `speaker_carry_s` | `45.0` | a follow-up too short for voice ID, this soon after the last turn and with nobody else about, is taken to be the same person (`participants.py`) |
 | `camera_hfov_deg` | `104.0` | wide-eye field of view, for face bearings |
 | `ambient_enabled` | `true` | `(Around you: ...)` line per turn (see [Ambient context](#ambient-context)) |
 | `ambient_threshold` | `0.2` | NanoOWL score for an ambient object; 0.1 names things that aren't there |
@@ -385,15 +388,15 @@ voiceprints by cosine similarity. `ASRResult` carries `speaker` and
 `speaker_score`.
 
 - **Enroll:** "Alfie, learn my voice, I'm Alan" → `learn_person` (what=voice) →
-  `asr/enroll_speaker` (`alfie_msgs/EnrollSpeaker`), which averages the
-  utterances heard in the last 90 s (at least 3 s of speech; utterances that
-  don't resemble the rest are dropped). `forget=true` deletes a voice.
-- **Per turn:** a recognized voice reaches the model as `(Speaking: Alan)`, the
-  prefetch's first-person facts come from that person, and the summarizer is
-  told who the user was, so facts are filed under the right entity. A voice that
-  was long enough to check but matched nobody is marked
-  `(Voice not recognized: don't assume who is speaking.)`, and `primary_user` is
-  not used for it.
+  `asr/enroll_speaker` (`alfie_msgs/EnrollSpeaker`). The request is the newest
+  utterance, so its voice is the one learned: of the utterances heard in the
+  last 90 s, only those in that voice count (at least 3 s of speech), whoever
+  else talked in between. If that voice is already enrolled under another name
+  the request is refused ("that was Alan's voice asking"): a voice is learned
+  from its owner, not from someone introducing them. `forget=true` deletes a
+  voice.
+- **Per turn:** the voice is one of the inputs to who is speaking (see
+  "Who is speaking" below); it is not passed to the model on its own.
 - **Storage:** `~/.alfie_asr/voiceprints.json` (mode 600), outside the vault:
   voiceprints are biometric data and the vault may be shared.
 - **ASR params:** `speaker_id_enabled` (`true`), `speaker_threshold` (`0.5`),
@@ -401,9 +404,13 @@ voiceprints by cosine similarity. `ASRResult` carries `speaker` and
   `~/.alfie_asr/models/speaker/` on first start.
 - **Measured** (Piper LibriTTS-R voices fed through `audio_frames`, 2026-10-22):
   the enrolled voice matched at 0.58–0.79; unknown voices scored 0.13–0.44.
-  Real microphone audio will differ, so tune `speaker_threshold` live. Within one
-  conversation the model can repeat its earlier answer even after the voice
-  changes; recognition itself is per utterance.
+  Real microphone audio will differ, so tune `speaker_threshold` live.
+- **Check the voiceprints** when names come out wrong: two people's
+  voiceprints should have a cosine similarity well under 0.5. On 2026-12-05
+  Alan and Danny were at 0.83, because Danny's had been enrolled in the middle
+  of Alan's talk (the old enrollment averaged the whole 90 s window), and Alan
+  was heard as Danny about half the time. The fix for a mixed voiceprint is
+  `learn_person(name, what=voice, forget=true)` and enrolling again.
 
 ## Face ID
 
@@ -411,10 +418,9 @@ voiceprints by cosine similarity. `ASRResult` carries `speaker` and
 name per tracked face.
 
 - **Per turn:** names in view in the last `face_seen_window_s` (3 s) reach the
-  model as `(Seeing: Alan, and 1 face you haven't recognized.)`. When the
-  voice isn't recognized (or was too short to check) and exactly one known
-  face is in view, with no others, the prefetch uses that person's facts. The
-  summarizer still only uses voice-identified speakers.
+  model as `(Seeing: Alan, and 1 face you haven't recognized.)`; with more
+  than one face in view each name says where it is: `(Seeing: Alan ahead, and
+  Danny to your left.)`.
 - **Enroll:** "remember my face, I'm Sam" → `learn_person` (what=face) → `face/enroll`
   (`alfie_msgs/EnrollFace`; waits up to ~4 s for a clear view). `forget=true`
   deletes a face. Faces are also linked from recognized voices automatically
@@ -440,9 +446,8 @@ gathers what was in view while it was said and picks the speaker:
 
 Two uses:
 
-- **Who is talking:** an unrecognized voice picked out by DOA from a known
-  face reaches the model as `(Speaking: Sam, recognized by face)` and loads
-  Sam's facts. Before, that only worked with a single face in view.
+- **Who is talking:** the face the speech came from is the second input to
+  "Who is speaking" below.
 - **Talking without the wake word** (`attention_wake`): with the window shut, a
   transcript still starts a conversation when the speaker faced Alfie
   (`facing` ≥ 0.6) through at least 60% of it, close enough, with nobody else
@@ -450,6 +455,72 @@ Two uses:
   backchannel or closer. In `known` mode face or voice must name someone Alfie
   knows, and agree if both do. That keeps a face on the TV or a passing
   stranger from waking him. Every refusal is logged as `No wake word (<why>)`.
+
+## Who is speaking
+
+`participants.py` decides who said each turn and keeps track of the
+conversation's speakers, so that when the speaker changes Alfie notices
+instead of going on calling everyone by the first name he heard. Per
+utterance it weighs the voice (speaker ID), the face the speech came from
+(attention: by DOA, or the only face in view) and who spoke last:
+
+| voice | face the speech came from | result | the model sees |
+|---|---|---|---|
+| a name | the same, or none | that name | `(Speaking: Alan)` |
+| a name | another, by DOA, and the voice's owner is not in view | the face | `(Speaking: Alan, recognized by face)` |
+| a name | another, otherwise | not identified | `(Speaker not identified: could be Alan or Danny. Don't use a name.)` |
+| unknown or too short | a known face, by DOA | the face | `(Speaking: Alan, recognized by face)` |
+| unknown or too short | the only face in view | a guess | `(Speaking: probably Alan)` |
+| too short | none, nobody else about, within `speaker_carry_s` of the last turn | the last speaker, as a guess | `(Speaking: probably Alan)` |
+| unknown | none | not identified | `(Voice not recognized: don't assume who is speaking.)` |
+| too short | none (otherwise) | not identified | `(Speaker not identified: don't assume it is Alan.)` |
+
+- **A change of speaker is said outright:** `(Speaking: Alan now, not Danny.)`.
+- **History stays attributed.** Each user turn is stored with who said it and
+  sent to the model under its own `(Speaking: ...)` line
+  (`participants.render_history`); before, only the newest turn had one, so
+  everything earlier read as one person's.
+- **Names.** SOUL tells the model to use a name only when the current turn's
+  line gives one. A guess or an unidentified speaker gets no name.
+- **Facts and memory.** The prefetch's first-person facts follow the result
+  (nobody's when the speaker is not identified and others are about), and the
+  summarizer gets a transcript with a name per line (`Someone` where there was
+  none), so facts are filed under whoever said them.
+- **Log:** every turn logs `Speaker: Alan [face; voice: Danny; face: Alan by
+  doa, was Danny]`: the result, then the evidence. Start here when a name
+  comes out wrong.
+
+The roster lasts one conversation.
+
+## Conversation log
+
+`convlog.py` keeps a complete record of every conversation as the model saw
+it: one JSONL file per conversation under
+`~/.alfie_agent/conversations/<YYYY-MM-DD>/<HHMMSS>.jsonl`, one event per line.
+
+| `ev` | what |
+|---|---|
+| `open` | why it started, the system prompt it ran on (memory and recent sections included) |
+| `turn` | what was heard, the speaker verdict with its evidence, the history and the user message exactly as sent, prefetch stats |
+| `gen` | each generation's raw output (tool calls, style tags, text never spoken) |
+| `tool` / `refused` / `bad_call` | each tool call: name, arguments, result, seconds |
+| `reply` | what was spoken, the full reply, a reply left unsaid, the latency marks |
+| `cancel` | a turn cut off: why, and what the listener heard |
+| `say` | greetings, sign-offs, announcements |
+| `closed` / `close` | a closer ended it / the file was closed |
+| `summary` | the memory summary and facts it was compacted into |
+
+- Outside the vault (dirs 700, files 600): it holds voice and face IDs.
+- Files older than `conversation_log_days` (30) are deleted at start and once
+  a day. `conversation_log_dir: ''` turns the log off.
+- Speech Alfie ignored (no wake word) is not here; it is in the ASR log.
+
+```bash
+# the latest conversation, turn by turn
+f=$(ls -t ~/.alfie_agent/conversations/*/*.jsonl | head -1)
+jq -c 'select(.ev=="turn" or .ev=="tool" or .ev=="reply")
+       | {ev, heard, who: .speaker.name, name, args, result, spoken}' "$f"
+```
 
 ## Ambient context
 

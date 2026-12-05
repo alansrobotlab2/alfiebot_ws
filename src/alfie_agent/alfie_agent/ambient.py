@@ -25,7 +25,8 @@ AMBIENT_PROMPT = ('a cup, a mug, a bottle, a soda can, a phone, a laptop, a book
 _SKIP_LABELS = {'a person', 'a face', 'a hand'}
 
 
-def _where(cx):
+def where(cx):
+    """Where in view a normalized image x is, in words."""
     if cx < 0.34:
         return 'to your left'
     if cx > 0.66:
@@ -56,8 +57,8 @@ def describe(detections, max_items=6):
         if not label or label in _SKIP_LABELS:
             continue
         cx = (float(d.get('x0', 0.0)) + float(d.get('x1', 0.0))) / 2.0
-        groups.setdefault((label, _where(cx)), 0)
-        groups[(label, _where(cx))] += 1
+        groups.setdefault((label, where(cx)), 0)
+        groups[(label, where(cx))] += 1
     parts = [f'{_plural(label, n)} {where}' for (label, where), n in groups.items()]
     return ', '.join(parts[:max_items])
 

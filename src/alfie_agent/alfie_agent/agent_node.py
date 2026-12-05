@@ -55,12 +55,17 @@ The voice behaviour is ported from lloyd's 2026-09/10 voice rework
     `barge_in` (the "stop" word, or the wake word over speech) stops at once.
   * **Interruption note.** The next turn is told what the listener actually
     heard (from `tts/spoken`) and not to resume or repeat the interrupted reply.
+  * **Who is speaking.** `participants.Roster` weighs voice ID, the face the
+    speech came from and who spoke last for each turn; the model is told who
+    it is, and when that is no longer the person of the turn before, and every
+    turn in the history keeps its own speaker.
   * **Latency.** Every turn logs one `[latency]` line (timeline.py): end of
     speech -> transcript -> turn -> first token -> first clause -> first audio.
   * Turns are invalidated by a monotonically increasing turn id: a new request,
     a stopper or a barge-in bumps the id, and any in-flight worker notices
     (before each LLM call and tool call, and on every streamed chunk) and bails.
 """
+import dataclasses
 import json
 import threading
 import time
@@ -77,12 +82,14 @@ from std_srvs.srv import Trigger
 
 from alfie_agent import conversation as convo
 from alfie_agent import harness, memory, prompt_builder, tools
-from alfie_agent.ambient import Ambient
+from alfie_agent.ambient import Ambient, where as where_in_view
 from alfie_agent.attention import Attention, FaceObs
 from alfie_agent.body import Body
+from alfie_agent.convlog import ConvLog
 from alfie_agent.prefetch import Prefetcher
 from alfie_agent.skills import SkillRegistry
 from alfie_agent.llm_client import LLMClient
+from alfie_agent.participants import UNKNOWN_VOICE, Roster, render_history, user_turn
 from alfie_agent.speakable import ClauseStream, strip_voice_tags, take_style
 from alfie_agent.tools import lloyd as lloyd_tool
 from alfie_agent.timeline import TurnTimeline
@@ -100,8 +107,6 @@ ECHO_MEMORY_S = 2.0
 # starts (`speaking` rises ~0.25 s after the first clause).
 AUDIO_DUE_S = 2.0
 TICK_S = 0.1
-# _heard_speaker value for "speaker ID ran and this voice isn't enrolled".
-UNKNOWN_VOICE = '?'
 # A pending arrival greeting is dropped if Alfie stays busy this long.
 GREET_STALE_S = 15.0
 # A sign-off said after stopping a reply waits this long, so the TTS has
@@ -274,7 +279,7 @@ class AgentNode(Node):
         self.face_seen_window_s = float(
             self.declare_parameter('face_seen_window_s', 3.0).value)
         self.greet_enabled = bool(self.declare_parameter('greet_enabled', True).value)
-        self._faces_seen = {}      # name -> monotonic time last in view
+        self._faces_seen = {}      # name -> (monotonic time last in view, image x)
         self._faces_unknown = 0    # faces in the latest frame without a name
         self._faces_t = 0.0        # monotonic time of the latest faces message
         self._greet = None         # (name, monotonic time it arrived, is_pet), pending
@@ -296,6 +301,11 @@ class AgentNode(Node):
                 self.declare_parameter('attention_min_face_width', 0.035).value),
             facing_min=float(self.declare_parameter('attention_facing_min', 0.6).value))
         self._heard_utt = None     # attention.Utterance of the transcript being handled
+        # Who is in this conversation and who said each turn (participants.py):
+        # voice, the face the speech came from and who spoke last, weighed per
+        # utterance, so a change of speaker is noticed and said to the model.
+        self.roster = Roster(
+            carry_s=float(self.declare_parameter('speaker_carry_s', 45.0).value))
         # Ambient context (ambient.py): a background NanoOWL scan when a
         # conversation opens and after each turn, plus the last identified
         # room, as one '(Around you: ...)' line per turn.
@@ -306,6 +316,15 @@ class AgentNode(Node):
             max_age_s=float(self.declare_parameter('ambient_max_age_s', 90.0).value),
             allowed=lambda: not (self.body.groot_active() or self.body.task_running()),
             log=lambda text: self.get_logger().info(text))
+
+        # Conversation log (convlog.py): every conversation as the model saw
+        # it, tool calls and results included, one JSONL file each, outside
+        # the vault. '' turns it off; files older than the retention go.
+        self.convlog = ConvLog(
+            self.declare_parameter('conversation_log_dir',
+                                   '~/.alfie_agent/conversations').value,
+            keep_days=float(self.declare_parameter('conversation_log_days', 30.0).value),
+            log=lambda text: self.get_logger().warn(text))
 
         # Robot-facing ROS I/O for the body tools; announcements (timers, task
         # timeouts) are spoken from _on_tick once Alfie is idle.
@@ -397,9 +416,10 @@ class AgentNode(Node):
         # caught up. (uint32 on the wire: good until 2106.)
         self._turn = int(time.time())
         # Active context for the *live* episode only (reset on idle compaction).
-        self._episode_turns = []    # list of {"role", "content"}
-        self._episode_speakers = set()  # voices recognized this episode
-        self._heard_speaker = ''    # speaker of the transcript being handled
+        # {"role", "content"}; user turns also carry who said them
+        # (participants.user_turn), rendered by participants.render_history.
+        self._episode_turns = []
+        self._heard_speaker = ''    # voice of the transcript being handled
         # System prompt for the live episode: the base prompt, or (on a fresh
         # wake) the base prompt with a recent-memory window folded in. Rebuilt at
         # episode start so the window rides inside the position-0 system message.
@@ -410,6 +430,7 @@ class AgentNode(Node):
         # The turn being generated and/or spoken (0 = none).
         self._active_turn = 0
         self._active_text = ''      # what the user asked in the active turn
+        self._active_who = None     # participants.Speaker of the active turn
         self._active_end = 0.0      # wall-clock end of that utterance
         self._active_recorded = False  # the active turn's pair is in the history
         self._active_tools = False  # the active turn has called a tool
@@ -504,11 +525,13 @@ class AgentNode(Node):
                 self._episode_turns = []
                 self._episode_system_prompt = episode_prompt
             self._lost = 0
+            self.roster.reset()
             self.prefetcher.reset()
             lloyd_tool.reset_session()
             if self.ambient_enabled:
                 self.ambient.refresh()
             loaded = [n for n, v in (('memory', profile), ('recent', preamble)) if v]
+            self.convlog.open(why, episode_prompt, loaded=loaded)
             self.get_logger().info(
                 f"{why}: new conversation, listening"
                 f"{' (' + ' + '.join(loaded) + ' loaded)' if loaded else ''}.")
@@ -751,6 +774,7 @@ class AgentNode(Node):
         line = convo.sign_off(kind) if self.closer_ack else ''
         self._signoff = (
             (line, now + (SIGNOFF_AFTER_STOP_S if stopped else 0.0)) if line else None)
+        self.convlog.event('closed', kind=kind, stopped=stopped)
         self.get_logger().info(
             f'Conversation ended ({kind}); wake word only for '
             f'{self.closed_quiet_s:.0f}s.')
@@ -876,8 +900,15 @@ class AgentNode(Node):
             self._turn += 1
             my_turn = self._turn
             note, self._interrupt_note = self._interrupt_note, None
+        # Who said it: decided here, once per turn, and remembered so the next
+        # turn can tell when the speaker has changed.
+        who = self.roster.hear(self._heard_speaker, self._heard_utt, now,
+                               in_view=self._in_view()[0])
+        self.roster.record(who, now)
+        self.get_logger().info(f'Speaker: {who.describe()}')
         self._active_turn = my_turn
         self._active_text = command
+        self._active_who = who
         self._turn_running = True
         self._said_any = False
         self._in_tools = False
@@ -891,8 +922,7 @@ class AgentNode(Node):
         self._timeline_logged = False
         tl.mark('turn_start')
         threading.Thread(target=self._run_turn,
-                         args=(command, my_turn, note, tl, self._heard_speaker,
-                               self._heard_utt),
+                         args=(command, my_turn, note, tl, who),
                          daemon=True).start()
 
     def _cancel_active(self, why, merged=False):
@@ -904,7 +934,7 @@ class AgentNode(Node):
         """
         with self._lock:
             self._turn += 1
-        turn_id, text = self._active_turn, self._active_text
+        turn_id, text, who = self._active_turn, self._active_text, self._active_who
         if not turn_id:
             self.publish_generating(False)
             return
@@ -932,10 +962,11 @@ class AgentNode(Node):
             # Nothing heard -> no pair (turns must stay user/assistant pairs).
             if heard:
                 with self._lock:
-                    self._episode_turns.append({"role": "user", "content": text})
+                    self._episode_turns.append(user_turn(text, who))
                     self._episode_turns.append(
                         {"role": "assistant", "content": heard + '—'})
         self.get_logger().info(f'Turn {turn_id} cancelled ({why}); heard: {heard!r}')
+        self.convlog.event('cancel', turn=turn_id, why=why, heard=heard, merged=merged)
         self._audio_due = 0.0
         self._active_turn = 0
         self._turn_running = False
@@ -980,6 +1011,7 @@ class AgentNode(Node):
             self._turn += 1
             turn_id = self._turn
         self.get_logger().info(f'Announce: {text}')
+        self.convlog.event('say', turn=turn_id, text=text)
         out = SpeechRequest()
         out.text = text
         out.volume = SPEAK_VOLUME
@@ -1004,29 +1036,22 @@ class AgentNode(Node):
         out.more_follows = False
         self.speech_pub.publish(out)
 
-    def _run_turn(self, text, my_turn, note, tl, speaker='', utt=None):
+    def _run_turn(self, text, my_turn, note, tl, who):
         self.publish_generating(True)
         with self._lock:
-            history = list(self._episode_turns)
+            history = render_history(self._episode_turns)
             system_prompt = self._episode_system_prompt
         # The interruption note and the prefetched <context> block ride in the
         # model's copy of the user message only (the prompt's tail, so the
         # cached prefix is untouched); history keeps exactly what was said.
-        context = ''
+        context, st = '', None
         seen, unknown = self._in_view()
         pets, pets_unknown = self._pets_in_view()
-        # An unrecognized (or too short) voice with one known face in view and
-        # nobody else: that person's facts answer first-person questions.
-        facts_for = speaker
-        by_face = ''   # a known face the speech bearing picked out of several
-        if speaker in ('', UNKNOWN_VOICE) and utt is not None and \
-                utt.how == 'doa' and utt.speaker.name:
-            facts_for = by_face = utt.speaker.name
-        elif speaker in ('', UNKNOWN_VOICE) and len(seen) == 1 and not unknown:
-            facts_for = seen[0]
         if self.prefetch_enabled:
             try:
-                context, st = self.prefetcher.build(text, speaker=facts_for)
+                # First-person questions are answered from the speaker's facts
+                # (nobody's, when the speaker may be someone else).
+                context, st = self.prefetcher.build(text, speaker=who.facts_for)
                 if not st.get('skipped') or st['skills']:
                     late = f", late={','.join(st['late'])}" if st['late'] else ''
                     self.get_logger().info(
@@ -1038,20 +1063,11 @@ class AgentNode(Node):
                 self.get_logger().warn(f'prefetch failed: {e}')
         tl.mark('prefetch')
         model_text = f'({note})\n\n{text}' if note else text
-        if by_face:
-            # The voice didn't say, but the speech came from this known face.
-            model_text = f'(Speaking: {by_face}, recognized by face)\n{model_text}'
-            with self._lock:
-                self._episode_speakers.add(by_face)
-        elif speaker == UNKNOWN_VOICE:
-            model_text = ("(Voice not recognized: don't assume who is speaking.)\n"
-                          + model_text)
-        elif speaker:
-            # A recognized voice (alfie_asr speaker ID).
-            model_text = f'(Speaking: {speaker})\n{model_text}'
-            with self._lock:
-                self._episode_speakers.add(speaker)
-        seeing = self._seeing_line(seen, unknown, pets, pets_unknown)
+        if who.line:
+            # Who is speaking now, and whether that changed (participants.py).
+            model_text = f'{who.line}\n{model_text}'
+        seeing = self._seeing_line(self._placed(seen, unknown), unknown,
+                                   pets, pets_unknown)
         if seeing:
             model_text = f'{seeing}\n{model_text}'
         around = self.ambient.line() if self.ambient_enabled else ''
@@ -1059,6 +1075,9 @@ class AgentNode(Node):
             model_text = f'{around}\n{model_text}'
         if context:
             model_text = f'{context}\n\n{model_text}'
+        self.convlog.event('turn', turn=my_turn, heard=text,
+                           speaker=dataclasses.asdict(who), message=model_text,
+                           history=history, prefetch=st)
         clauses = ClauseStream()
         spoken = []
         style = ['']   # set by a <style:...> marker, kept for the rest of the reply
@@ -1111,17 +1130,23 @@ class AgentNode(Node):
                 taint_tools=tools.TAINTING_TOOLS,
                 motion_tools=tools.MOTION_TOOLS,
                 tools=self._tool_specs,
+                trace=lambda ev, **f: self.convlog.event(ev, turn=my_turn, **f),
             )
             if reply is not None:
                 say_all(clauses.flush())
         except Exception as e:
             self.get_logger().error(f'Turn failed: {e}')
+            self.convlog.event('error', turn=my_turn, error=str(e))
         finally:
             # Always close the reply so TTS drops `speaking` after the last clause.
             self._end_reply(my_turn)
 
         if not self._is_current(my_turn):
+            self.convlog.event('reply', turn=my_turn, superseded=True,
+                               spoken=spoken, reply=reply)
             return  # superseded by a newer turn or a barge-in
+        self.convlog.event('reply', turn=my_turn, spoken=spoken, reply=reply,
+                           unsaid=struck[0] or None, timeline=tl.marks)
 
         tl.mark('done')
         self._turn_running = False
@@ -1140,7 +1165,7 @@ class AgentNode(Node):
         if said:
             self._last_reply = said
             with self._lock:
-                self._episode_turns.append({"role": "user", "content": text})
+                self._episode_turns.append(user_turn(text, who))
                 self._episode_turns.append({"role": "assistant", "content": said})
                 # Bound active depth by tokens, not a fixed pair count.
                 self._episode_turns = harness.budget_trim(
@@ -1319,7 +1344,7 @@ class AgentNode(Node):
         unknown = 0
         for f in msg.faces:
             if f.name:
-                self._faces_seen[f.name] = now
+                self._faces_seen[f.name] = (now, (f.x0 + f.x1) / 2.0)
             else:
                 unknown += 1
         self._faces_unknown = unknown
@@ -1329,9 +1354,19 @@ class AgentNode(Node):
         """Known names in view within the window, and unnamed faces now."""
         now = time.monotonic()
         w = self.face_seen_window_s
-        names = sorted(n for n, t in list(self._faces_seen.items()) if now - t <= w)
+        names = sorted(n for n, (t, _) in list(self._faces_seen.items())
+                       if now - t <= w)
         unknown = self._faces_unknown if now - self._faces_t <= w else 0
         return names, unknown
+
+    def _placed(self, names, unknown=0):
+        """``names`` with where each is ('Alan ahead'), when there is more
+        than one face to tell apart."""
+        if len(names) + unknown < 2:
+            return list(names)
+        seen = dict(self._faces_seen)
+        return [f'{n} {where_in_view(seen[n][1])}' if n in seen else n
+                for n in names]
 
     def _on_pets(self, msg):
         now = time.monotonic()
@@ -1451,29 +1486,32 @@ class AgentNode(Node):
         Fires when the follow-up window has lapsed with un-compacted turns: hands
         the episode off for background summarization and resets active context.
         """
-        if not self.compaction_enabled:
-            return
+        self.convlog.maybe_purge()
         now = time.monotonic()
         with self._lock:
             if self._window_open(now):
                 return                      # window still open / turn running
-            if not self._episode_turns:
-                return                      # nothing to compact
+            if not self._episode_turns or not self.compaction_enabled:
+                # Nothing to compact: the conversation (if any) is over.
+                if not self._episode_turns and not (self._generating or self._speaking):
+                    self.convlog.close('idle')
+                return
             if self._compacting or self._generating or self._speaking:
                 return                      # a turn/TTS/compaction is in flight
             turns = self._episode_turns
-            speakers = sorted(self._episode_speakers)
+            speakers = self.roster.names()
             self._episode_turns = []        # hard reset of active context
-            self._episode_speakers = set()
+            self.roster.reset()
             self._episode_system_prompt = self.system_prompt
             self._interrupt_note = None
             self._compacting = True
         self.get_logger().info(
             f'Episode idle; compacting {len(turns) // 2} turn(s) into memory.')
-        threading.Thread(target=self._compact, args=(turns, speakers),
+        logged = self.convlog.close('idle')
+        threading.Thread(target=self._compact, args=(turns, speakers, logged),
                          daemon=True).start()
 
-    def _compact(self, turns, speakers=()):
+    def _compact(self, turns, speakers=(), logged=None):
         try:
             res = memory.record_episode(
                 turns,
@@ -1483,6 +1521,8 @@ class AgentNode(Node):
             )
             if res:
                 self.get_logger().info(f"Stored memory: {res['summary']}")
+                self.convlog.write_to(logged, 'summary', summary=res['summary'],
+                                      facts=res['facts'])
         except Exception as e:
             self.get_logger().error(f'Compaction failed: {e}')
         finally:

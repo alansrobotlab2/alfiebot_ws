@@ -112,9 +112,10 @@ _TOOLS = [
         "name": "learn_person",
         "description": "Learn someone's voice and/or face so you recognize them "
                        "('learn me, I'm Sam', 'remember my face'). what: both "
-                       "(default), voice or face. A voice needs a few sentences "
-                       "said first; a face needs them facing you within about a "
-                       "metre. forget=true deletes it.",
+                       "(default), voice or face. A voice is learned from whoever "
+                       "just asked, so the person must ask for themselves, after "
+                       "saying a few sentences; a face needs them facing you "
+                       "within about a metre. forget=true deletes it.",
         "parameters": {
             "type": "object",
             "properties": {"name": {"type": "string"},

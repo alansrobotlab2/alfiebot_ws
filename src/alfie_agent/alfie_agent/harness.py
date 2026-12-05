@@ -294,8 +294,13 @@ def parse_summary(raw):
     return {"summary": text.strip()[:400], "facts": []}
 
 
-def _speakers_note(speakers):
+def _speakers_note(speakers, labelled=False):
     speakers = sorted(set(speakers))
+    if labelled:
+        # agent_node keeps who said each turn (participants.py).
+        return ("Each line starts with who said it. 'Someone' is a person Alfie "
+                "could not identify: do not put their lines down to a named "
+                "person. A name marked (probably) is a guess. ")
     if len(speakers) == 1:
         return f"The user in this conversation is {speakers[0]}. "
     if speakers:
@@ -304,23 +309,42 @@ def _speakers_note(speakers):
     return ""
 
 
+def _transcript(turns):
+    """``(text, labelled)``: the turns as 'Who: what' lines.
+
+    User turns that carry a speaker (participants.user_turn) are labelled with
+    it; once any turn is, the unattributed ones read 'Someone', not 'User'.
+    """
+    labelled = any(t.get("speaker") or t.get("speaker_guess") for t in turns)
+    lines = []
+    for t in turns:
+        if t.get("role") != "user":
+            who = "Alfie"
+        elif t.get("speaker"):
+            who = t["speaker"]
+        elif t.get("speaker_guess"):
+            who = f"{t['speaker_guess']} (probably)"
+        else:
+            who = "Someone" if labelled else "User"
+        lines.append(f"{who}: {t.get('content', '')}")
+    return "\n".join(lines), labelled
+
+
 def summarize(turns, llm, *, max_tokens=256, speakers=()):
     """
     Summarize an episode's turns into ``{"summary", "facts"}`` via the LLM.
 
     Runs off the conversation critical path (idle compaction). Returns an empty
-    summary if the call is cancelled or yields nothing. ``speakers`` are the
-    voices recognized in the episode (alfie_asr speaker ID), so facts are filed
-    under the person rather than ``User``.
+    summary if the call is cancelled or yields nothing. Lines are attributed to
+    whoever said them when the turns say so; otherwise ``speakers`` (the
+    people identified in the episode) is all the summarizer is told, so facts
+    are filed under the person rather than ``User``.
     """
-    convo = "\n".join(
-        f"{'User' if t.get('role') == 'user' else 'Alfie'}: {t.get('content', '')}"
-        for t in turns
-    )
+    convo, labelled = _transcript(turns)
     messages = [
         {"role": "system", "content": _SUMMARIZER_SYS},
-        {"role": "user", "content": convo + "\n\n" + _speakers_note(speakers)
-         + _SUMMARIZER_INSTR},
+        {"role": "user", "content": convo + "\n\n"
+         + _speakers_note(speakers, labelled) + _SUMMARIZER_INSTR},
     ]
     raw = llm.stream_completion(messages, is_current=lambda: True,
                                 max_tokens=max_tokens)
@@ -332,7 +356,7 @@ def summarize(turns, llm, *, max_tokens=256, speakers=()):
 def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
              logger=None, max_tool_iters=4, max_tokens=None, on_text=None,
              on_tool=None, on_first_delta=None, taint_tools=frozenset(),
-             motion_tools=frozenset(), tools=None):
+             motion_tools=frozenset(), tools=None, trace=None):
     """
     Run one conversational turn, resolving any tool calls.
 
@@ -355,8 +379,19 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
 
     ``tools`` (the specs given to the prompt builder) lets native-form string
     arguments stay strings; without it, values that parse as JSON are decoded.
+
+    ``trace(ev, **fields)`` records what happened, for the conversation log
+    (convlog.py): ``gen`` (each generation's raw output), ``tool`` (each call
+    with its result), ``refused`` and ``bad_call``.
     """
     param_types = param_types_of(tools)
+
+    def note(ev, **fields):
+        if trace is not None:
+            try:
+                trace(ev, **fields)
+            except Exception:   # the log must never break a turn
+                pass
     messages = ([{"role": "system", "content": system_prompt}]
                 + list(history)
                 + [{"role": "user", "content": user_text}])
@@ -397,7 +432,11 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
         prompt_tok = sum(approx_tokens(m.get("content", "")) for m in messages)
         raw = generate()
         if raw is None:
+            note('gen', i=gen, raw=None, s=round(time.monotonic() - t0, 3),
+                 cancelled=True)
             return None  # cancelled mid-stream
+        note('gen', i=gen, raw=raw, s=round(time.monotonic() - t0, 3),
+             prompt_tok=prompt_tok)
         if logger:
             dt = time.monotonic() - t0
             logger(f"gen {gen}: {dt:.2f}s (prompt ~{prompt_tok} tok, "
@@ -421,25 +460,31 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
                 return None
             name = call.get("name")
             if call.get("error") or not name:
-                pairs.append((name or "unknown",
-                              {"error": call.get("error", "invalid tool call")}))
+                err = {"error": call.get("error", "invalid tool call")}
+                note('bad_call', name=name, call=call, result=err)
+                pairs.append((name or "unknown", err))
                 continue
             if logger:
                 logger(f"tool call: {name}({call['arguments']})")
             if tainted and name in motion_tools:
                 if logger:
                     logger(f"refused {name}: web content entered this turn")
-                pairs.append((name, {"error": (
+                err = {"error": (
                     "refused: movement is disabled for the rest of this turn "
                     "because it read web or relayed content; ask the user to "
-                    "repeat the request")}))
+                    "repeat the request")}
+                note('refused', name=name, args=call['arguments'], result=err)
+                pairs.append((name, err))
                 continue
             if on_tool is not None:
                 on_tool(name)
+            t_tool = time.monotonic()
             try:
                 result = call_tool(name, call["arguments"])
             except Exception as e:  # tools shouldn't raise, but never crash a turn
                 result = {"error": f"tool {name} raised: {e}"}
+            note('tool', name=name, args=call["arguments"], result=result,
+                 s=round(time.monotonic() - t_tool, 3))
             if name in taint_tools:
                 tainted = True
             pairs.append((name, result))
@@ -451,7 +496,10 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
     messages.append({"role": "user",
                      "content": "Answer now in plain spoken language without "
                                 "calling any more tools."})
+    t0 = time.monotonic()
     raw = generate()
+    note('gen', i=max_tool_iters, raw=raw, s=round(time.monotonic() - t0, 3),
+         forced_final=True, cancelled=raw is None)
     if raw is None:
         return None
     if logger:
