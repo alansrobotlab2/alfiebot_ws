@@ -1,5 +1,6 @@
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, TimerAction
+from launch.actions import (DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription,
+                            TimerAction)
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
@@ -99,6 +100,25 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'launch_episode_manager', default_value='true',
             description='Start the GR00T episode manager (alfie_gr00t episode_manager)'),
+
+        # Stereo depth + nvblox (alfie_depth): ESS on the full-resolution eyes,
+        # ~4 GB, first in line for the OOM killer. Run through its supervisor,
+        # which restarts the whole pipeline after a container crash (launch
+        # respawn would bring the container back without its components).
+        DeclareLaunchArgument(
+            'launch_depth', default_value='true',
+            description='Start stereo depth + nvblox (alfie_depth, supervised)'),
+        # Mapping/localization + Nav2 (alfie_nav), in LOCALIZATION mode on
+        # ~/alfie_maps/<nav_map>.db: never changes the map; starts nothing if the
+        # map does not exist yet. Needs launch_depth. Off until the first map is
+        # built and Nav2 has been tested on the floor; build maps by hand:
+        #   ros2 launch alfie_nav nav.launch.py map:=home use_nav2:=false
+        DeclareLaunchArgument(
+            'launch_nav', default_value='false',
+            description='Start RTAB-Map localization + Nav2 (alfie_nav)'),
+        DeclareLaunchArgument(
+            'nav_map', default_value='home',
+            description='Map for launch_nav: ~/alfie_maps/<nav_map>.db'),
 
         # Robot State Publisher - publishes URDF to /robot_description and TF transforms
         Node(
@@ -520,6 +540,26 @@ def generate_launch_description():
             sigterm_timeout='5',
             sigkill_timeout='10',
             respawn=True
+        ),
+
+        # Stereo depth (see launch_depth above). Not a package dependency:
+        # alfie_depth depends on alfie_bringup, so it is started by name.
+        ExecuteProcess(
+            cmd=['ros2', 'run', 'alfie_depth', 'depth'],
+            name='depth',
+            output='screen',
+            sigterm_timeout='15',   # the supervisor stops the pipeline cleanly
+            sigkill_timeout='20',
+            condition=IfCondition(LaunchConfiguration('launch_depth')),
+        ),
+
+        # Localization + Nav2 (see launch_nav above); also started by name.
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(PathJoinSubstitution([
+                FindPackageShare('alfie_nav'), 'launch', 'nav.launch.py'])),
+            launch_arguments={'map': LaunchConfiguration('nav_map'),
+                              'mode': 'localization'}.items(),
+            condition=IfCondition(LaunchConfiguration('launch_nav')),
         ),
 
         # ------------------------------------------------------------------
