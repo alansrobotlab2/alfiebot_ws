@@ -172,6 +172,8 @@ def generate_launch_description():
                 'output_tensor_names': ['output_left', 'output_conf'],
                 'output_binding_names': ['output_left', 'output_conf'],
                 'force_engine_update': False,
+                # Output: disparity + confidence, one float32 plane each.
+                **pool(2 * DEPTH_BYTES),
                 'verbose': False,
             }]),
         ComposableNode(
