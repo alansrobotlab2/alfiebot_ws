@@ -81,6 +81,7 @@
       tool:   {priority: 110, timeout: 0.5}
       vr:     {priority: 100, timeout: 0.2}
       groot:  {priority: 50, timeout: 0.2}
+      nav:    {priority: 40, timeout: 0.5}   # alfie_nav nav_head: eyes on the path while driving
       agent:  {priority: 30, timeout: 0.5}
       idle:   {priority: 10, timeout: 0.5}
     back:

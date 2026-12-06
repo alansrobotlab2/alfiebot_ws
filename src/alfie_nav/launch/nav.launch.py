@@ -27,8 +27,7 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, GroupAction, LogInfo, OpaqueFunction
-from launch.conditions import IfCondition
+from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -51,7 +50,7 @@ NAV2_NODES = [
 ]
 
 
-def rtabmap_node(context):
+def build(context):
     name = LaunchConfiguration('map').perform(context)
     mode = LaunchConfiguration('mode').perform(context)
     fresh = LaunchConfiguration('fresh').perform(context).lower() == 'true'
@@ -60,7 +59,11 @@ def rtabmap_node(context):
     os.makedirs(MAP_DIR, exist_ok=True)
     db = os.path.join(MAP_DIR, f'{name}.db')
     if mode == 'localization' and not os.path.isfile(db):
-        raise RuntimeError(f'no map to localize in: {db} (build it with mode:=mapping)')
+        # Not an exception: bringup includes this launch, and a missing map must
+        # not take the rest of the robot down with it.
+        return [LogInfo(msg=f'alfie_nav: NOT STARTED, no map to localize in: {db} '
+                            f'(build it: ros2 launch alfie_nav nav.launch.py map:={name} '
+                            'use_nav2:=false)')]
 
     localizing = mode == 'localization'
     params = [
@@ -71,7 +74,7 @@ def rtabmap_node(context):
     ]
     args = ['--delete_db_on_start'] if fresh and not localizing else []
     what = 'new map' if args else ('localizing in' if localizing else 'mapping into')
-    return [
+    return nav2_nodes(context) + [
         LogInfo(msg=f'rtabmap: {what} {db}'),
         # The frame RTAB-Map tracks: follows the head, so sweeps add views.
         Node(package='alfie_nav', executable='view_frame', name='view_frame', namespace=NS,
@@ -88,10 +91,34 @@ def rtabmap_node(context):
     ]
 
 
-def generate_launch_description():
+def nav2_nodes(context):
+    """The Nav2 servers, nav_head and their lifecycle manager (unless use_nav2:=false)."""
+    if LaunchConfiguration('use_nav2').perform(context).lower() != 'true':
+        return []
     nav2_params = os.path.join(get_package_share_directory('alfie_nav'), 'config', 'nav2.yaml')
-    use_nav2 = LaunchConfiguration('use_nav2')
+    # Separate processes, respawned; the lifecycle manager re-activates a
+    # respawned server (attempt_respawn_reconnection).
+    return [
+        Node(package=pkg, executable=exe, name=name, namespace=NS, output='screen',
+             emulate_tty=True, respawn=True, respawn_delay=2.0,
+             parameters=[nav2_params], remappings=TF_REMAPS + remaps)
+        for pkg, exe, name, remaps in NAV2_NODES
+    ] + [
+        # Head down and along the path while a goal runs (mux source "nav").
+        Node(package='alfie_nav', executable='nav_head', name='nav_head', namespace=NS,
+             output='screen', emulate_tty=True, respawn=True, respawn_delay=2.0,
+             remappings=TF_REMAPS),
+        Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
+             name='lifecycle_manager_navigation', namespace=NS, output='screen',
+             emulate_tty=True,
+             parameters=[{'autostart': True,
+                          'node_names': [name for _, _, name, _ in NAV2_NODES],
+                          'bond_timeout': 4.0,
+                          'attempt_respawn_reconnection': True}]),
+    ]
 
+
+def generate_launch_description():
     args = [
         DeclareLaunchArgument('map', default_value='home',
                               description='Map name: ~/alfie_maps/<map>.db'),
@@ -103,21 +130,4 @@ def generate_launch_description():
                               description='false: SLAM only (drive by VR/joystick)'),
     ]
 
-    # Separate processes, respawned; the lifecycle manager re-activates a
-    # respawned server (attempt_respawn_reconnection).
-    nav2 = GroupAction(condition=IfCondition(use_nav2), actions=[
-        Node(package=pkg, executable=exe, name=name, namespace=NS, output='screen',
-             emulate_tty=True, respawn=True, respawn_delay=2.0,
-             parameters=[nav2_params], remappings=TF_REMAPS + remaps)
-        for pkg, exe, name, remaps in NAV2_NODES
-    ] + [
-        Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
-             name='lifecycle_manager_navigation', namespace=NS, output='screen',
-             emulate_tty=True,
-             parameters=[{'autostart': True,
-                          'node_names': [name for _, _, name, _ in NAV2_NODES],
-                          'bond_timeout': 4.0,
-                          'attempt_respawn_reconnection': True}]),
-    ])
-
-    return LaunchDescription(args + [OpaqueFunction(function=rtabmap_node), nav2])
+    return LaunchDescription(args + [OpaqueFunction(function=build)])

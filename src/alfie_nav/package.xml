@@ -23,6 +23,9 @@
   <exec_depend>nav2_navfn_planner</exec_depend>
   <exec_depend>nav2_map_server</exec_depend>
   <exec_depend>nvblox_nav2</exec_depend>
+  <exec_depend>alfie_msgs</exec_depend>
+  <exec_depend>action_msgs</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
 
   <test_depend>python3-pytest</test_depend>
   <test_depend>python3-yaml</test_depend>

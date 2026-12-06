@@ -105,6 +105,7 @@ DEFAULT_SOURCES: Dict[str, Dict[str, dict]] = {
              'tool': {'priority': 110, 'timeout': 0.5},
              'vr': {'priority': 100, 'timeout': 0.2},
              'groot': {'priority': 50, 'timeout': 0.2},
+             'nav': {'priority': 40, 'timeout': 0.5},
              'agent': {'priority': 30, 'timeout': 0.5},
              'idle': {'priority': 10, 'timeout': 0.5}},
     'back': {'init': {'priority': 120, 'timeout': 0.5},
