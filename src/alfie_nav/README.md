@@ -37,7 +37,7 @@ Maps are stored as RTAB-Map databases in `~/alfie_maps/<map>.db`. Each database 
 3. Watch `/alfie/nav/info` in Foxglove, or the `rtabmap` log for "loop closure". Each closure snaps the accumulated drift out.
 4. Stop the launch. The database is saved when it exits.
 
-RTAB-Map adds a node every 10 cm or 6° of base motion. Turning the head alone adds nothing, so look where you drive.
+RTAB-Map adds a view every 10 cm of travel or 6° of turn. It tracks `view_footprint` (published by `view_frame`), which is the camera's heading flattened onto the floor. Turning the head therefore counts as turning: a head sweep from one spot (for example during `learn_room`) adds a view every 6°. Images taken while the head moves fast are blurry and give fewer features, so pausing at each stop helps.
 
 To export the 2D grid for other tools:
 
@@ -102,5 +102,6 @@ Set the 3D panel's display frame to `map`.
 
 - **One forward camera.** Obstacles behind or beside Alfie are only known from earlier views (nvblox keeps 5 m around him). Behaviors that reverse (backup) rely on that memory.
 - **The head must look ahead while driving.** Other nodes (idle behavior, room sweeps) can steer the head away. The map stays correct because the TF follows the head, but the robot is blind ahead.
+- **Head pitch alone adds nothing.** Only the heading counts. Looking up or down from the same heading does not trigger a new view, and looking within about 17° of straight up or down holds the last heading.
 - **Wheel-only odometry.** RTAB-Map corrects drift visually between nodes and at loop closures. For better odometry, bringup's `foundations.launch.py use_ekf:=true` fuses the BNO085 gyro.
 - **Stereo range.** Depth is trusted to 3 m. Featureless walls give little depth or visual matching, and long bare corridors can fail to localize.
