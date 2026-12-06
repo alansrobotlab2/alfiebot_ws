@@ -63,6 +63,12 @@
     Grid/RayTracing: "true"             # clear free space along each ray
     Grid/CellSize: "0.05"
     Grid/RangeMax: "3.0"                # stereo error grows with z^2; nvblox uses 3 m too
+    Grid/RangeMin: "0.3"                # nothing real is this close to the eyes
+    # Alfie's own body (base, tucked arms) out of the grid: a sideways look
+    # (explore's look-around) can catch the arms at the edge of the view.
+    Grid/FootprintLength: "0.30"
+    Grid/FootprintWidth: "0.32"
+    Grid/FootprintHeight: "1.3"
     Grid/DepthDecimation: "2"
     Grid/MaxGroundHeight: "0.10"        # below = floor (free); matches nvblox's 0.1 m slice floor
     Grid/MaxObstacleHeight: "1.3"       # just above the head

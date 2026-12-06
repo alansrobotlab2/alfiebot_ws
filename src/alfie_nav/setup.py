@@ -24,5 +24,6 @@ setup(
     entry_points={'console_scripts': [
         'view_frame = alfie_nav.view_frame_node:main',
         'nav_head = alfie_nav.nav_head_node:main',
+        'explore = alfie_nav.explore_node:main',
     ]},
 )

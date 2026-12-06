@@ -46,6 +46,35 @@ ros2 run nav2_map_server map_saver_cli -t /alfie/nav/map -f ~/alfie_maps/home \
   --ros-args -r /tf:=/alfie/tf -r /tf_static:=/alfie/tf_static
 ```
 
+## Letting Alfie map on his own
+
+`explore` needs alfie_nav in **mapping** mode. It has two modes:
+
+```bash
+ros2 launch alfie_nav nav.launch.py map:=home                     # mapping + Nav2
+ros2 run alfie_nav explore --ros-args -p mode:=look_around        # "map this room"
+ros2 run alfie_nav explore                                        # explore
+```
+
+- **`look_around`** ("map this room") does not drive. The head sweeps all the way around twice, holding still at every 45° stop:
+  - level, for walls and furniture, and the visual features RTAB-Map localizes with;
+  - pitched 0.35 rad down, for the floor within about 1 m, which a level gaze misses.
+
+  It has 17 stops and takes about 40 s. Each stop adds a view, because RTAB-Map tracks `view_footprint`.
+- **`explore`** looks around, then repeats a cycle:
+  1. Pick the best reachable frontier in `/alfie/nav/map`. A frontier is free space bordering unknown space. Frontiers are scored by size against path length, must have 0.25 m clearance from obstacles, and must be at least 0.4 m wide.
+  2. Drive there with Nav2, with the head down along the path.
+  3. Look around.
+
+  It stops when no frontier is left, after `max_minutes` (20), after `max_goals` (40), or after `max_failures` (4) failed goals in a row. Then it drives back to the start, which also closes RTAB-Map's loop. A goal is never retried, whether it succeeded or failed.
+
+Supervise the first runs:
+- VR, the joystick and GR00T outrank Nav2 in the mux. Taking the controls stalls the goal, which then fails and is skipped.
+- Ctrl+C (or SIGTERM) cancels the goal and stops.
+- Stairs and drop-offs are invisible to this setup, because only obstacles above the floor are mapped. Block them off.
+
+Progress is published on `/alfie/nav/explore/status`, and the current target on `/alfie/nav/explore/goal`.
+
 ## Navigating
 
 Send a goal in the `map` frame to `/alfie/nav/goal_pose` (Foxglove "Publish pose"). You can also use the `/alfie/nav/navigate_to_pose` action:
