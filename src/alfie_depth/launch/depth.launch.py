@@ -34,7 +34,7 @@ from launch.events import Shutdown
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import ComposableNodeContainer, LoadComposableNodes, Node
-from launch_ros.descriptions import ComposableNode
+from launch_ros.descriptions import ComposableNode, ParameterValue
 
 NS = '/alfie/depth'
 IMAGE_W, IMAGE_H = 352, 256          # camera wide streams (GR00T size)
@@ -112,6 +112,7 @@ def generate_launch_description():
     threshold = LaunchConfiguration('threshold')
     use_nvblox = LaunchConfiguration('use_nvblox')
     use_points = LaunchConfiguration('use_points')
+    points_leaf = ParameterValue(LaunchConfiguration('points_leaf_m'), value_type=float)
 
     args = [
         DeclareLaunchArgument('rate_hz', default_value='10.0',
@@ -124,6 +125,9 @@ def generate_launch_description():
         DeclareLaunchArgument('use_nvblox', default_value='true'),
         DeclareLaunchArgument('use_points', default_value='true',
                               description='Publish the live colored point cloud.'),
+        DeclareLaunchArgument('points_leaf_m', default_value='0.03',
+                              description='Point cloud voxel size (m); smaller = '
+                                          'denser and more bandwidth.'),
     ]
 
     stereo_decode = Node(
@@ -192,11 +196,14 @@ def generate_launch_description():
             parameters=[pool(DEPTH_BYTES)]),
     ]
 
-    # Live colored cloud of the current stereo frame (Foxglove/RViz), at the ESS
-    # resolution so it lines up with the disparity. PointCloudNode emits an
-    # organized cloud with NaN for every low-confidence pixel (~70%), which
-    # Foxglove flags; the PassThrough drops those and anything past the trusted
-    # range, publishing a dense cloud on `points`.
+    # Live colored cloud of the current stereo frame (Foxglove/RViz).
+    # PointCloudNode emits an organized cloud (2.2 MB, NaN for every
+    # low-confidence pixel). The VoxelGrid drops the NaNs and anything past the
+    # trusted range and keeps one point per points_leaf_m cube, publishing
+    # `points`: ~0.1 MB a message at 3 cm. Without the downsampling it was
+    # 1.8 MB x 10 Hz = 18 MB/s, which backed up the Foxglove websocket until
+    # every panel, the camera feeds included, ran seconds behind (2026-12-05).
+    # View `points`, not `points_organized`.
     points = LoadComposableNodes(
         target_container=f'{NS}/depth_container',
         condition=IfCondition(use_points),
@@ -212,11 +219,11 @@ def generate_launch_description():
                             ('points2', 'points_organized')]),
             ComposableNode(
                 name='points_filter', namespace=NS, package='pcl_ros',
-                plugin='pcl_ros::PassThrough',
+                plugin='pcl_ros::VoxelGrid',
                 parameters=[{'filter_field_name': 'z',  # optical frame: z = range
                              'filter_limit_min': 0.1,
                              'filter_limit_max': 3.0,
-                             'keep_organized': False}],
+                             'leaf_size': points_leaf}],
                 remappings=[('input', 'points_organized'), ('output', 'points')]),
         ],
     )
