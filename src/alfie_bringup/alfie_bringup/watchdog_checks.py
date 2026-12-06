@@ -657,10 +657,12 @@ def create_health_checks() -> Dict[str, HealthCheck]:
     # Jetson Resource Monitors
     # ========================================================================
     
+    # The full stack sits near 88-92% by design (LLM 25 GB + GR00T 14 GB of
+    # 62.7 GB), so 90% warned constantly. 95% leaves ~3 GB, 98% ~1.3 GB.
     health_checks['jetson_ram'] = ThresholdMonitor(
         name='Jetson RAM',
-        warn_percent=90.0,
-        critical_percent=95.0
+        warn_percent=95.0,
+        critical_percent=98.0
     )
     
     health_checks['jetson_swap'] = ThresholdMonitor(
