@@ -26,10 +26,18 @@ import os
 import threading
 import time
 
+
 MERGE_M = 0.75        # a new pose this close to one of the same place replaces it
 MAX_POSES = 8         # per place; the oldest goes
 NEAR_M = 4.0          # a sighting farther than this from every place has no place
 SEEN_EVERY_S = 10.0   # sightings of one name are saved at most this often
+
+
+def _stamp_of(path):
+    """Changes whenever the file is replaced (os.replace makes a new inode),
+    even within the filesystem's timestamp resolution."""
+    st = os.stat(path)
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
 def normalize(name):
@@ -58,7 +66,7 @@ class PlaceStore:
     def _load(self):
         """Re-read the file if it changed (caller holds the lock or is __init__)."""
         try:
-            stamp = os.stat(self.path).st_mtime_ns
+            stamp = _stamp_of(self.path)
         except OSError:
             return
         if stamp == self._stamp:
@@ -80,7 +88,7 @@ class PlaceStore:
             json.dump(self._data, f, indent=1, sort_keys=True)
         os.replace(tmp, self.path)
         try:
-            self._stamp = os.stat(self.path).st_mtime_ns
+            self._stamp = _stamp_of(self.path)
         except OSError:
             self._stamp = None
 

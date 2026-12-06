@@ -8,7 +8,8 @@ Mapping, localization and navigation for Alfie.
            tracks view_footprint (view_frame): turning the head adds views
                                                                 v
     Nav2 (/alfie/nav): planner on map + nvblox slice, MPPI controller on the
-      nvblox slice -> velocity_smoother -> /alfie/cmd/base/nav -> command mux
+      nvblox slice -> velocity_smoother -> guard (drop-offs) -> /alfie/cmd/base/nav
+      -> command mux; guard also publishes the no-go zones (keepout filter)
 
 Needs the bringup (cameras, odom->base_footprint, robot TF, command mux) and
 the depth pipeline (`ros2 run alfie_depth depth`) already running.
@@ -44,9 +45,9 @@ NAV2_NODES = [
     ('nav2_behaviors', 'behavior_server', 'behavior_server', [('cmd_vel', 'cmd_vel_nav')]),
     ('nav2_bt_navigator', 'bt_navigator', 'bt_navigator', []),
     ('nav2_waypoint_follower', 'waypoint_follower', 'waypoint_follower', []),
-    # Smoothed velocity goes straight to the mux's "nav" source.
+    # Smoothed velocity goes through the guard (drop-offs) to the mux's "nav" source.
     ('nav2_velocity_smoother', 'velocity_smoother', 'velocity_smoother',
-     [('cmd_vel', 'cmd_vel_nav'), ('cmd_vel_smoothed', '/alfie/cmd/base/nav')]),
+     [('cmd_vel', 'cmd_vel_nav')]),
 ]
 
 
@@ -104,6 +105,11 @@ def nav2_nodes(context):
              parameters=[nav2_params], remappings=TF_REMAPS + remaps)
         for pkg, exe, name, remaps in NAV2_NODES
     ] + [
+        # No-go zones (keepout mask), drop-offs, and the velocity gate to the mux.
+        Node(package='alfie_nav', executable='guard', name='guard', namespace=NS,
+             output='screen', emulate_tty=True, respawn=True, respawn_delay=1.0,
+             parameters=[{'map': LaunchConfiguration('map').perform(context)}],
+             remappings=TF_REMAPS),
         # Head down and along the path while a goal runs (mux source "nav").
         Node(package='alfie_nav', executable='nav_head', name='nav_head', namespace=NS,
              output='screen', emulate_tty=True, respawn=True, respawn_delay=2.0,

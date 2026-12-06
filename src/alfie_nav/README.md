@@ -66,12 +66,18 @@ ros2 run alfie_nav explore                                        # explore
   2. Drive there with Nav2, with the head down along the path.
   3. Look around.
 
+  After every look-around the level views go to alfie_room (`/capture`, then
+  `/classify`, `room_url` http://localhost:8182). A confident room (0.1 ahead
+  of the runner-up) becomes a place on the map (`src: explore`), so rooms
+  taught once by name get labeled wherever explore finds them. `label_rooms:=false`
+  turns it off; without alfie_room it just warns.
+
   It stops when no frontier is left, after `max_minutes` (20), after `max_goals` (40), or after `max_failures` (4) failed goals in a row. Then it drives back to the start, which also closes RTAB-Map's loop. A goal is never retried, whether it succeeded or failed.
 
 Supervise the first runs:
 - VR, the joystick and GR00T outrank Nav2 in the mux. Taking the controls stalls the goal, which then fails and is skipped.
 - Ctrl+C (or SIGTERM) cancels the goal and stops.
-- Stairs and drop-offs are invisible to this setup, because only obstacles above the floor are mapped. Block them off.
+- Drop-offs are only partly covered (see "Safety"): block stairs off with a no-go zone.
 
 Progress is published on `/alfie/nav/explore/status`, and the current target on `/alfie/nav/explore/goal`.
 
@@ -118,6 +124,35 @@ Set the 3D panel's display frame to `map`.
 
 `cloud_map` is the whole map, re-sent on every map update (about 1 Hz). On a big map, subscribe only while you look at it.
 
+## Safety: no-go zones, drop-offs, blocked ways
+
+`guard` (started by nav.launch.py) does three things:
+
+- **No-go zones**: polygons in `~/alfie_maps/<map>.keepout.json`
+  (`keepout.py`), published as the mask for Nav2's KeepoutFilter on both
+  costmaps (`keepout_mask`, `costmap_filter_info`, latched; re-read at 1 Hz).
+  Draw one in Foxglove with "Publish point" (corners in order), then
+  `ros2 service call /alfie/nav/keepout/save std_srvs/srv/Trigger`
+  (`keepout/undo` drops the corners). The agent adds them too: "don't go past
+  here" (`keep_out`) / "you can go there again" (`allow_again`).
+- **Drop-offs** (`drops.py`): depth points more than 0.35 m below the floor,
+  0.3-1.6 m away, at least 6 per 10 cm cell, seen in 3 frames within 2 s, are
+  drops. They are published on `drops` (an obstacle source in both costmaps,
+  remembered 10 s) and gate the velocity.
+- **Velocity gate**: Nav2's smoothed velocity (`cmd_vel_smoothed`) goes
+  through the guard to `/alfie/cmd/base/nav`. Translation toward a drop within
+  0.8 m is zeroed; turning in place passes. If the guard dies Nav2 can't drive.
+
+A goal that fails (a closed door, a blocked hallway) is reported by the agent
+as "the way was blocked, maybe a closed door, or I got stuck", and errands try
+the place's other spots.
+
+The 0.35 m drop threshold is high because the interim stereo calibration puts
+the floor up to 0.3 m low at 1.2-2 m and tilts it a few degrees frame to frame
+(measured 2026-12-06). One step (~0.18 m) is not caught yet: lower `DROP_Z`
+after the full-resolution recalibration. Until then, keep-out zones are the
+real protection at stairs.
+
 ## Parameters
 
 - **`config/rtabmap.yaml`** (sensor topics are in the launch)
@@ -129,6 +164,7 @@ Set the 3D panel's display frame to `map`.
   - Nav2 Jazzy, starting from the `nav2_bringup` defaults.
   - Footprint is 0.26 × 0.29 m, from the URDF chassis, wheels and tucked shoulders. Arms reaching forward are not covered.
   - Both costmaps take nvblox's ESDF slice through `nvblox::nav2::NvbloxCostmapLayer`. The global costmap adds RTAB-Map's map through the static layer.
+  - Both costmaps add `drop_layer` (the guard's `drops`) and the `keepout_filter`.
 
 ## Cost (measured 2026-12-05, idle)
 

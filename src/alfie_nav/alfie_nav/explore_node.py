@@ -35,6 +35,7 @@ import time
 
 import numpy as np
 import rclpy
+import requests
 from action_msgs.msg import GoalStatus
 from alfie_msgs.msg import HeadCmd, HeadState, ServoCmd
 from geometry_msgs.msg import PoseStamped
@@ -50,12 +51,23 @@ from std_msgs.msg import String
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from alfie_nav.frontiers import Grid, find_frontiers, look_around_plan
+from alfie_nav.places import PlaceStore, map_path as places_path
 
 YAW, PITCH = 0, 1          # HeadCmd / HeadState servo order
 
 
 class Stopped(Exception):
     pass
+
+
+def confident_room(data, margin=0.1):
+    """The room alfie_room's /classify is sure of (a clear lead over the
+    runner-up, as the agent's identify_room), else None."""
+    if data.get('unknown') or not data.get('room'):
+        return None
+    if data.get('score', 0.0) - data.get('runner_up_score', 0.0) < margin:
+        return None
+    return data['room']
 
 
 class Explore(Node):
@@ -78,6 +90,11 @@ class Explore(Node):
         self.settle_tol = float(p('settle_tol_rad', 0.05).value)
         self.stop_timeout = float(p('stop_timeout_s', 4.0).value)
         self.base = p('base_frame', 'base_footprint').value
+        # Name the rooms on the way: at every look-around the level views go to
+        # alfie_room, and a confident match becomes a place on the map.
+        self.label_rooms = bool(p('label_rooms', True).value)
+        self.room_url = str(p('room_url', 'http://localhost:8182').value).rstrip('/')
+        self.places = PlaceStore(places_path(str(p('map', 'home').value)))
         if self.mode not in ('explore', 'look_around'):
             raise SystemExit(f"mode must be 'explore' or 'look_around', not {self.mode!r}")
 
@@ -169,17 +186,47 @@ class Explore(Node):
     def look_around(self):
         plan = look_around_plan(self.pitches, self.step_deg)
         self.say(f'looking around: {len(plan)} stops')
-        started, unsettled = time.monotonic(), 0
+        started, unsettled, views = time.monotonic(), 0, []
         try:
             for yaw, pitch in plan:
                 self.head_target = (yaw, pitch)
                 if not self._settle(yaw, pitch):
                     unsettled += 1
                 self._sleep(self.dwell)
+                if self.label_rooms and pitch == self.pitches[0]:
+                    view = self._room('/capture', {'fresh': True, 'label': f'explore {yaw:+.2f}'})
+                    if view and 'capture' in view:
+                        views.append(view['capture'])
         finally:
             self.head_target = None     # the mux hands the head back
         self.say(f'looked around in {time.monotonic() - started:.0f} s'
                  + (f' ({unsettled} stops did not settle)' if unsettled else ''))
+        if views:
+            self._label_room(views)
+
+    def _room(self, path, payload):
+        """POST to alfie_room's HTTP service; the JSON reply or None."""
+        try:
+            r = requests.post(self.room_url + path, json=payload, timeout=(3, 20))
+            data = r.json()
+        except (requests.RequestException, ValueError) as e:
+            self.get_logger().warn(f'room recognition unavailable ({e}); not naming rooms',
+                                   throttle_duration_sec=60.0)
+            return None
+        return data if isinstance(data, dict) and not data.get('error') else None
+
+    def _label_room(self, views):
+        data = self._room('/classify', {'captures': views})
+        pose = self.robot_pose()
+        if not data or pose is None:
+            return
+        room = confident_room(data)
+        if room is None:
+            self.say(f'room here: not sure ({data.get("room")}, '
+                     f'{data.get("score", 0):.2f} vs {data.get("runner_up_score", 0):.2f})')
+            return
+        self.places.add(room, pose[0], pose[1], pose[2], src='explore')
+        self.say(f'this is the {room}: marked on the map')
 
     def _settle(self, yaw, pitch):
         """True once the head is within settle_tol of the target for 0.15 s."""

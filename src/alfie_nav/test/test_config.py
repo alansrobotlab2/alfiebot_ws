@@ -63,6 +63,12 @@ def test_rtabmap_params_are_strings():
 
 def test_velocity_goes_to_the_mux():
     remaps = {name: dict(r) for _, _, name, r in _launch().NAV2_NODES}
-    assert remaps['velocity_smoother']['cmd_vel_smoothed'] == '/alfie/cmd/base/nav'
+    # The smoothed velocity goes through the guard (drop-offs), which publishes
+    # to the mux; the guard is not one of the lifecycle-managed servers.
+    assert 'cmd_vel_smoothed' not in remaps['velocity_smoother']
+    import inspect
+    from alfie_nav import guard_node
+    assert "'/alfie/cmd/base/nav'" in inspect.getsource(guard_node)
+    assert "'cmd_vel_smoothed'" in inspect.getsource(guard_node)
     assert remaps['controller_server']['cmd_vel'] == 'cmd_vel_nav'
     assert remaps['behavior_server']['cmd_vel'] == 'cmd_vel_nav'
