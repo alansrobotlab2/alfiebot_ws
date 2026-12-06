@@ -69,6 +69,8 @@ POSE_TOL = 0.05
 ACTIVATE_GRACE_S = 10.0
 # (speed rad/s, accel rad/s^2, torque raw), as ab_trial.py
 ARM_CFG, GRIP_CFG, HEAD_CFG = (0.8, 3.0, 1000.0), (2.0, 8.0, 200.0), (1.0, 3.0, 500.0)
+GRIP_SQUEEZE = 0.15     # hold: grippers this much more closed than measured
+WATCH_S = 4 * 3600.0    # a "tell me when you see ..." lasts this long
 
 
 class Body:
@@ -81,7 +83,20 @@ class Body:
         self._estopped = estopped
         self._speech_busy = speech_busy
         self.nav = self.eyes = None          # attach_navigation
+        self._caller = None                  # () -> {"name", "bearing"} of the last asker
         self._last_origin = None             # where the last errand started
+        self._reply_wait = None              # (threading.Event, [text]) while an errand listens
+        self._watches = []                   # sighting watches (watch step)
+        self._hold = None                    # {"stop": Event, "grip": [l, r]} while holding
+        self.skill_runner = None             # (name, args) -> result, set by tools/robot.py
+        self.hold_pubs = [
+            node.create_publisher(ArmCmd, 'cmd/left_arm/hold', QoSProfile(
+                depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)),
+            node.create_publisher(ArmCmd, 'cmd/right_arm/hold', QoSProfile(
+                depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)),
+            node.create_publisher(BackCmd, 'cmd/back/hold', QoSProfile(
+                depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)),
+        ]
         self.pose_timeout_s = float(pose_timeout_s)
         self.head_enabled = head_enabled
         self._lock = threading.Lock()
@@ -129,6 +144,7 @@ class Body:
 
         # --- timers ---
         self._timers = {}             # label -> monotonic deadline
+        self._timer_jobs = {}         # label -> {"skill", "args", "every_s", "retries"}
         node.create_timer(0.5, self._timer_tick)
 
     # --- state ------------------------------------------------------------------
@@ -456,6 +472,8 @@ class Body:
         rounds, steps = int(plan["rounds"]), plan["steps"]
         if (refusal := self._start_refusal()):
             return refusal
+        if self.holding():
+            return {"error": "I'm holding something; say 'let go' first"}
         limit_s = rounds * sum(s["max_s"] * s["attempts"] + self.pose_timeout_s
                                for s in steps) + 30.0
         task = {"description": plan["title"], "t0": time.monotonic(),
@@ -672,11 +690,20 @@ class Body:
 
     # --- errands: go / find / say / return on the house map ---------------------------
 
-    def attach_navigation(self, nav, eyes):
-        self.nav, self.eyes = nav, eyes
+    def attach_navigation(self, nav, eyes, caller=None):
+        """``caller()`` -> {"name": voice name or '', "bearing": rad CCW+ in the
+        body frame, or None} of whoever made the current request."""
+        self.nav, self.eyes, self._caller = nav, eyes, caller
+        if hasattr(eyes, 'on_named'):
+            eyes.on_named = self._on_sighting
 
     def run_errand(self, plan):
         """Start an errand plan (skills.resolve, kind errand) on a worker thread."""
+        if [next(iter(st)) for st in plan["steps"]] == ["release"]:
+            # "let go": works with no map, and in the middle of anything.
+            res = self.release_hold()
+            return {"ok": True, "say": (plan.get("say") or {}).get("done") or "OK."} \
+                if res == "ok" else {"error": res}
         if self.nav is None or self.eyes is None:
             return {"error": "I can't run errands: navigation isn't set up"}
         if self._estopped():
@@ -687,11 +714,27 @@ class Body:
             running = self._task
         if running is not None:
             return {"error": f"already doing a task: {running['description']}"}
+        kinds = [next(iter(st)) for st in plan["steps"]]
+        if "task" in kinds:
+            with self._lock:
+                groot = self._groot[1] if self._fresh(self._groot) else None
+            if groot is None or groot.get("state") != "IDLE":
+                return {"error": "the GR00T policy client isn't ready" if groot is None
+                        else f"the policy client is {str(groot.get('state')).lower()}, not idle"}
+            if self.holding():
+                return {"error": "I'm holding something; say 'let go' first"}
         try:
             ctx = errand.prepare(plan, self.nav, self.eyes)
         except errand.ErrandError as e:
             return {"error": str(e)}
         ctx["previous_origin"] = self._last_origin
+        if self._caller is not None:
+            try:
+                ctx["caller"] = self._caller() or {}
+            except Exception:   # noqa: BLE001 - only a hint
+                ctx["caller"] = {}
+        if kinds == ["watch"]:                     # nothing to do now
+            return self._add_watch(ctx)
         title = errand.fill(plan["title"], ctx)
         task = {"description": title, "t0": time.monotonic(),
                 "limit_s": float(plan.get("limit_s") or 900.0),
@@ -725,6 +768,10 @@ class Body:
             act.release_head()
         if origin is not None and task["plan"]["name"] != "go_back":
             self._last_origin = origin
+        with self._lock:
+            self._reply_wait = None
+        if self.groot_active() and not self.task_running_other(task):
+            self.activate_pub.publish(Bool(data=False))
         if msg is None:          # cancelled: task_stop already said why
             return
         with self._lock:
@@ -735,6 +782,169 @@ class Body:
             self._last = (time.monotonic(), task["description"], msg)
         self.node.get_logger().warn(f'{task["description"]} ended: {msg}')
         self._announce(msg)
+
+    def task_running_other(self, task):
+        with self._lock:
+            return self._task is not None and self._task is not task
+
+    # --- errand helpers: answers, GR00T inside an errand, holding, watches ----------------
+
+    def wants_reply(self):
+        """An errand is waiting for someone's answer (agent_node routes the next
+        transcript here instead of to the LLM)."""
+        with self._lock:
+            return self._reply_wait is not None
+
+    def give_reply(self, text):
+        with self._lock:
+            wait = self._reply_wait
+        if wait is None:
+            return False
+        wait[1].append(text)
+        wait[0].set()
+        return True
+
+    def _listen(self, task, seconds):
+        event, got = threading.Event(), []
+        with self._lock:
+            self._reply_wait = (event, got)
+        try:
+            end = time.monotonic() + seconds
+            while time.monotonic() < end:
+                if event.wait(0.1):
+                    return " ".join(got)
+                if task["cancel"].is_set():
+                    return None
+            return ""
+        finally:
+            with self._lock:
+                if self._reply_wait is not None and self._reply_wait[0] is event:
+                    self._reply_wait = None
+
+    def _errand_task(self, task, task_id):
+        """Run one trained GR00T task inside an errand, where Alfie is. 'ok' (the
+        client is left ACTIVE: a hold step or the errand's end stands it down),
+        None if cancelled, else why not."""
+        try:
+            tasks = task_registry.load(task_registry.default_path())
+        except (OSError, ValueError) as e:
+            return f"the task registry didn't load ({e})"
+        entry = tasks.by_id(task_id)
+        if entry is None:
+            return f"I wasn't trained to {task_id.replace('_', ' ')}"
+        step = dict(entry, pose=tasks.start_pose(entry))
+        if not self._pose_reset(task, step["pose"]):
+            return None
+        active = False
+        for attempt in range(1, step["attempts"] + 1):
+            self._stage(task, f"{task_id} (attempt {attempt})")
+            res = self._run_stage(task, step, activate=not active)
+            active = True
+            if res == "cancelled":
+                return None
+            if res == "done":
+                return "ok"
+            if res != "timeout":
+                return res
+            if self._accepts_timeout(step):
+                return "ok"
+            if attempt < step["attempts"]:
+                if not self._pose_reset(task, step["pose"]):
+                    return None
+                active = False
+        return f"I couldn't {task_id.replace('_', ' ')}"
+
+    def holding(self):
+        with self._lock:
+            return self._hold is not None
+
+    def start_hold(self):
+        """Hold the arms and back where they are (an item in hand) on the mux's
+        ``hold`` source, then stand the policy client down: its servo disable
+        no longer reaches the arms. Lasts until release_hold."""
+        with self._lock:
+            low = self._low_state[1] if self._fresh(self._low_state) else None
+        if low is None:
+            return "the arms aren't reporting their position"
+        joints = [float(low.servo_state[i].current_location) for i in range(12)]
+        # Grippers a little more closed than measured, to keep squeezing.
+        grip = [joints[5] + GRIP_SQUEEZE if joints[5] > 0.1 else joints[5],
+                joints[11] + GRIP_SQUEEZE if joints[11] > 0.1 else joints[11]]
+        hold = {"stop": threading.Event(), "joints": joints, "grip": grip,
+                "back": float(low.back_state.current_position)}
+        with self._lock:
+            if self._hold is not None:
+                self._hold["stop"].set()
+            self._hold = hold
+        threading.Thread(target=self._hold_loop, args=(hold,), daemon=True).start()
+        time.sleep(0.3)                         # the hold wins at the mux first
+        self.activate_pub.publish(Bool(data=False))
+        self.node.get_logger().warn(f'holding: grippers {grip[0]:.2f} / {grip[1]:.2f}')
+        return "ok"
+
+    def _hold_loop(self, hold):
+        while not hold["stop"].wait(0.02):
+            if self._estopped():
+                continue
+            j, g = hold["joints"], hold["grip"]
+            arms = []
+            for side, grip in ((j[0:5], g[0]), (j[6:11], g[1])):
+                a = ArmCmd()
+                a.joint_cmd = [self._servo_cfg(t, ARM_CFG) for t in side] + \
+                    [self._servo_cfg(grip, GRIP_CFG)]
+                arms.append(a)
+            back = BackCmd()
+            back.position, back.velocity, back.acceleration = hold["back"], BACK_VEL, BACK_ACCEL
+            for pub, msg in zip(self.hold_pubs, arms + [back]):
+                pub.publish(msg)
+
+    def release_hold(self):
+        """Open the grippers, then stop holding. 'ok' or why not."""
+        with self._lock:
+            hold = self._hold
+        if hold is None:
+            return "I'm not holding anything"
+        hold["grip"] = [0.0, 0.0]
+        time.sleep(1.5)
+        hold["stop"].set()
+        with self._lock:
+            if self._hold is hold:
+                self._hold = None
+        self.node.get_logger().warn('released the hold')
+        return "ok"
+
+    def _add_watch(self, ctx):
+        who, place = ctx["who"], ctx.get("place") or ""
+        with self._lock:
+            self._watches = [w for w in self._watches
+                             if not (w["who"] == who and w["place"] == place)]
+            self._watches.append({"who": who, "place": place,
+                                  "until": time.monotonic() + WATCH_S})
+        where = f" in the {place}" if place else ""
+        return {"ok": True, "watching": who + where,
+                "say": f"OK, I'll tell you when I see {who}{where}."}
+
+    def _on_sighting(self, name, kind):
+        """A known face or dog in view (Eyes, executor thread)."""
+        now = time.monotonic()
+        with self._lock:
+            self._watches = [w for w in self._watches if w["until"] > now]
+            hits = [w for w in self._watches if errand.normalize(w["who"]) ==
+                    errand.normalize(name)]
+        if not hits:
+            return
+        here = None
+        if self.nav is not None and self.nav.localized():
+            pose = self.nav.pose()
+            if pose is not None:
+                here = self.nav.places.nearest(pose[0], pose[1])[0]
+        for w in hits:
+            if w["place"] and w["place"] != here:
+                continue
+            with self._lock:
+                if w in self._watches:
+                    self._watches.remove(w)
+            self._announce(f"{w['who']} is in the {here}." if here else f"{w['who']} is here.")
 
     def remember_place(self, name, src="taught"):
         """Remember the robot's current map spot as ``name`` (rooms learned or
@@ -773,16 +983,30 @@ class Body:
 
     # --- timers -----------------------------------------------------------------
 
-    def timer_set(self, seconds, label):
-        label = " ".join((label or "").split()) or "timer"
+    def timer_set(self, seconds, label, skill=None, args=None, every_s=None):
+        """A countdown that announces, or with ``skill`` runs that skill (args)
+        when it fires; ``every_s`` repeats it."""
+        label = " ".join((label or "").split()) or (
+            str(skill).replace("_", " ") if skill else "timer")
         seconds = float(seconds)
         if seconds <= 0 or seconds > 24 * 3600:
             return {"error": "timers can run from 1 second to 24 hours"}
+        if every_s is not None and float(every_s) < 60:
+            return {"error": "repeats can be every minute at most"}
         with self._lock:
             if label in self._timers:
                 label = f"{label} {len(self._timers) + 1}"
             self._timers[label] = time.monotonic() + seconds
-        return {"ok": True, "label": label, "seconds": round(seconds)}
+            if skill:
+                self._timer_jobs[label] = {"skill": skill, "args": dict(args or {}),
+                                           "every_s": float(every_s) if every_s else None,
+                                           "retries": 0}
+        out = {"ok": True, "label": label, "seconds": round(seconds)}
+        if skill:
+            out["runs"] = skill
+            if every_s:
+                out["every_min"] = round(float(every_s) / 60)
+        return out
 
     def timer_list(self):
         now = time.monotonic()
@@ -804,6 +1028,7 @@ class Body:
             else:
                 return {"error": "more than one timer; say which"}
             del self._timers[key]
+            self._timer_jobs.pop(key, None)
         return {"ok": True, "cancelled": key}
 
     def _timer_tick(self):
@@ -812,9 +1037,34 @@ class Body:
             due = [k for k, v in self._timers.items() if v <= now]
             for k in due:
                 del self._timers[k]
+            jobs = {k: self._timer_jobs.pop(k) for k in due if k in self._timer_jobs}
         for label in due:
+            if label in jobs:
+                threading.Thread(target=self._run_job, args=(label, jobs[label]),
+                                 daemon=True).start()
+                continue
             self._announce(f"Your {label} is done." if "timer" in label
                            else f"Your {label} timer is done.")
+
+    def _run_job(self, label, job):
+        """A timer that runs a skill: retried every minute (up to 10 times)
+        while another task is running; re-armed when it repeats."""
+        runner = self.skill_runner
+        res = runner(job["skill"], job["args"]) if runner else {"error": "skills not loaded"}
+        busy = "already doing a task" in str(res.get("error", ""))
+        with self._lock:
+            if busy and job["retries"] < 10:
+                job["retries"] += 1
+                self._timers[label] = time.monotonic() + 60.0
+                self._timer_jobs[label] = job
+                return
+            if job["every_s"]:
+                self._timers[label] = time.monotonic() + job["every_s"]
+                self._timer_jobs[label] = dict(job, retries=0)
+        if "error" in res:
+            self._announce(f"I couldn't do the {label}: {res['error']}")
+        elif res.get("say"):
+            self._announce(res["say"])
 
 
 class _ErrandAct:
@@ -859,6 +1109,22 @@ class _ErrandAct:
     def release_head(self):
         if self._plan is not None and self.body._plan_is(self._plan):
             self.body.stop_head()
+
+    def listen(self, seconds):
+        return self.body._listen(self.task, seconds)
+
+    def run_task(self, task_id):
+        return self.body._errand_task(self.task, task_id)
+
+    def hold(self):
+        return self.body.start_hold()
+
+    def release(self):
+        return self.body.release_hold()
+
+    def watch(self, who, kind, place):
+        self.body._add_watch({"who": who, "place": place})
+        return "ok"
 
     def say(self, text):
         """Speak and wait until it has been said; False if cancelled."""

@@ -1,0 +1,22 @@
+# Fetch: drive to where the cans are, run the trained pick, hold the can (the
+# mux's hold source) while the policy stands down, drive back, hand it over.
+name: bring_soda
+title: bring a soda
+kind: errand
+description: >-
+  Go to where the soda cans are, pick one up, bring it back and hand it over.
+  For "bring me a soda", "get me a can of soda from the kitchen".
+triggers: [bring, get, fetch, soda, can, drink]
+limit_s: 900
+params:
+  place: {type: string, default: "kitchen", description: where the cans are}
+steps:
+  - go: "{place}"
+  - task: pick_up_soda_can
+  - hold: true
+  - return: start
+  - hand_over: "Here's your soda. Take it and say thanks, and I'll let go."
+say:
+  done: "There you go."
+  kept: "I'll keep holding it. Say 'let go' when you want it."
+  failed: "I couldn't bring the soda: {why}."

@@ -33,6 +33,9 @@ def configure(body=None, detect=None, skills=None):
     _body = body
     _detect = detect
     _skills = skills
+    if body is not None:
+        # Timers that run a skill go through the same checks as the skill tool.
+        body.skill_runner = lambda name, args: _skill({"name": name, "args": args})
 
 
 def _err(msg):
@@ -103,12 +106,46 @@ def _timer(params):
     action = str(params.get("action") or "set").lower()
     if action == "set":
         secs = float(params.get("minutes") or 0) * 60 + float(params.get("seconds") or 0)
-        return _body.timer_set(secs, params.get("label"))
+        if params.get("at"):
+            secs = _seconds_until(str(params["at"]))
+            if secs is None:
+                return _err("at must be a clock time like 18:00 or 6:30 pm")
+        skill = params.get("skill")
+        if skill and (_skills is None or _skills.get(str(skill)) is None):
+            return _err(f"no skill named {skill!r}")
+        every = params.get("every_minutes")
+        if every and not secs:
+            secs = float(every) * 60
+        args = params.get("args") if isinstance(params.get("args"), dict) else {}
+        return _body.timer_set(secs, params.get("label"), skill=skill or None, args=args,
+                               every_s=float(every) * 60 if every else None)
     if action == "list":
         return _body.timer_list()
     if action == "cancel":
         return _body.timer_cancel(params.get("label"))
     return _err("action must be set, list or cancel")
+
+
+def _seconds_until(text):
+    """Seconds from now until a clock time today (or tomorrow if passed):
+    '18:00', '6:30 pm', '6pm'. None if it can't be read."""
+    import datetime as dt
+    import re
+    m = re.fullmatch(r"\s*(\d{1,2})(?::(\d{2}))?\s*([ap]\.?m\.?)?\s*", text.lower())
+    if not m:
+        return None
+    hour, minute = int(m.group(1)), int(m.group(2) or 0)
+    if m.group(3):
+        if hour > 12:
+            return None
+        hour = hour % 12 + (12 if m.group(3).startswith("p") else 0)
+    if hour > 23 or minute > 59:
+        return None
+    now = dt.datetime.now()
+    at = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if at <= now:
+        at += dt.timedelta(days=1)
+    return (at - now).total_seconds()
 
 
 def _task(params):
@@ -177,14 +214,22 @@ _TOOLS = [
     },
     {
         "name": "timer",
-        "description": "Countdown timers: action set (minutes/seconds, label), "
-                       "list, or cancel (label). You announce when one finishes.",
+        "description": "Timers: action set (minutes/seconds, or at a clock "
+                       "time like '18:00'; label), list, or cancel (label). You "
+                       "announce when one finishes. With skill (+ args) the "
+                       "timer runs that skill instead ('at 6 tell everyone "
+                       "dinner is ready'); every_minutes repeats it ('check on "
+                       "the dog every hour').",
         "parameters": {
             "type": "object",
             "properties": {"action": {"type": "string"},
                            "minutes": {"type": "number"},
                            "seconds": {"type": "number"},
-                           "label": {"type": "string"}},
+                           "at": {"type": "string"},
+                           "label": {"type": "string"},
+                           "skill": {"type": "string"},
+                           "args": {"type": "object"},
+                           "every_minutes": {"type": "number"}},
             "required": ["action"],
         },
     },

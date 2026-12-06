@@ -8,11 +8,14 @@ import pytest
 from alfie_agent import errand
 from alfie_agent import head_motion as hm
 from alfie_agent.skills import SkillRegistry
+from alfie_nav.keepout import ZoneStore
 from alfie_nav.places import PlaceStore
 
 errand.DWELL_S = {k: 0.05 for k in errand.DWELL_S}
 errand.RECOGNIZE_S = {k: 0.05 for k in errand.RECOGNIZE_S}
 errand.LOCALIZE_DWELL_S = 0.02
+errand.LISTEN_S = errand.HAND_OVER_S = 0.05
+errand.FOLLOW_LOST_S = 0.3
 
 
 class FakeWorld:
@@ -20,8 +23,12 @@ class FakeWorld:
     within ``recognize_m`` (faces are small far off); further away they show up
     unnamed."""
 
-    def __init__(self, places, beings=(), recognize_m=1.5, localized=True):
+    def __init__(self, places, beings=(), recognize_m=1.5, localized=True, zones=None):
         self.places = places
+        self.zones = zones
+        self.replies = []                 # answers to hand out, one per listen
+        self.events = []                  # task / hold / release / watch calls
+        self.nowait = []
         self.robot = (0.0, 0.0, 0.0)
         self.head_yaw = 0.0
         self.beings = list(beings)        # (name, kind, x, y)
@@ -116,6 +123,28 @@ class FakeWorld:
         self.said.append(text)
         return True
 
+    def listen(self, seconds):
+        return self.replies.pop(0) if self.replies else ''
+
+    def run_task(self, task_id):
+        self.events.append(('task', task_id))
+        return 'ok'
+
+    def hold(self):
+        self.events.append(('hold',))
+        return 'ok'
+
+    def release(self):
+        self.events.append(('release',))
+        return 'ok'
+
+    def watch(self, who, kind, place):
+        self.events.append(('watch', who, place))
+        return 'ok'
+
+    def go_nowait(self, x, y, yaw):
+        self.nowait.append((round(x, 2), round(y, 2)))
+
 
 @pytest.fixture
 def store(tmp_path):
@@ -130,8 +159,8 @@ def skills():
     return SkillRegistry()
 
 
-def plan_for(skills, name, **args):
-    res = skills.resolve(name, args)
+def plan_for(skills, skill_name, **args):
+    res = skills.resolve(skill_name, args)
     assert 'plan' in res, res
     return res['plan']
 
@@ -146,7 +175,7 @@ def test_skill_files_load(skills):
         s = skills.get(name)
         assert s is not None and s['kind'] == 'errand', name
     hits = [s['name'] for s in skills.search({'tell', 'danni', 'dinner', 'readi'})]
-    assert hits[0] == 'deliver_message'
+    assert 'deliver_message' in hits          # (tell_everyone too: the LLM picks)
 
 
 def test_deliver_message_walks_up_and_tells_danny(store, skills):
@@ -200,8 +229,9 @@ def test_prepare_errors_say_what_is_missing(store, skills):
         errand.prepare(plan_for(skills, 'go_to_place', place='garage'), world, world)
     with pytest.raises(errand.ErrandError, match="what Bob looks like"):
         errand.prepare(plan_for(skills, 'look_for', who='Bob', place='kitchen'), world, world)
+    empty = FakeWorld(PlaceStore(store.path + '.empty'))
     with pytest.raises(errand.ErrandError, match="don't know where Danny is"):
-        errand.prepare(plan_for(skills, 'look_for', who='Danny'), world, world)
+        errand.prepare(plan_for(skills, 'look_for', who='Danny'), empty, empty)
 
 
 def test_blocked_central_spot_tries_another(store, skills):
@@ -244,3 +274,105 @@ def test_remember_place_and_go_back(store, skills):
     ctx['previous_origin'] = None
     assert "don't remember where I came from" in \
         errand.ErrandRunner(world, world, world).run(plan, ctx)
+
+
+@pytest.fixture
+def zones(tmp_path):
+    return ZoneStore(tmp_path / 'home.keepout.json')
+
+
+def test_whole_house_search_when_no_place(store, skills):
+    """Never seen: every place, nearest first; found in the second."""
+    world = FakeWorld(store, [('Danny', 'person', 0.4, 7.0)])
+    plan = plan_for(skills, 'look_for', who='Danny')
+    assert run(world, plan) == 'Danny is in the kitchen.'
+    assert world.goals[0] == (6.0, 0.0)             # nearest place first
+
+
+def test_whole_house_search_missing_says_house(store, skills):
+    world = FakeWorld(store)
+    msg = run(world, plan_for(skills, 'look_for', who='Gracie'))
+    assert msg == "I looked all around the house and didn't see Gracie."
+
+
+def test_ask_someone_relays_the_answer(store, skills):
+    world = FakeWorld(store, [('Danny', 'person', 6.5, 0.5)])
+    world.replies = ['yes please, pepperoni']
+    plan = plan_for(skills, 'ask_someone', who='Dani', question='do you want pizza?',
+                    place='family room')
+    assert run(world, plan) == 'Danny said: yes please, pepperoni'
+    assert world.said == ['Danny, do you want pizza?']
+    world = FakeWorld(store, [('Danny', 'person', 6.5, 0.5)])
+    assert run(world, plan) == "I asked Danny, but they didn't answer."
+    assert world.said == ['Danny, do you want pizza?'] * 2          # asked twice
+
+
+def test_come_here_walks_up_to_the_caller(store, skills):
+    world = FakeWorld(store, [('Alan', 'person', 3.0, 0.0)], recognize_m=10)
+    plan = plan_for(skills, 'come_here')
+    ctx = errand.prepare(plan, world, world)
+    ctx['caller'] = {'name': 'Alan', 'bearing': 0.0}
+    assert errand.ErrandRunner(world, world, world).run(plan, ctx) == 'Here I am.'
+    assert world.goals[0][0] == pytest.approx(3.0 - errand.COME_M, abs=0.05)
+    nobody = FakeWorld(store)
+    ctx = errand.prepare(plan, nobody, nobody)
+    assert "can't see you" in errand.ErrandRunner(nobody, nobody, nobody).run(plan, ctx)
+
+
+def test_follow_me_loses_them(store, skills):
+    world = FakeWorld(store, [('Alan', 'person', 3.0, 0.0)], recognize_m=10)
+    plan = plan_for(skills, 'follow_me')
+    ctx = errand.prepare(plan, world, world)
+    ctx['caller'] = {'name': 'Alan', 'bearing': 0.0}
+    runner = errand.ErrandRunner(world, world, world)
+    orig = world._visible
+    calls = []
+
+    def vanish():
+        calls.append(1)
+        return orig() if len(calls) < 30 else []
+    world._visible = vanish
+    assert runner.run(plan, ctx) == 'I lost sight of you, so I stopped.'
+    assert world.nowait and world.nowait[0][0] == pytest.approx(3.0 - errand.FOLLOW_GAP_M, abs=0.05)
+    assert "I'm following you" in world.said[0]
+
+
+def test_tell_everyone_visits_each_place(store, skills):
+    store.add('dining room', 6.5, 0.5, 0.0)        # next to the family room: skipped
+    world = FakeWorld(store)
+    msg = run(world, plan_for(skills, 'tell_everyone', message='Dinner is ready!'))
+    assert world.said == ['Dinner is ready!'] * 2
+    assert msg.startswith('I told everyone: I went to the ')
+    assert world.goals[-1] == (0.0, 0.0)
+
+
+def test_bring_soda_picks_holds_returns_hands_over(store, skills):
+    store.add('kitchen', 0.0, 6.0, 0.0)
+    world = FakeWorld(store)
+    world.replies = ['thanks']
+    assert run(world, plan_for(skills, 'bring_soda')) == 'There you go.'
+    assert world.events == [('task', 'pick_up_soda_can'), ('hold',), ('release',)]
+    assert world.goals == [(0.0, 6.0), (0.0, 0.0)]
+    world = FakeWorld(store)                       # nobody takes it
+    assert run(world, plan_for(skills, 'bring_soda')).startswith("I'll keep holding it")
+    assert ('release',) not in world.events
+
+
+def test_keep_out_and_allow_again(store, skills, zones):
+    world = FakeWorld(store, zones=zones)
+    world.robot = (1.0, 0.0, 0.0)
+    assert run(world, plan_for(skills, 'keep_out', name='office door')) == \
+        "OK, I won't go past here."
+    zone = zones.zones()['office door']
+    assert min(p[0] for p in zone) == pytest.approx(1.3)
+    assert "no no-go zone called garage" in run(world, plan_for(skills, 'allow_again', name='garage'))
+    assert run(world, plan_for(skills, 'allow_again', name='office door')) == \
+        'OK, I can go there again.'
+    assert zones.zones() == {}
+
+
+def test_watch_resolves_who_and_place(store, skills):
+    world = FakeWorld(store)
+    plan = plan_for(skills, 'tell_me_when_seen', who='gracie', place='the kitchen')
+    ctx = errand.prepare(plan, world, world)
+    assert (ctx['who'], ctx['kind'], ctx['place']) == ('Gracie', 'pet', 'kitchen')

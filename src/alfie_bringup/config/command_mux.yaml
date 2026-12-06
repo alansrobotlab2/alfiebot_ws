@@ -63,6 +63,10 @@
     # publishes while a subsystem is held, so it is invisible the rest of the
     # time.
     #
+    # "hold" is the agent holding the arms and back still (an item in hand)
+    # after a GR00T task, so the policy client can stop without its servo
+    # disable reaching the arms. Above groot, below vr/tool.
+    #
     # "init" is robot_init, the one-shot startup sequence (head zero, arm tuck,
     # back calibration). It outranks everything, tool included, for the few
     # seconds it runs at bringup, then stops publishing for good.
@@ -71,11 +75,13 @@
       tool:   {priority: 110, timeout: 0.5}
       vr:     {priority: 100, timeout: 0.2}
       groot:  {priority: 50, timeout: 0.2}
+      hold:   {priority: 60, timeout: 0.5}   # alfie_agent errands: keep an item in hand while driving
     right_arm:
       init:   {priority: 120, timeout: 0.5}
       tool:   {priority: 110, timeout: 0.5}
       vr:     {priority: 100, timeout: 0.2}
       groot:  {priority: 50, timeout: 0.2}
+      hold:   {priority: 60, timeout: 0.5}   # alfie_agent errands: keep an item in hand while driving
     head:
       init:   {priority: 120, timeout: 0.5}
       tool:   {priority: 110, timeout: 0.5}
@@ -89,6 +95,7 @@
       tool:   {priority: 110, timeout: 0.5}
       vr:     {priority: 100, timeout: 0.2}
       groot:  {priority: 50, timeout: 0.2}
+      hold:   {priority: 60, timeout: 0.5}   # alfie_agent errands: keep an item in hand while driving
       idle:   {priority: 10, timeout: 0.5}
     base:
       vr:     {priority: 100, timeout: 0.2}

@@ -63,10 +63,11 @@ def _rotate(q, v):
 
 
 class Navigation:
-    def __init__(self, node, places, action='nav/navigate_to_pose',
+    def __init__(self, node, places, zones=None, action='nav/navigate_to_pose',
                  map_frame='map', base_frame='base_footprint'):
         self.node = node
         self.places = places
+        self.zones = zones          # alfie_nav.keepout.ZoneStore (the guard draws them)
         self.map_frame, self.base_frame = map_frame, base_frame
         self.buffer = Buffer(cache_time=Duration(seconds=10.0))
         # TF (~45 Hz of messages) on its own node and thread, off the agent's
@@ -138,15 +139,37 @@ class Navigation:
         t = tf.transform.translation
         return (t.x + r[0], t.y + r[1])
 
-    def go(self, x, y, yaw, cancelled, timeout_s):
-        """Drive to (x, y, yaw) on the map. Blocks the calling (task) thread."""
-        if not self.client.wait_for_server(timeout_sec=2.0):
-            return "navigation isn't running"
+    def _goal(self, x, y, yaw):
         goal = NavigateToPose.Goal()
         goal.pose.header.frame_id = self.map_frame
         goal.pose.pose.position.x, goal.pose.pose.position.y = float(x), float(y)
         goal.pose.pose.orientation.z = math.sin(yaw / 2.0)
         goal.pose.pose.orientation.w = math.cos(yaw / 2.0)
+        return goal
+
+    def go_nowait(self, x, y, yaw):
+        """Send a goal without waiting (following someone): a new one replaces
+        the last; stop() cancels it."""
+        if not self.client.server_is_ready():
+            return
+        sent = self.client.send_goal_async(self._goal(x, y, yaw))
+
+        def keep(fut):
+            with self._lock:
+                self._handle = fut.result()
+        sent.add_done_callback(keep)
+
+    def stop(self):
+        with self._lock:
+            handle, self._handle = getattr(self, '_handle', None), None
+        if handle is not None:
+            handle.cancel_goal_async()
+
+    def go(self, x, y, yaw, cancelled, timeout_s):
+        """Drive to (x, y, yaw) on the map. Blocks the calling (task) thread."""
+        if not self.client.wait_for_server(timeout_sec=2.0):
+            return "navigation isn't running"
+        goal = self._goal(x, y, yaw)
         self.node.get_logger().info(f'nav: goal ({x:.2f}, {y:.2f}, {math.degrees(yaw):.0f} deg)')
         sent = self.client.send_goal_async(goal)
         deadline = time.monotonic() + 10.0
@@ -177,7 +200,8 @@ class Navigation:
         if status == GoalStatus.STATUS_CANCELED:
             return 'navigation was cancelled'
         msg = getattr(res.result, 'error_msg', '') if res is not None else ''
-        return f'the way was blocked or I got stuck{": " + msg if msg else ""}'
+        return ('the way was blocked, maybe a closed door, or I got stuck'
+                + (f' ({msg})' if msg else ''))
 
 
 class Eyes:
@@ -192,6 +216,7 @@ class Eyes:
         self._list_faces, self._list_pets = list_faces, list_pets
         self._head_yaw = head_yaw
         self._lock = threading.Lock()
+        self.on_named = None                   # (name, kind) -> None, for watches
         self._sightings = deque(maxlen=400)
         self._depth = deque(maxlen=6)          # (stamp s, HxW float32, frame_id)
         self._info = None                      # (fx, fy, cx, cy, w, h)
@@ -230,6 +255,10 @@ class Eyes:
         with self._lock:
             self._sightings.extend(got)
         named = [s.name for s in got if s.name]
+        if named and self.on_named is not None:
+            for s in got:
+                if s.name:
+                    self.on_named(s.name, s.kind)
         if named and self.nav.localized():
             pose = self.nav.pose()
             if pose is not None:

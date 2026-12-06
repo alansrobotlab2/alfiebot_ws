@@ -1,0 +1,12 @@
+name: come_here
+title: come over
+kind: errand
+description: >-
+  Drive over to whoever is talking to you, ending about a metre in front of
+  them. For "come here", "come over here", "come to me".
+triggers: [come, here, over]
+steps:
+  - come: true
+say:
+  done: "Here I am."
+  failed: "I couldn't come over: {why}."

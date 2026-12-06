@@ -32,8 +32,10 @@ def tmp_reg(tmp_path):
     return skills.SkillRegistry(skill_dir=tmp_path, log=errors.append), tmp_path, errors
 
 
-PACKAGED = ["clean_room", "deliver_message", "go_back", "go_to_place", "look_for",
-            "pick_up_soda_can", "put_soda_can_in_trash", "remember_place"]
+PACKAGED = ["allow_again", "ask_someone", "bring_soda", "clean_room", "come_here",
+            "deliver_message", "follow_me", "go_back", "go_to_place", "keep_out", "let_go",
+            "look_for", "pick_up_soda_can", "put_soda_can_in_trash", "remember_place",
+            "tell_everyone", "tell_me_when_seen"]
 
 
 def test_packaged_skills_and_generated_task_skills(reg):
@@ -91,7 +93,7 @@ def test_search_ranks_by_shared_words(reg):
 
 def test_listing(reg):
     assert reg.listing()["total"] == len(PACKAGED)
-    assert [s.split("(")[0] for s in reg.listing()["skills"]] == PACKAGED
+    assert [s.split("(")[0] for s in reg.listing(limit=50)["skills"]] == PACKAGED
     assert [s.split("(")[0] for s in reg.listing("tidy")["skills"]] == ["clean_room"]
     assert reg.listing("juggling")["skills"] == []
 

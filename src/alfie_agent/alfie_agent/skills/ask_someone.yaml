@@ -1,0 +1,24 @@
+# "Ask Dani if she wants pizza": deliver the question, wait for the answer,
+# come back and pass it on.
+name: ask_someone
+title: ask {who}
+kind: errand
+description: >-
+  Go and find a person, ask them a question, come back and tell the user what
+  they said. For "ask Dani if she'd like pizza", "go ask Mom when she'll be
+  done". Leave place empty unless the user names a room.
+triggers: [ask, question, whether, answer]
+params:
+  who: {type: string, description: the person's name}
+  question: {type: string, description: "the question as you'll say it to them, e.g. 'Mom asks: would you like pizza?'"}
+  place: {type: string, default: "", description: room to look in; empty = where they were last seen, then everywhere}
+steps:
+  - go: "{place}"
+  - find: "{who}"
+  - ask: "{who}, {question}"
+  - return: start
+say:
+  done: "{who} said: {answer}"
+  no_answer: "I asked {who}, but they didn't answer."
+  missing: "I couldn't find {who} in the {place}, so I came back."
+  failed: "I couldn't ask {who}: {why}."

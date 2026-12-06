@@ -1,0 +1,14 @@
+name: allow_again
+title: allow {name} again
+kind: errand
+description: >-
+  Remove a no-go zone you were told about. For "you can go in the office
+  again", "forget the no-go zones" (name 'all').
+triggers: [allow, again, forget, remove, okay]
+params:
+  name: {type: string, description: "the zone's name, or 'all'"}
+steps:
+  - unblock: "{name}"
+say:
+  done: "OK, I can go there again."
+  failed: "I couldn't do that: {why}."

@@ -369,6 +369,40 @@ word, the e-stop, VR takeover and the time limit (15 min) work the same way.
 | "Go to the kitchen" | `go_to_place(place)` | goes and stays |
 | "Come back" | `go_back` | returns to where the last errand started |
 | "Remember this spot as the couch" | `remember_place(place)` | marks the spot on the map |
+| "Ask Dani if she'd like pizza" | `ask_someone(who, question, place?)` | finds Dani, asks, waits 12 s for the answer (asks once more if none), comes back, says "Danny said: ..." |
+| "Tell everyone dinner is ready" | `tell_everyone(message)` | drives to every place on the map, nearest first (places within 2.5 m of one already visited are skipped), says it in each, comes back |
+| "Come here" | `come_here` | turns to where the voice came from, finds the asker's face (by voice name, else the face nearest the middle), drives to 0.9 m from them |
+| "Follow me" | `follow_me` | keeps 1.2 m behind the asker until the stop word, 8 s out of sight ("I lost sight of you") or 10 min |
+| "Bring me a soda" | `bring_soda(place=kitchen)` | drives there, runs the trained `pick_up_soda_can`, holds the can, drives back, says "Here's your soda..." and lets go when the person answers (no answer in 20 s: keeps holding) |
+| "Let go" | `let_go` | opens the grippers and stops holding (works any time, no map needed) |
+| "Tell me when Gracie comes into the kitchen" | `tell_me_when_seen(who, place?)` | returns at once; for 4 h, the first time Gracie is recognized (in the kitchen, if given) Alfie says "Gracie is in the kitchen." |
+| "Don't go past here" | `keep_out(name?)` | a no-go zone 1.2 m wide, 0.3-0.9 m ahead of Alfie, on the map (alfie_nav guard) |
+| "You can go there again" | `allow_again(name?)` | removes it (no name, or "all": every zone) |
+
+**Without a room**, a `find` starts where the person or dog was last seen,
+then tries every other place on the map, nearest first, one spot each
+("I looked all around the house and didn't see Gracie").
+
+**Answers** (`ask`, `hand_over`): while an errand waits, the next transcript
+goes to it, with no wake word and not to the LLM (own-voice echo is dropped).
+The stop word still stops the errand.
+
+**Fetching** (`task`, `hold`, `hand_over`): the `task` step runs a trained
+GR00T task from the task registry where Alfie stands (start pose, attempts and
+done condition as usual) and leaves the client active. `hold` then publishes
+the current arm and back positions, grippers squeezed 0.15 rad tighter, at 50 Hz
+on the mux's `hold` source (priority 60, above groot) and stands the client
+down, so its servo disable never reaches the arms. The hold lasts past the
+errand until `let_go` or a successful hand-over; while holding, GR00T skills
+and errands with a task step are refused.
+
+**Scheduled and repeating errands**: the `timer` tool takes `skill` + `args`
+and either `at` ("18:00", "6:30 pm"; tomorrow if already passed) or
+`minutes`, and `every_minutes` to repeat ("at 6 tell everyone dinner is
+ready", "check on Gracie every hour"). When it fires it runs the skill through
+the same checks as the skill tool; if another task is running it retries every
+minute (10 times), and failures are announced. Timers live in memory: a restart
+drops them.
 
 **Finding someone** (`find` step): the head sweeps all the way round (level
 for people, tilted down for dogs) and watches at each stop for the face or
@@ -396,7 +430,7 @@ spots, up to 3. Found: he walks up, faces them and speaks.
 
 ROS: `navigation.py` (TF on its own node and thread, the Nav2
 `nav/navigate_to_pose` action, `faces`, `pets`, and `/alfie/depth/depth` only
-while looking). Parameters `errands_enabled` (true) and `nav_map` (`home`).
+while looking); `cmd/{left_arm,right_arm,back}/hold` while holding. Parameters `errands_enabled` (true) and `nav_map` (`home`).
 
 ## Web and lloyd
 

@@ -16,9 +16,31 @@ Steps (``say`` templates take {who}, {place}, {message}):
     return: start     drive back to where the errand started ('previous': to
                       where the last errand started, for "come back").
     mark: "{place}"   remember the robot's current spot as a place.
+    block: "{name}"   a no-go zone just ahead (1.2 m wide, 0.3-0.9 m out):
+                      "don't go past here", said in a doorway.
+    unblock: "{name}" remove no-go zones by name ('all': every one).
+    come: true        walk up to whoever asked (the voice's name and
+                      direction, then the face in view nearest the middle).
+    follow: true      keep 1.2 m behind whoever asked until told to stop or
+                      they are out of sight for 8 s.
+    ask: "..."        say a question to whoever was found and wait for the
+                      answer (sets {answer}); skipped when the find failed.
+    tour: "..."       visit every place on the map, nearest first, saying the
+                      text at each ("tell everyone dinner is ready").
+    task: <task id>   run a trained GR00T task (pick_up_soda_can) where Alfie is.
+    hold: true        keep the arms and back as they are (an item in hand)
+                      while the policy stands down, until the errand ends.
+    hand_over: "..."  say it, wait for the person to answer (they have taken
+                      the item), then open the gripper. No answer: keep it.
+    release: true     open the gripper ("let go").
+    watch: "{who}"    tell the user when {who} is next seen (in {place}, if
+                      given); returns at once, the watch lasts 4 hours.
 
-The plan's ``say`` has the final report: ``done`` (found, or no find step),
-``missing`` (the find failed).
+With no place, ``find`` searches where {who} was last seen, then every other
+place, nearest first. The plan's ``say`` has the final report: ``done``
+(found, or no find step), ``missing`` (the find failed), ``failed`` ({why}),
+``no_answer`` (an ask got none), ``lost`` (follow lost them), ``kept``
+(hand_over got no answer).
 
 The runner only talks to the robot through three small interfaces, so it runs
 the same against the real robot (navigation.py, Body) and against the fakes in
@@ -27,12 +49,16 @@ test/test_errand.py:
     nav   ready() -> None | why not; pose() -> (x, y, yaw) | None;
           go(x, y, yaw, cancelled, timeout_s) -> 'arrived' | 'cancelled' | why not
           (``cancelled()`` -> bool is polled);
-          places: alfie_nav.places.PlaceStore
+          places: alfie_nav.places.PlaceStore; zones: alfie_nav.keepout.ZoneStore
     eyes  known(name) -> (canonical name, 'person' | 'pet') | None;
           start() / stop(); detections(since) -> [Sighting];
           locate(sighting) -> (x, y) | None
+          go_nowait(x, y, yaw) / stop(): steer without blocking (follow)
     act   look(yaw, pitch, timeout_s) -> True | False | None (cancelled);
           head() -> [yaw, pitch, roll] | None; say(text) -> bool (False: cancelled);
+          listen(seconds) -> text | '' (nothing) | None (cancelled);
+          run_task(task_id) -> 'ok' | why | None; hold() -> 'ok' | why;
+          release() -> 'ok' | why; watch(who, kind, place) -> 'ok' | why;
           cancelled() -> bool; stage(text); log(text)
 """
 from dataclasses import dataclass, field
@@ -41,9 +67,14 @@ import math
 import time
 
 from alfie_agent import head_motion as hm
+from alfie_nav import keepout
 from alfie_nav.places import normalize
 
-STEP_KINDS = ('go', 'find', 'say', 'return', 'mark')
+STEP_KINDS = ('go', 'find', 'say', 'return', 'mark', 'block', 'unblock', 'come',
+              'follow', 'ask', 'tour', 'task', 'hold', 'hand_over', 'release', 'watch')
+# Steps that drive, and so need navigation and a localized robot.
+MOVING = ('go', 'find', 'return', 'come', 'follow', 'tour')
+MAPPED = MOVING + ('mark', 'block')
 
 # Head pitch while searching (servo, + = down): faces of people standing or
 # sitting are level or above the 1 m camera; dogs are on the floor.
@@ -61,6 +92,13 @@ MAX_CANDIDATES = 4        # unrecognized people/dogs to walk up to per spot
 GO_TIMEOUT_S = 150.0
 HEAD_TIMEOUT_S = 5.0
 LOCALIZE_DWELL_S = 1.5    # per head stop while waiting for RTAB-Map to recognize the place
+COME_M = 0.9              # "come here": stop this far from them
+FOLLOW_GAP_M = 1.2        # follow this far behind
+FOLLOW_LOST_S = 8.0
+FOLLOW_MAX_S = 600.0
+LISTEN_S = 12.0           # wait this long for an answer
+HAND_OVER_S = 20.0
+TOUR_SKIP_M = 2.5         # places this close to one already visited are skipped
 
 
 @dataclass
@@ -105,15 +143,16 @@ def prepare(plan, nav, eyes):
     args = dict(plan.get('args') or {})
     ctx = {k: str(v) for k, v in args.items() if isinstance(v, (str, int, float))}
     kinds = [next(iter(s)) for s in plan['steps']]
-    moving = any(k in ('go', 'find', 'return') for k in kinds)
-    if moving or 'mark' in kinds:
+    if any(k in MAPPED for k in kinds):
         why = nav.ready()
         if why:
             raise ErrandError(why)
 
-    if 'find' in kinds:
-        step = plan['steps'][kinds.index('find')]
-        who = fill(step['find'], ctx)
+    for kind in ('find', 'watch'):
+        if kind not in kinds:
+            continue
+        step = plan['steps'][kinds.index(kind)]
+        who = fill(step[kind], ctx)
         known = eyes.known(who)
         if known is None:
             raise ErrandError(
@@ -139,24 +178,52 @@ def prepare(plan, nav, eyes):
             ctx['place'] = key
             ctx['spots'] = nav.places.poses(key)
         elif ctx.get('who'):
-            seen = nav.places.last_seen(ctx['who'])
-            if seen is None:
-                raise ErrandError(f"I don't know where {ctx['who']} is. "
-                                  "Ask which room to look in.")
-            if seen.get('place'):
-                ctx['place'] = seen['place']
-                ctx['spots'] = nav.places.poses(seen['place'])
-            else:
-                ctx['place'] = 'spot where I last saw them'
-                ctx['spots'] = [(seen['x'], seen['y'], 0.0)]
-            ctx['last_seen_ago_min'] = round((time.time() - seen.get('t', 0)) / 60)
+            _search_house(ctx, nav)
         else:
             raise ErrandError('Say where to go.')
+    if 'watch' in kinds and ctx.get('place'):
+        key = nav.places.resolve(ctx['place'])
+        if key is None:
+            raise ErrandError(f"I don't know where the {normalize(ctx['place'])} is on my map.")
+        ctx['place'] = key
+    if 'tour' in kinds and not nav.places.names():
+        raise ErrandError("I haven't learned any places yet. Teach me the rooms "
+                          "('this is the kitchen') with navigation running.")
     if 'mark' in kinds:
         step = plan['steps'][kinds.index('mark')]
         if not normalize(fill(step['mark'], ctx)):
             raise ErrandError('Say what to call this place.')
     return ctx
+
+
+def _search_house(ctx, nav):
+    """No room given: where {who} was last seen first, then every other place
+    nearest first (``search``), and say where we start."""
+    names = nav.places.names()
+    seen = nav.places.last_seen(ctx['who'])
+    if not names and seen is None:
+        raise ErrandError(f"I don't know where {ctx['who']} is and I haven't "
+                          "learned any places to look in. Ask which room to look in.")
+    robot = nav.pose()
+    order = []
+    if seen is not None:
+        ctx['last_seen_ago_min'] = round((time.time() - seen.get('t', 0)) / 60)
+        if seen.get('place'):
+            order.append(seen['place'])
+
+    def dist(name):
+        poses = nav.places.poses(name)
+        if not poses or robot is None:
+            return math.inf
+        return math.hypot(poses[0][0] - robot[0], poses[0][1] - robot[1])
+    order += sorted((n for n in names if n not in order), key=dist)
+    if order:
+        ctx['place'], ctx['spots'] = order[0], nav.places.poses(order[0])
+    else:                    # seen, but nowhere near a known place
+        ctx['place'] = 'spot where I last saw them'
+        ctx['spots'] = [(seen['x'], seen['y'], 0.0)]
+    ctx['search'] = order or [ctx['place']]
+    ctx['search_all'] = True
 
 
 class ErrandRunner:
@@ -171,7 +238,7 @@ class ErrandRunner:
         say = plan.get('say') or {}
         ctx = dict(ctx)
         kinds = [next(iter(s)) for s in plan['steps']]
-        if any(k in ('go', 'find', 'return', 'mark') for k in kinds):
+        if any(k in MAPPED for k in kinds):
             where = self._localize()
             if where is None:
                 return None
@@ -190,23 +257,50 @@ class ErrandRunner:
                 res = self._find(ctx)
                 if res in (True, False):
                     found, res = res, 'ok'
+            elif kind in ('say', 'ask') and found is False:
+                continue
             elif kind == 'say':
-                if found is False:
-                    continue
                 res = 'ok' if self.act.say(fill(value, ctx)) else None
+            elif kind == 'ask':
+                res = self._ask(fill(value, ctx), ctx)
+            elif kind == 'come':
+                res = self._come(ctx)
+            elif kind == 'follow':
+                res = self._follow(ctx)
+            elif kind == 'tour':
+                res = self._tour(fill(value, ctx), ctx)
+            elif kind == 'task':
+                self.act.stage(f'doing {value.replace("_", " ")}')
+                res = self.act.run_task(value)
+            elif kind == 'hold':
+                res = self.act.hold()
+            elif kind == 'hand_over':
+                res = self._hand_over(fill(value, ctx), ctx)
+            elif kind == 'release':
+                res = self.act.release()
+            elif kind == 'watch':
+                res = self.act.watch(ctx['who'], ctx.get('kind'), ctx.get('place') or '')
             elif kind == 'return':
                 res = self._return(value == 'previous', ctx)
             elif kind == 'mark':
                 res = self._mark(fill(value, ctx), ctx)
+            elif kind == 'block':
+                res = self._block(fill(value, ctx), ctx)
+            elif kind == 'unblock':
+                res = self._unblock(fill(value, ctx), ctx)
             else:
                 res = f'I have no step called {kind}'
             if res is None:
                 return None
+            if res in ('lost', 'kept'):
+                return fill(say.get(res) or 'Done.', ctx)
             if res != 'ok':
                 return fill(say.get('failed') or "I couldn't finish: {why}.",
                             {**ctx, 'why': res})
         if found is False:
             return fill(say.get('missing') or "I couldn't find {who}.", ctx)
+        if 'ask' in kinds and not ctx.get('answer'):
+            return fill(say.get('no_answer') or "{who} didn't answer.", ctx)
         return fill(say.get('done') or 'Done.', ctx)
 
     # --- steps --------------------------------------------------------------------
@@ -232,6 +326,22 @@ class ErrandRunner:
                 return why
             self.act.log(f'{why}; trying another spot')
         return why
+
+    def _block(self, name, ctx):
+        pose = self.nav.pose()
+        if pose is None:
+            return "I don't know where I am on the map"
+        ctx['zone'] = self.nav.zones.add(name or 'no-go zone', keepout.ahead_rect(*pose))
+        return 'ok'
+
+    def _unblock(self, name, ctx):
+        gone = self.nav.zones.remove(name or 'all')
+        if not gone:
+            names = sorted(self.nav.zones.zones())
+            return (f"there is no no-go zone called {name}"
+                    + (f" (there are: {', '.join(names)})" if names else ''))
+        ctx['zones'] = ', '.join(gone)
+        return 'ok'
 
     def _localize(self):
         """Make sure RTAB-Map knows where Alfie is on the map: if it hasn't
@@ -269,44 +379,73 @@ class ErrandRunner:
     # --- finding --------------------------------------------------------------------
 
     def _find(self, ctx):
-        """True found (and facing them), False not found, None cancelled."""
-        who, kind = ctx['who'], ctx.get('kind')
+        """True found (and facing them), False not found, None cancelled.
+        Searches ``ctx['search']`` (places, the first one where we are) when
+        given, else the current place."""
+        places = ctx.get('search') or [ctx.get('place')]
         self.eyes.start()
         try:
-            here = ctx.get('at_spot') or self.nav.pose()
-            spots = [here] + [s for s in (ctx.get('spots') or [])
-                              if here is None or math.hypot(s[0] - here[0], s[1] - here[1]) > 1.0]
-            checked = []
-            for i, spot in enumerate(spots[:MAX_SPOTS]):
+            for i, place in enumerate(places):
                 if i > 0:
-                    res = self._drive(*spot, f"another spot in the {ctx.get('place')}")
+                    spots = self.nav.places.poses(place)
+                    if not spots:
+                        continue
+                    res = self._drive(*spots[0], f'the {place}')
                     if res is None:
                         return None
                     if res != 'ok':
+                        self.act.log(f'{res}; skipping the {place}')
                         continue
-                self.act.stage(f'looking for {who}')
-                hit, candidates = self._sweep(who, kind)
-                if hit is None:
-                    return None
-                if hit:
-                    return self._meet(who, kind, hit)
-                robot = self.nav.pose()
-                candidates = [c for c in candidates
-                              if all(math.hypot(c[0] - o[0], c[1] - o[1]) > SAME_M
-                                     for o in checked)]
-                if robot is not None:
-                    candidates.sort(key=lambda c: math.hypot(c[0] - robot[0], c[1] - robot[1]))
-                for c in candidates[:MAX_CANDIDATES]:
-                    checked.append(c)
-                    self.act.stage(f'checking whether that is {who}')
-                    got = self._check(who, kind, c)
-                    if got is None:
-                        return None
-                    if got:
-                        return True
+                    ctx.update(place=place, spots=spots, at_spot=spots[0])
+                got = self._search_place(ctx, MAX_SPOTS if len(places) == 1 else 1)
+                if got:
+                    # Where they really are: we may have walked up to them
+                    # through a doorway into the next room.
+                    pose = self.nav.pose()
+                    near = self.nav.places.nearest(pose[0], pose[1])[0] if pose else None
+                    ctx['place'] = near or ctx.get('place')
+                if got is not False:
+                    return got
+            if ctx.get('search_all') and len(places) > 1:
+                ctx['place'] = 'house'
             return False
         finally:
             self.eyes.stop()
+
+    def _search_place(self, ctx, max_spots):
+        who, kind = ctx['who'], ctx.get('kind')
+        here = ctx.get('at_spot') or self.nav.pose()
+        spots = [here] + [s for s in (ctx.get('spots') or [])
+                          if here is None or math.hypot(s[0] - here[0], s[1] - here[1]) > 1.0]
+        checked = []
+        for i, spot in enumerate(spots[:max_spots]):
+            if i > 0:
+                res = self._drive(*spot, f"another spot in the {ctx.get('place')}")
+                if res is None:
+                    return None
+                if res != 'ok':
+                    continue
+            self.act.stage(f'looking for {who}')
+            hit, candidates = self._sweep(who, kind)
+            if hit is None:
+                return None
+            if hit:
+                return self._meet(who, kind, hit)
+            robot = self.nav.pose()
+            candidates = [c for c in candidates
+                          if all(math.hypot(c[0] - o[0], c[1] - o[1]) > SAME_M
+                                 for o in checked)]
+            if robot is not None:
+                candidates.sort(key=lambda c: math.hypot(c[0] - robot[0], c[1] - robot[1]))
+            for c in candidates[:MAX_CANDIDATES]:
+                checked.append(c)
+                self.act.stage(f'checking whether that is {who}')
+                got = self._check(who, kind, c)
+                if got is None:
+                    return None
+                if got:
+                    return True
+        return False
 
     def _matches(self, s, who, kind):
         return s.name and normalize(s.name) == normalize(who) and \
@@ -412,10 +551,199 @@ class ErrandRunner:
                 hit = again
         return self._center(hit, kind)
 
-    def _center(self, hit, kind):
+    def _center(self, hit, kind, timeout=HEAD_TIMEOUT_S):
         """Turn the head onto a sighting (box offset from the head yaw it was
         seen at); True unless cancelled."""
         cx, cy = (hit.box[0] + hit.box[2]) / 2.0, (hit.box[1] + hit.box[3]) / 2.0
         bearing, _ = hm.image_offset_to_angles(cx, cy, 104.0)
         yaw = hm.bearing_to_yaw(bearing, hit.head_yaw, relative=True)
-        return self.act.look(yaw, LOOK_PITCH.get(kind, 0.0), HEAD_TIMEOUT_S) is not None
+        return self.act.look(yaw, LOOK_PITCH.get(kind, 0.0), timeout) is not None
+
+    # --- come, follow -------------------------------------------------------------------
+
+    def _caller_sighting(self, ctx, seconds=2.0):
+        """The asker in view: the face named as the voice, else the face
+        nearest the middle of the view (idle_behavior turns to whoever talks).
+        A sighting, False, or None if cancelled."""
+        name = (ctx.get('caller') or {}).get('name') or ''
+        since = self._now()
+        end = time.monotonic() + seconds
+        best = None
+        while time.monotonic() < end:
+            if self.act.cancelled():
+                return None
+            for s in self.eyes.detections(since):
+                if s.kind != 'person':
+                    continue
+                if name and s.name and normalize(s.name) == normalize(name):
+                    return s
+                off = abs((s.box[0] + s.box[2]) / 2.0 - 0.5)
+                if best is None or off < best[0]:
+                    best = (off, s)
+            time.sleep(0.1)
+        return best[1] if best else False
+
+    def _find_caller(self, ctx):
+        """Look where the voice came from, then around: (map xy, sighting) of
+        the asker, False if nobody is in view, None if cancelled."""
+        caller = ctx.get('caller') or {}
+        if caller.get('bearing') is not None:
+            if self.act.look(hm.YAW_SIGN * caller['bearing'], LOOK_PITCH['person'],
+                             HEAD_TIMEOUT_S) is None:
+                return None
+        s = self._caller_sighting(ctx)
+        if s is None:
+            return None
+        if s is False:
+            self.act.stage('looking for you')
+            name = caller.get('name') or ''
+            for yaw in hm.room_sweep_yaws():
+                if self.act.look(yaw, SEARCH_PITCH['person'], HEAD_TIMEOUT_S) is None:
+                    return None
+                s = self._caller_sighting(ctx, DWELL_S['person'] if name else 1.0)
+                if s is None:
+                    return None
+                if s:
+                    break
+            if not s:
+                return False
+        xy = self.eyes.locate(s)
+        return (xy, s) if xy is not None else False
+
+    def _come(self, ctx):
+        self.eyes.start()
+        try:
+            got = self._find_caller(ctx)
+            if got is None:
+                return None
+            if not got:
+                return "I can't see you"
+            xy, s = got
+            robot = self.nav.pose()
+            if robot is not None and math.hypot(xy[0] - robot[0], xy[1] - robot[1]) > COME_M + 0.3:
+                dx, dy = xy[0] - robot[0], xy[1] - robot[1]
+                d = math.hypot(dx, dy)
+                res = self._drive(xy[0] - dx / d * COME_M, xy[1] - dy / d * COME_M,
+                                  math.atan2(dy, dx), 'you')
+                if res != 'ok':
+                    return res
+            return 'ok' if self._look_at(xy, 'person') is not None else None
+        finally:
+            self.eyes.stop()
+
+    def _follow(self, ctx):
+        """Keep FOLLOW_GAP_M behind the asker: 'lost' when out of sight for
+        FOLLOW_LOST_S, None when stopped (the stop word), 'ok' at the time limit."""
+        self.eyes.start()
+        try:
+            got = self._find_caller(ctx)
+            if got is None:
+                return None
+            if not got:
+                return "I can't see you"
+            xy, s = got
+            name, track = s.name, s.extra.get('track')
+            self.act.stage('following you')
+            self.act.say("OK, I'm following you.")
+            seen_at, goal = time.monotonic(), None
+            end = time.monotonic() + FOLLOW_MAX_S
+            while time.monotonic() < end:
+                if self.act.cancelled():
+                    return None
+                if time.monotonic() - seen_at > FOLLOW_LOST_S:
+                    return 'lost'
+                found = self._track(name, track, xy)
+                if found is not None:
+                    s, new_xy = found
+                    name, track = s.name or name, s.extra.get('track')
+                    xy, seen_at = new_xy, time.monotonic()
+                    self._center(s, 'person', timeout=0.3)
+                    robot = self.nav.pose()
+                    if robot is not None:
+                        dx, dy = xy[0] - robot[0], xy[1] - robot[1]
+                        d = math.hypot(dx, dy)
+                        if d > FOLLOW_GAP_M + 0.4:
+                            g = (xy[0] - dx / d * FOLLOW_GAP_M, xy[1] - dy / d * FOLLOW_GAP_M)
+                            if goal is None or math.hypot(g[0] - goal[0], g[1] - goal[1]) > 0.3:
+                                goal = g
+                                self.nav.go_nowait(g[0], g[1], math.atan2(dy, dx))
+                        elif goal is not None:
+                            self.nav.stop()
+                            goal = None
+                time.sleep(0.3)
+            return 'ok'
+        finally:
+            self.nav.stop()
+            self.eyes.stop()
+
+    def _track(self, name, track, last_xy):
+        """The followed person in the last second: same name, same track, or
+        the person nearest where they were. (sighting, xy) or None."""
+        best = None
+        for s in reversed(self.eyes.detections(self._now() - 1.0)):
+            if s.kind != 'person':
+                continue
+            same = (name and s.name == name) or (track is not None and s.extra.get('track') == track)
+            xy = self.eyes.locate(s)
+            if xy is None:
+                continue
+            d = math.hypot(xy[0] - last_xy[0], xy[1] - last_xy[1])
+            if same:
+                return s, xy
+            if d < 1.0 and (best is None or d < best[0]):
+                best = (d, s, xy)
+        return (best[1], best[2]) if best else None
+
+    # --- talking ------------------------------------------------------------------------
+
+    def _ask(self, question, ctx):
+        """Ask, wait for the answer (once more if none). Sets ctx['answer']."""
+        for attempt in range(2):
+            if not self.act.say(question):
+                return None
+            self.act.stage(f'waiting for {ctx.get("who") or "an"} answer')
+            answer = self.act.listen(LISTEN_S)
+            if answer is None:
+                return None
+            if answer.strip():
+                ctx['answer'] = answer.strip()
+                return 'ok'
+        ctx['answer'] = ''
+        return 'ok'
+
+    def _hand_over(self, text, ctx):
+        if not self.act.say(text):
+            return None
+        reply = self.act.listen(HAND_OVER_S)
+        if reply is None:
+            return None
+        if not reply.strip():
+            return 'kept'
+        return self.act.release()
+
+    def _tour(self, text, ctx):
+        """Every place, nearest first (greedy), saying ``text`` at each."""
+        left = {n: self.nav.places.poses(n) for n in self.nav.places.names()}
+        left = {n: p for n, p in left.items() if p}
+        visited, spots = [], []
+        while left:
+            robot = self.nav.pose() or (0.0, 0.0, 0.0)
+            name = min(left, key=lambda n: math.hypot(left[n][0][0] - robot[0],
+                                                      left[n][0][1] - robot[1]))
+            spot = left.pop(name)[0]
+            if any(math.hypot(spot[0] - v[0], spot[1] - v[1]) < TOUR_SKIP_M for v in spots):
+                continue
+            res = self._drive(*spot, f'the {name}')
+            if res is None:
+                return None
+            if res != 'ok':
+                self.act.log(f'{res}; skipping the {name}')
+                continue
+            if not self.act.say(text):
+                return None
+            visited.append(name)
+            spots.append(spot)
+        if not visited:
+            return "I couldn't get to any of the rooms"
+        ctx['visited'] = ', '.join(visited)
+        return 'ok'

@@ -21,8 +21,10 @@ class FakeBody:
     def status(self):
         return {"estop": "clear"}
 
-    def timer_set(self, secs, label):
+    def timer_set(self, secs, label, **kw):
         self.calls.append(("timer", secs, label))
+        if kw.get("skill"):
+            self.calls.append(("timer_job", kw["skill"], kw.get("args"), kw.get("every_s")))
         return {"ok": True}
 
     def run_skill(self, plan):
@@ -430,7 +432,7 @@ def test_task_tool_no_longer_starts_anything(skill_tools):
 
 def test_skill_list_tool(skill_tools):
     listed = robot.call_tool("skill_list", {})
-    assert listed["total"] == 8 and len(listed["skills"]) == 8
+    assert listed["total"] == 17 and len(listed["skills"]) == 17
     found = robot.call_tool("skill_list", {"query": "tidy up"})["skills"]
     assert len(found) == 1 and found[0].startswith("clean_room(rounds?:int)")
     robot.configure()
@@ -477,3 +479,18 @@ def test_seeing_line_with_pets():
 def test_pet_greeting():
     from alfie_agent import conversation as convo
     assert convo.pet_greeting('Max', pick=lambda xs: xs[0]) == 'Hi Max!'
+
+
+def test_timer_runs_a_skill_at_a_time_or_on_repeat(body):
+    from alfie_agent.skills import SkillRegistry
+    robot.configure(body=body, skills=SkillRegistry())
+    robot.call_tool("timer", {"action": "set", "at": "6:30 pm", "skill": "tell_everyone",
+                              "args": {"message": "Dinner is ready!"}})
+    assert body.calls[-2][0] == "timer" and 0 < body.calls[-2][1] <= 24 * 3600
+    assert body.calls[-1] == ("timer_job", "tell_everyone", {"message": "Dinner is ready!"}, None)
+    robot.call_tool("timer", {"action": "set", "skill": "look_for",
+                              "args": {"who": "Gracie"}, "every_minutes": 60})
+    assert body.calls[-2][1] == 3600 and body.calls[-1][3] == 3600
+    assert "no skill named" in robot.call_tool(
+        "timer", {"action": "set", "minutes": 1, "skill": "juggle"})["error"]
+    assert "clock time" in robot.call_tool("timer", {"action": "set", "at": "25:99"})["error"]

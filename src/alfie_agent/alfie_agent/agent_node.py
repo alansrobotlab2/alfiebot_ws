@@ -81,7 +81,7 @@ from alfie_msgs.srv import Detect, EnrollFace, EnrollSpeaker, RenamePerson
 from std_srvs.srv import Trigger
 
 from alfie_agent import conversation as convo
-from alfie_agent import harness, memory, prompt_builder, tools
+from alfie_agent import harness, head_motion, memory, prompt_builder, tools
 from alfie_agent.ambient import Ambient, where as where_in_view
 from alfie_agent.attention import Attention, FaceObs
 from alfie_agent.body import Body
@@ -669,6 +669,13 @@ class AgentNode(Node):
             self._paused = False
             self._cancel_active('motion stop')
             self._announce('Stopped.')
+            return
+
+        # 0b. An errand asked someone a question and is waiting for the answer
+        #     (no wake word; his own question echoing back doesn't count).
+        if text and self.body.wants_reply() and not self._is_echo(text, now):
+            self.get_logger().info(f'Errand answer: {text!r}')
+            self.body.give_reply(text)
             return
 
         # 1. A paused reply is waiting on exactly this decision.
@@ -1320,18 +1327,30 @@ class AgentNode(Node):
         nav_map = str(self.declare_parameter('nav_map', 'home').value)
         try:
             from alfie_agent.navigation import Eyes, Navigation
+            from alfie_nav import keepout
             from alfie_nav.places import PlaceStore, map_path
         except ImportError as e:
             self.get_logger().warn(f'errands disabled: {e}')
             return
         places = PlaceStore(map_path(nav_map))
-        nav = Navigation(self, places)
+        nav = Navigation(self, places, zones=keepout.ZoneStore(keepout.map_path(nav_map)))
         backend = self._people_backend()
         eyes = Eyes(self, nav, backend['list_faces'], backend['list_pets'],
                     head_yaw=lambda: (self.body.head_pose() or [None])[0])
-        self.body.attach_navigation(nav, eyes)
+        self.body.attach_navigation(nav, eyes, caller=self._caller_hint)
         self.get_logger().info(f'Errands: map {nav_map!r}, places '
                                f'{", ".join(places.names()) or "none yet"}')
+
+    def _caller_hint(self):
+        """Who made the request being handled and where their voice came from
+        (body frame, rad CCW+), for "come here" / "follow me"."""
+        name = '' if self._heard_speaker in ('', UNKNOWN_VOICE) else self._heard_speaker
+        bearing = None
+        utt = self._heard_utt
+        if utt is not None and utt.bearing is not None:
+            head = self.body.head_pose()
+            bearing = utt.bearing + (head_motion.YAW_SIGN * head[0] if head else 0.0)
+        return {'name': name, 'bearing': bearing}
 
     def _people_backend(self):
         """Service calls behind tools/people.py (voices: alfie_asr; faces: alfie_face)."""
