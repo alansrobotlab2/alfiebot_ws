@@ -494,3 +494,9 @@ def test_timer_runs_a_skill_at_a_time_or_on_repeat(body):
     assert "no skill named" in robot.call_tool(
         "timer", {"action": "set", "minutes": 1, "skill": "juggle"})["error"]
     assert "clock time" in robot.call_tool("timer", {"action": "set", "at": "25:99"})["error"]
+
+
+def test_hfov_full_eye_is_the_wide_view():
+    assert robot._hfov("stereo_camera/left_full/image_raw/compressed") == 104.0
+    assert robot._hfov("stereo_camera/left_wide/image_raw/compressed") == 104.0
+    assert robot._hfov("stereo_camera/left_center/image_raw/compressed") == 58.9

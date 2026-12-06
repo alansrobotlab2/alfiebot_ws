@@ -1,21 +1,21 @@
 """
 face_node — recognize people by face (YuNet + SFace on the CPU).
 
-Every ``1 / process_hz`` s the latest left-eye frames are run through OpenCV's
+Every ``1 / process_hz`` s the latest left-eye frame is run through OpenCV's
 YuNet face detector:
 
-  * **wide** (whole eye, ~104 deg, 352x256) — finds everyone; tracks and the
-    published boxes live in this image's coordinates (the same frame
-    idle_behavior's face tracking uses).
-  * **center** (1:1 pixel crop of the eye's middle, ~59 deg) — the same faces
-    at ~2.3x the pixels. A face here at least ``min_face_px`` wide and
+  * **full** (the whole eye at native resolution, ~104 deg, 800x582; the
+    camera's ``left_full``): YuNet runs on it scaled to ``detect_width`` (640),
+    and every face at least ``min_face_px`` wide (in full pixels) and
     ``recog_score`` confident is aligned on its 5 landmarks and embedded by
-    SFace (128-d, ~18 ms). Wide-view faces that big (people very close, off to
-    the side) are embedded from the wide frame.
+    SFace from the full-resolution frame (128-d, ~18 ms), anywhere in view.
+  * Without full frames (the camera's ``publish_full:=false``) it falls back to
+    **wide** (the same view at 352x256) to find faces plus **center** (a 1:1
+    crop of the eye's middle, ~59 deg, the same pixels as full) to recognize them.
 
-idle_behavior centres the face it attends to, so the person being talked to is
-the one seen in the center view. Recognition and naming are in tracker.py and
-face_store.py.
+Published boxes are normalized over the whole eye: the same frame for full and
+wide, and the one idle_behavior's face tracking uses. Recognition and naming
+are in tracker.py and face_store.py.
 
 Topics (namespace /alfie):
   faces          alfie_msgs/Faces  every processed frame with faces (and one
@@ -48,6 +48,15 @@ from alfie_face import models
 from alfie_face.face_store import FaceStore, clean_name, consistent
 from alfie_face.tracker import AutoLinker, Det, Tracker, facing_from_landmarks
 
+
+def scale_face(f, k):
+    """A YuNet row (x, y, w, h, 5 landmarks, score) found on an image scaled by
+    1/k, in the original image's pixels."""
+    f = f.copy()
+    f[:14] *= k
+    return f
+
+
 def _stamp(msg):
     return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
 
@@ -57,9 +66,13 @@ class FaceNode(Node):
     def __init__(self):
         super().__init__('face_node')
         p = self.declare_parameter
+        full_topic = p('full_topic', 'stereo_camera/left_full/image_raw/compressed').value
         wide_topic = p('wide_topic', 'stereo_camera/left_wide/image_raw/compressed').value
         center_topic = p('center_topic', 'stereo_camera/left_center/image_raw/compressed').value
-        self.wide_topic = wide_topic
+        self.wide_topic, self.full_topic = wide_topic, full_topic
+        # YuNet on the full eye costs ~51 ms at 800 px and ~28 ms at 640 (CPU,
+        # 2 threads); 640 still finds faces about 12 px wide in full pixels.
+        self.detect_width = int(p('detect_width', 640).value)
         self.period = 1.0 / max(0.5, float(p('process_hz', 4.0).value))
         self.det_score = float(p('det_score', 0.6).value)
         # Recognize only faces this big (px, in the frame they're embedded from)
@@ -112,11 +125,14 @@ class FaceNode(Node):
         self._presence_dirty_t = None
 
         self._wide = self._center = self._last_wide = None
+        self._full, self._full_t, self._source = None, -1e9, None
         self._had_faces = False
         img_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
         rel = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
         work = MutuallyExclusiveCallbackGroup()
+        if full_topic:
+            self.create_subscription(CompressedImage, full_topic, self._on_full, img_qos)
         self.create_subscription(CompressedImage, wide_topic,
                                  lambda m: setattr(self, '_wide', m), img_qos)
         self.create_subscription(CompressedImage, center_topic,
@@ -132,9 +148,13 @@ class FaceNode(Node):
         self.create_timer(self.period, self._process, callback_group=work)
         counts = self.store.counts()
         self.ready = True
-        log.info(f'face recognition on {wide_topic} + {center_topic}: '
+        log.info(f'face recognition on {full_topic or "(no full eye)"}, else {wide_topic} '
+                 f'+ {center_topic}: '
                  f'{len(counts)} face(s) known '
                  f'({", ".join(f"{k}: {v}" for k, v in counts.items()) or "none"})')
+
+    def _on_full(self, msg):
+        self._full, self._full_t = msg, time.monotonic()
 
     # --- detection --------------------------------------------------------------
 
@@ -168,6 +188,30 @@ class FaceNode(Node):
             crop_w, crop_h = round(self.eye_h * ww / hw), self.eye_h
         wx0, wy0 = (self.eye_w - crop_w) // 2, (self.eye_h - crop_h) // 2
         return lambda u, v: ((cx0 + u - wx0) / crop_w, (cy0 + v - wy0) / crop_h)
+
+    def _full_dets(self, full):
+        """Detect on the full eye scaled to detect_width, embed from full pixels."""
+        cv2 = self._cv2
+        img = self._decode(full)
+        if img is None:
+            return []
+        h, w = img.shape[:2]
+        scale = min(1.0, self.detect_width / float(w))
+        small = img if scale >= 1.0 else cv2.resize(
+            img, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
+        faces = [scale_face(f, 1.0 / scale) for f in self._detect(small)]
+        dets = [Det((f[0] / w, f[1] / h, (f[0] + f[2]) / w, (f[1] + f[3]) / h),
+                    float(f[14]), facing=facing_from_landmarks(f)) for f in faces]
+        budget = self.max_embed
+        for i in sorted(range(len(faces)), key=lambda i: -faces[i][2]):
+            if budget <= 0:
+                break
+            f = faces[i]
+            if f[2] >= self.min_face_px and f[14] >= self.recog_score:
+                dets[i].emb = self._embed(img, f)
+                budget -= 1
+        self._img_size = (w, h)
+        return dets
 
     def _frame_dets(self, wide, center):
         img_w = self._decode(wide)
@@ -218,12 +262,18 @@ class FaceNode(Node):
     # --- main loop --------------------------------------------------------------
 
     def _process(self):
-        wide = self._wide
-        if wide is None or wide is self._last_wide:
+        full = self._full
+        use_full = full is not None and time.monotonic() - self._full_t < 1.0
+        frame = full if use_full else self._wide
+        if frame is None or frame is self._last_wide:
             return
-        self._last_wide = wide
+        self._last_wide = frame
+        source = self.full_topic if use_full else self.wide_topic
+        if source != self._source:
+            self.get_logger().info(f'faces from {source}')
+            self._source = source
         try:
-            dets = self._frame_dets(wide, self._center)
+            dets = self._full_dets(frame) if use_full else self._frame_dets(frame, self._center)
         except Exception as e:  # a bad frame never kills the node
             self.get_logger().warn(f'face detection failed: {e}', throttle_duration_sec=30.0)
             return
@@ -243,13 +293,13 @@ class FaceNode(Node):
                         f'track {t.id} w={t.width:.2f}: best {s:.2f} {n or "(unknown)"}')
         self._update_presence({t.name for t in seen if t.name})
         if seen or self._had_faces:
-            self._publish(wide, seen)
+            self._publish(frame, seen)
         self._had_faces = bool(seen)
 
     def _publish(self, wide, seen):
         msg = Faces()
         msg.header = wide.header
-        msg.source_topic = self.wide_topic
+        msg.source_topic = self._source or self.wide_topic
         msg.image_width, msg.image_height = getattr(self, '_img_size', (0, 0))
         for t in seen:
             f = Face()

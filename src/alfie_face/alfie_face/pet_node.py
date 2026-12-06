@@ -90,7 +90,9 @@ class PetNode(Node):
     def __init__(self):
         super().__init__('pet_node')
         p = self.declare_parameter
-        self.image_topic = p('image_topic', 'stereo_camera/left_wide/image_raw/compressed').value
+        # Must be nanoowl's image_topic: boxes are cut from the frame it saw,
+        # matched by stamp (each camera stream stamps its own frames).
+        self.image_topic = p('image_topic', 'stereo_camera/left_full/image_raw/compressed').value
         self.prompt = p('prompt', 'a dog').value
         self.threshold = float(p('threshold', 0.15).value)
         self.detect_period = 1.0 / max(0.1, float(p('detect_hz', 1.0).value))
@@ -131,7 +133,7 @@ class PetNode(Node):
         self._presence = self._load_presence()
         self._presence_dirty_t = None
 
-        self._frames = collections.deque(maxlen=90)   # ~3 s of the 30 fps eye
+        self._frames = collections.deque(maxlen=90)   # ~3 s of the 30 fps eye (~5 MB at full)
         self._pending = None      # monotonic time a detect call went out
         self._last_call = 0.0
         self._had_pets = False

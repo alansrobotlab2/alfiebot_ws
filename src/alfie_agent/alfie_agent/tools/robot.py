@@ -47,7 +47,9 @@ def _need_body():
 
 
 def _hfov(source_topic):
-    return _HFOV["wide"] if "wide" in (source_topic or "") else _HFOV["center"]
+    """The whole eye (wide, or full: the same view at native resolution) or
+    the center crop."""
+    return _HFOV["center"] if "center" in (source_topic or "") else _HFOV["wide"]
 
 
 # --- handlers -------------------------------------------------------------------

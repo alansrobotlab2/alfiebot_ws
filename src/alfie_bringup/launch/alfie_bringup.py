@@ -16,6 +16,10 @@ import importlib.resources
 # Seconds between micro-ROS agent starts.
 AGENT_STAGGER_S = 1.5
 
+# Pet recognition cuts its dog crops out of the very frame nanoowl detected on
+# (matched by stamp), so both read this one topic: the full-resolution left eye.
+PET_IMAGE_TOPIC = 'stereo_camera/left_full/image_raw/compressed'
+
 
 def generate_launch_description():
     # Get URDF file path
@@ -475,7 +479,7 @@ def generate_launch_description():
         ),
 
         # Face recognition (alfie_face/README.md): YuNet + SFace on the CPU over
-        # the left eye's wide + center streams, ~4 Hz. Publishes faces (who is in
+        # the full-resolution left eye (wide + center if it's off), ~4 Hz. Publishes faces (who is in
         # view) and faces/arrived (the agent greets), serves face/enroll for the
         # agent's learn_person tool, and links faces and voices both ways.
         Node(
@@ -506,6 +510,7 @@ def generate_launch_description():
             executable='pet_node',
             name='pet_node',
             parameters=[{
+                'image_topic': PET_IMAGE_TOPIC,
                 'prompt': 'a dog',
                 'detect_hz': 1.0,
                 'match_threshold': 0.6,
@@ -519,7 +524,7 @@ def generate_launch_description():
         ),
 
         # On-demand open-vocabulary object detection (NanoOWL / OWL-ViT). Keeps
-        # the model warm and holds the latest center-eye frame, but runs inference
+        # the model warm and holds the latest full left-eye frame, but runs inference
         # only when its nanoowl/detect service is called (by the agent's `look`
         # tool) — so it never competes with the LLM/GR00T for the GPU while idle.
         # Uses the pre-built TensorRT engine (~130 ms/call); rebuild it with
@@ -531,7 +536,7 @@ def generate_launch_description():
             executable='nanoowl_node',
             name='nanoowl_node',
             parameters=[{
-                'image_topic': 'stereo_camera/left_wide/image_raw/compressed',
+                'image_topic': PET_IMAGE_TOPIC,
                 'image_encoder_engine':
                     '/home/alfie/nanoowl_data/owl_image_encoder_patch32.engine',
             }],
