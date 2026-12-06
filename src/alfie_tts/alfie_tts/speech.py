@@ -96,6 +96,15 @@ MORE_FOLLOWS_TIMEOUT_S = 30.0
 MAX_PAUSE_S = 15.0
 # How often to check that the reSpeaker is still the default sink.
 SINK_CHECK_S = 2.0
+# PipeWire can fail to create the reSpeaker sink at all, leaving the card listed
+# but with no sink: at boot its open of the playback PCM races another process
+# probing the device ("playback open failed: Device or resource busy") and is
+# never retried. Once the sink has been missing this long with the card
+# present, cycle the card's profile (off -> output) to make PipeWire build it
+# again; retry no more often than SINK_REVIVE_RETRY_S.
+SINK_REVIVE_AFTER_S = 6.0
+SINK_REVIVE_RETRY_S = 30.0
+RESPEAKER_OUTPUT_PROFILE = 'output:analog-stereo'
 
 
 TAG = re.compile(r"<[^<>]{1,40}>")
@@ -142,6 +151,8 @@ class AlfieTTS(Node):
         # nothing is heard). So keep checking and re-select it whenever it
         # isn't the default.
         self.output_sink = None
+        self._sink_lost_since = time.monotonic()
+        self._last_revive = 0.0
         self._sink_lost = not self._select_respeaker_sink()
         if self._sink_lost:
             self.get_logger().error(
@@ -247,11 +258,49 @@ class AlfieTTS(Node):
         if self._select_respeaker_sink():
             self.get_logger().info("reSpeaker sink re-selected; TTS output restored.")
             self._sink_lost = False
-        elif not self._sink_lost:
+            return
+        now = time.monotonic()
+        if not self._sink_lost:
             self.get_logger().warn(
                 "reSpeaker sink gone (default is now "
                 f"{default or 'unknown'}); waiting for it to come back.")
             self._sink_lost = True
+            self._sink_lost_since = now
+        if (now - self._sink_lost_since >= SINK_REVIVE_AFTER_S
+                and now - self._last_revive >= SINK_REVIVE_RETRY_S):
+            self._last_revive = now
+            self._revive_respeaker_sink()
+
+    def _revive_respeaker_sink(self):
+        """Cycle the reSpeaker card's profile so PipeWire rebuilds a sink it
+        failed to create. Returns True if a card was found and cycled."""
+        try:
+            out = subprocess.run(
+                ["pactl", "list", "cards", "short"],
+                check=True, capture_output=True, text=True).stdout
+        except Exception as e:
+            self.get_logger().warn(f"Could not list PulseAudio cards: {e}")
+            return False
+        card = None
+        for line in out.splitlines():
+            fields = line.split('\t')
+            if len(fields) > 1 and any(m in fields[1].lower() for m in RESPEAKER_SINK_MATCH):
+                card = fields[1]
+                break
+        if card is None:
+            return False   # board is off USB; nothing to revive until it returns
+        self.get_logger().warn(
+            f"reSpeaker card {card} has no sink; cycling its profile to rebuild it.")
+        try:
+            subprocess.run(["pactl", "set-card-profile", card, "off"],
+                           check=True, capture_output=True, text=True)
+            time.sleep(0.5)
+            subprocess.run(["pactl", "set-card-profile", card, RESPEAKER_OUTPUT_PROFILE],
+                           check=True, capture_output=True, text=True)
+        except Exception as e:
+            self.get_logger().warn(f"Profile cycle on {card} failed: {e}")
+            return False
+        return True
 
     def _resolve_respeaker_sink(self):
         """Return the PulseAudio sink name for the reSpeaker, or None."""
