@@ -12,8 +12,12 @@ Stereo depth + occupancy mapping (Isaac ROS 4.6 light ESS + nvblox).
 Everything lives under /alfie/depth. Layers on top of the running bringup, which
 provides the camera streams, odom -> base_footprint and the robot TF (/alfie/tf).
 
-    ros2 launch alfie_depth depth.launch.py
+    ros2 run alfie_depth depth                 # supervised: restarts after a crash
+    ros2 launch alfie_depth depth.launch.py    # one run; ends if the container dies
     ros2 launch alfie_depth depth.launch.py allow_uncalibrated:=true   # smoke test
+
+A container crash dumps core (apport, /var/crash) and ends the launch; the
+`depth` supervisor starts it again (~20 s to depth, the nvblox map restarts).
 
 The resize to 480x288 does not keep the 352:256 aspect; ResizeNode scales fx and fy
 separately so the depth stays metric, the network just sees a slightly stretched
@@ -24,7 +28,9 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, EmitEvent, LogInfo, RegisterEventHandler
+from launch.event_handlers import OnProcessExit
+from launch.events import Shutdown
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import ComposableNodeContainer, LoadComposableNodes, Node
@@ -224,7 +230,11 @@ def generate_launch_description():
         # RSS) pushed the full stack past 64 GB and the kernel killed the LLM
         # server instead (the largest process), whose respawn then OOM'd again
         # every minute until a reboot. Losing the depth map is the cheap failure.
-        prefix='choom -n 1000 --',
+        # prlimit: keep a core dump (apport, /var/crash) if it crashes. On
+        # 2026-12-05 it died once of heap corruption after 22 min live
+        # ("malloc_consolidate(): unaligned fastbin chunk detected"); a 30 min
+        # replay of recorded frames did not reproduce it.
+        prefix='prlimit --core=unlimited choom -n 1000 --',
         composable_node_descriptions=rectify + ess,
     )
 
@@ -245,4 +255,13 @@ def generate_launch_description():
             ])],
     )
 
-    return LaunchDescription(args + [stereo_decode, container, points, nvblox])
+    # If the container dies, end the whole launch, so a supervisor (the
+    # `depth` executable) starts it again from scratch. launch_ros respawn
+    # brings the container back empty: the components are not reloaded.
+    on_container_exit = RegisterEventHandler(OnProcessExit(
+        target_action=container,
+        on_exit=[LogInfo(msg='depth container exited; shutting the depth launch down'),
+                 EmitEvent(event=Shutdown(reason='depth container exited'))]))
+
+    return LaunchDescription(args + [stereo_decode, container, points, nvblox,
+                                     on_container_exit])

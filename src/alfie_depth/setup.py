@@ -25,6 +25,7 @@ setup(
         'console_scripts': [
             'stereo_decode = alfie_depth.stereo_decode_node:main',
             'stereo_calibrate = alfie_depth.stereo_calibrate_node:main',
+            'depth = alfie_depth.supervise:main',
         ],
     },
 )
