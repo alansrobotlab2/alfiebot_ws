@@ -322,13 +322,14 @@ A skill is something Alfie can be asked to do, described as data. The LLM
 decides whether a request is one: there is no phrase matching, so "clean the
 room" runs the skill and "how did the clean the room challenge go?" is answered.
 
-Three kinds:
+Four kinds:
 
 | kind | what it is | how it runs |
 |---|---|---|
 | task | one trained GR00T task | generated from every entry of `alfie_gr00t/config/tasks.yaml` that has a `description` (`pick_up_soda_can`, `put_soda_can_in_trash`) |
 | `sequence` | task steps in order, optionally repeated (`clean_room`) | `Body.run_skill` on a worker thread |
 | `prompt` | instructions returned to the LLM, to carry out with its other tools | the tool result; moves nothing itself |
+| `errand` | go / find / say / return / mark steps on the house map (`deliver_message`, `look_for`, `go_to_place`, `go_back`, `remember_place`) | `Body.run_errand` on a worker thread; see [Errands](#errands) |
 
 - **Where they live.** One YAML file per skill in `alfie_agent/skills/` (format
   in `skills/__init__.py`). What a GR00T task needs — exact training string,
@@ -353,6 +354,49 @@ Three kinds:
 - **Checking the model's judgement.** `eval/tool_choice_eval.py` runs spoken
   requests through the real prompt, prefetch and LLM with faked tools; it
   includes commands that must start a skill and questions that must not.
+
+## Errands
+
+"Go to the family room and tell Dani that dinner is ready" and "go see if
+Gracie is in the kitchen" are errands: skills of kind `errand`, run by
+`errand.py` on the same task slot as GR00T skills, so `task status`, the stop
+word, the e-stop, VR takeover and the time limit (15 min) work the same way.
+
+| Say | Skill | What Alfie does |
+|---|---|---|
+| "Go tell Dani dinner is ready" | `deliver_message(who, message, place?)` | goes to the room (or where Dani was last seen), finds Dani, says "Danny, dinner is ready", comes back, says "I told Danny." |
+| "Go see if Gracie is in the kitchen" | `look_for(who, place?)` | goes, looks, comes back, reports either way |
+| "Go to the kitchen" | `go_to_place(place)` | goes and stays |
+| "Come back" | `go_back` | returns to where the last errand started |
+| "Remember this spot as the couch" | `remember_place(place)` | marks the spot on the map |
+
+**Finding someone** (`find` step): the head sweeps all the way round (level
+for people, tilted down for dogs) and watches at each stop for the face or
+dog to be recognized. Faces are recognized out to about 1.5 m only, so a face
+or dog seen but not recognized is placed on the map with the depth image and
+Alfie walks up to 1.1 m from it to look again. A box whose real size (from
+depth) can't be a face or a dog is ignored. Then the place's other taught
+spots, up to 3. Found: he walks up, faces them and speaks.
+
+**What it needs** (each missing piece is a clear refusal the LLM passes on):
+
+- Navigation running on the house map: the bringup's `launch_nav:=true`
+  (alfie_nav, localization mode). Before an errand drives, RTAB-Map must have
+  recognized where Alfie is (`nav/localization_pose`, or a loop closure in
+  `nav/info`); if it hasn't, he looks around first.
+- **Places**: `learn_room` and a confident `identify_room` remember where Alfie
+  stood on the map, while localized, so teaching the rooms again with
+  navigation running puts them on the map. `remember_place` marks any spot.
+  Stored per map in `~/alfie_maps/<map>.places.json` (`alfie_nav.places`).
+- **Who**: an enrolled face or dog (`learn_person`, `learn_pet`). Spoken names
+  match the closest enrolled one ("Dani" -> "Danny").
+- **Last seen**: every recognized face or dog in view is saved with the
+  robot's map position (at most every 10 s per name), so an errand without a
+  room starts where they were last seen.
+
+ROS: `navigation.py` (TF on its own node and thread, the Nav2
+`nav/navigate_to_pose` action, `faces`, `pets`, and `/alfie/depth/depth` only
+while looking). Parameters `errands_enabled` (true) and `nav_map` (`home`).
 
 ## Web and lloyd
 

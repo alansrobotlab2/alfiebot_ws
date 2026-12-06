@@ -92,6 +92,16 @@ Speeds are kept low because Alfie sees only where the head points:
 
 To cancel, cancel the action, or drive with VR or the joystick (the mux takes over immediately).
 
+### Named places and errands
+
+Places are names on the map ("kitchen", "the couch"), kept next to the map in
+`~/alfie_maps/<map>.places.json` (`alfie_nav/places.py`), with where each known
+person or dog was last seen. The agent fills them in: teaching a room
+(`learn_room`) or recognizing one while localized records the spot, and
+"remember this spot as ..." marks any other. Its errands (alfie_agent README,
+"Errands") then drive there: "go to the kitchen", "go tell Dani dinner is
+ready", "go see if Gracie is in the kitchen".
+
 ## Visualizing (Foxglove)
 
 | What | Topic | Frame |

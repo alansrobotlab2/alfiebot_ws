@@ -1,0 +1,25 @@
+# "Go to the family room and tell Dani that dinner is ready": an errand
+# (errand.py). Needs navigation running on the house map, the room taught as a
+# place, and Dani's face (or dog's look) enrolled.
+name: deliver_message
+title: take a message to {who}
+kind: errand
+description: >-
+  Go and find a person or dog, tell them something, then come back and say
+  how it went. For "go tell Dani dinner is ready", "let Mom know the package
+  came", "go to the family room and tell Dani ...". Leave place empty unless
+  the user names a room: you then go where they were last seen.
+triggers: [tell, let, know, message, say, dinner, ready, find]
+params:
+  who: {type: string, description: the person's or dog's name}
+  message: {type: string, description: "the words to say to them, e.g. 'dinner is ready' or 'Mom says dinner is ready'"}
+  place: {type: string, default: "", description: room to look in; empty = where they were last seen}
+steps:
+  - go: "{place}"
+  - find: "{who}"
+  - say: "{who}, {message}"
+  - return: start
+say:
+  done: "I told {who}."
+  missing: "I couldn't find {who} in the {place}, so I came back."
+  failed: "I couldn't take the message to {who}: {why}."

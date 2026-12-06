@@ -32,8 +32,12 @@ def tmp_reg(tmp_path):
     return skills.SkillRegistry(skill_dir=tmp_path, log=errors.append), tmp_path, errors
 
 
+PACKAGED = ["clean_room", "deliver_message", "go_back", "go_to_place", "look_for",
+            "pick_up_soda_can", "put_soda_can_in_trash", "remember_place"]
+
+
 def test_packaged_skills_and_generated_task_skills(reg):
-    assert reg.names() == ["clean_room", "pick_up_soda_can", "put_soda_can_in_trash"]
+    assert reg.names() == PACKAGED
     assert reg.get("pick_up_soda_can")["steps"] == [{"task": "pick_up_soda_can"}]
     assert skills.signature(reg.get("clean_room")) == "clean_room(rounds?:int)"
     assert skills.line(reg.get("pick_up_soda_can")) == "pick_up_soda_can() — Find a soda can and pick it up."
@@ -86,9 +90,8 @@ def test_search_ranks_by_shared_words(reg):
 
 
 def test_listing(reg):
-    assert reg.listing()["total"] == 3
-    assert [s.split("(")[0] for s in reg.listing()["skills"]] == [
-        "clean_room", "pick_up_soda_can", "put_soda_can_in_trash"]
+    assert reg.listing()["total"] == len(PACKAGED)
+    assert [s.split("(")[0] for s in reg.listing()["skills"]] == PACKAGED
     assert [s.split("(")[0] for s in reg.listing("tidy")["skills"]] == ["clean_room"]
     assert reg.listing("juggling")["skills"] == []
 
@@ -140,5 +143,5 @@ def test_broken_task_registry_keeps_the_previous_skills(tmp_path):
     errors = []
     reg = skills.SkillRegistry(tasks_path=tasks, log=errors.append)
     tasks.write_text("tasks: {x: {text: ''}}\n")
-    assert reg.names() == ["clean_room", "pick_up_soda_can", "put_soda_can_in_trash"]
+    assert reg.names() == PACKAGED
     assert len(errors) == 1 and "task registry" in errors[0]

@@ -131,7 +131,16 @@ def _verdict(data, looked_around):
         return out
     out.update(room=data["room"], confidence=data.get("score"),
                say=f"We're in the {data['room']}.")
+    if _confident(data):
+        _remember(data["room"], "recognized")
     return out
+
+
+def _remember(room, src):
+    """Mark the robot's current spot on the map as ``room`` (when navigation
+    runs), so errands can go there. True if remembered."""
+    remember = getattr(_body, "remember_place", None)
+    return bool(remember and remember(room, src=src))
 
 
 def _identify_room(params):
@@ -190,6 +199,9 @@ def _learn_room(params):
            "views_total": data.get("exemplars"),
            "replaced": data.get("replaced", replace),
            "say": f"I've learned the {learned}."}
+    if _remember(learned, "taught"):
+        out["on_map"] = True
+        out["say"] = f"I've learned the {learned}, and where it is on my map."
     if note:
         out["note"] = note
     return out

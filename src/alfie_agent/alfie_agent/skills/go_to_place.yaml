@@ -1,0 +1,14 @@
+name: go_to_place
+title: go to the {place}
+kind: errand
+description: >-
+  Drive to a place on your map and stay there. For "go to the kitchen",
+  "head to the family room", "go wait by the front door".
+triggers: [go, drive, head, move, wait]
+params:
+  place: {type: string, description: "a room or spot you know, e.g. 'kitchen'"}
+steps:
+  - go: "{place}"
+say:
+  done: "I'm in the {place}."
+  failed: "I couldn't get to the {place}: {why}."

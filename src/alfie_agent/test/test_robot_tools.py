@@ -430,7 +430,7 @@ def test_task_tool_no_longer_starts_anything(skill_tools):
 
 def test_skill_list_tool(skill_tools):
     listed = robot.call_tool("skill_list", {})
-    assert listed["total"] == 3 and len(listed["skills"]) == 3
+    assert listed["total"] == 8 and len(listed["skills"]) == 8
     found = robot.call_tool("skill_list", {"query": "tidy up"})["skills"]
     assert len(found) == 1 and found[0].startswith("clean_room(rounds?:int)")
     robot.configure()

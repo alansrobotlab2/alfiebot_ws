@@ -350,7 +350,9 @@ class AgentNode(Node):
         self._announcements = []
         self.body = Body(self, announce=self._announce,
                          estopped=lambda: self._estopped,
-                         head_enabled=head_enabled)
+                         head_enabled=head_enabled,
+                         speech_busy=lambda: bool(self._announcements) or self._speaking)
+        self._attach_navigation()
 
         # --- brain: tools, system prompt, LLM client ---
         tools.configure(self.vault_root, qmd_url=qmd_url,
@@ -1309,6 +1311,27 @@ class AgentNode(Node):
         if resp is None:
             return {"error": f"{what} call failed."}
         return resp
+
+    def _attach_navigation(self):
+        """Errands (errand.py): named places on the house map, Nav2 goals and
+        who is where. Needs alfie_nav; errands refuse to start without it."""
+        if not bool(self.declare_parameter('errands_enabled', True).value):
+            return
+        nav_map = str(self.declare_parameter('nav_map', 'home').value)
+        try:
+            from alfie_agent.navigation import Eyes, Navigation
+            from alfie_nav.places import PlaceStore, map_path
+        except ImportError as e:
+            self.get_logger().warn(f'errands disabled: {e}')
+            return
+        places = PlaceStore(map_path(nav_map))
+        nav = Navigation(self, places)
+        backend = self._people_backend()
+        eyes = Eyes(self, nav, backend['list_faces'], backend['list_pets'],
+                    head_yaw=lambda: (self.body.head_pose() or [None])[0])
+        self.body.attach_navigation(nav, eyes)
+        self.get_logger().info(f'Errands: map {nav_map!r}, places '
+                               f'{", ".join(places.names()) or "none yet"}')
 
     def _people_backend(self):
         """Service calls behind tools/people.py (voices: alfie_asr; faces: alfie_face)."""

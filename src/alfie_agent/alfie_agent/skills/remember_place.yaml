@@ -1,0 +1,15 @@
+name: remember_place
+title: remember this spot as the {place}
+kind: errand
+description: >-
+  Remember where you are standing now as a named place on your map, so you
+  can go there later. For "remember this spot as the couch", "this spot is
+  the front door". (learn_room also remembers where a room is.)
+triggers: [remember, spot, place, here, call]
+params:
+  place: {type: string, description: what to call this spot}
+steps:
+  - mark: "{place}"
+say:
+  done: "I'll remember this spot as the {place}."
+  failed: "I couldn't remember this spot: {why}."

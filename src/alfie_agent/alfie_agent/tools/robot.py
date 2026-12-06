@@ -134,6 +134,8 @@ def _skill(params):
         return res              # an error, or a prompt skill's instructions
     if (e := _need_body()):
         return e
+    if res["plan"].get("kind") == "errand":
+        return _body.run_errand(res["plan"])
     return _body.run_skill(res["plan"])
 
 
@@ -189,9 +191,10 @@ _TOOLS = [
     {
         "name": "skill",
         "description": "Run one of your skills by name (physical tasks such as "
-                       "picking things up or cleaning the room; args as that "
-                       "skill lists them). Skills that fit a request are shown "
-                       "to you with it; skill_list finds others. Run one ONLY "
+                       "picking things up, cleaning the room, going somewhere or "
+                       "taking someone a message; args as that skill lists "
+                       "them). Skills that fit a request are shown to you with "
+                       "it; skill_list finds others. Run one ONLY "
                        "when the user asks you to do it now. A question about a "
                        "skill, or about a run that already happened, is NOT a "
                        "request: answer it (task status has the last result).",

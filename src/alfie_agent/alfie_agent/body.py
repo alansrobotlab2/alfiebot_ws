@@ -29,6 +29,11 @@ never spins.
     trash start pose and a trash at the pick start pose). ``stop_all`` cancels
     it at once: the worker only publishes under ``_lock`` after checking the
     cancel flag.
+  * **Errands** — ``run_errand(plan)`` runs an errand skill (errand.py: go to
+    a place on the map, find someone, say something, come back) in the same
+    task slot, so status, the stop word, the e-stop, VR takeover and the time
+    limit work the same way. ``attach_navigation`` wires in navigation.py;
+    without it errands refuse to start.
   * **Timers** — ``timer`` tool countdowns; ``announce(text)`` speaks when one
     fires.
 """
@@ -44,6 +49,7 @@ from std_msgs.msg import Bool, String
 from alfie_msgs.msg import (ArmCmd, BackCmd, HeadCmd, HeadState, JetsonState,
                             RobotLowState, ServoCmd)
 
+from alfie_agent import errand
 from alfie_agent import head_motion as hm
 from alfie_gr00t import task_registry
 
@@ -67,11 +73,15 @@ ARM_CFG, GRIP_CFG, HEAD_CFG = (0.8, 3.0, 1000.0), (2.0, 8.0, 200.0), (1.0, 3.0, 
 
 class Body:
     def __init__(self, node, *, announce, estopped, head_enabled=True,
-                 pose_timeout_s=10.0):
-        """``announce(text)`` speaks outside a turn; ``estopped()`` -> bool|None."""
+                 pose_timeout_s=10.0, speech_busy=None):
+        """``announce(text)`` speaks outside a turn; ``estopped()`` -> bool|None;
+        ``speech_busy()`` -> True while something is queued or being spoken."""
         self.node = node
         self._announce = announce
         self._estopped = estopped
+        self._speech_busy = speech_busy
+        self.nav = self.eyes = None          # attach_navigation
+        self._last_origin = None             # where the last errand started
         self.pose_timeout_s = float(pose_timeout_s)
         self.head_enabled = head_enabled
         self._lock = threading.Lock()
@@ -660,6 +670,86 @@ class Body:
                 self._announce(spoken(say["progress"], rnd=rnd))
         return spoken(say.get("done") or "Done.", rnd=rounds)
 
+    # --- errands: go / find / say / return on the house map ---------------------------
+
+    def attach_navigation(self, nav, eyes):
+        self.nav, self.eyes = nav, eyes
+
+    def run_errand(self, plan):
+        """Start an errand plan (skills.resolve, kind errand) on a worker thread."""
+        if self.nav is None or self.eyes is None:
+            return {"error": "I can't run errands: navigation isn't set up"}
+        if self._estopped():
+            return {"error": "the e-stop is engaged; it has to be cleared first"}
+        if self.groot_active():
+            return {"error": "the GR00T policy is running; stop it first"}
+        with self._lock:
+            running = self._task
+        if running is not None:
+            return {"error": f"already doing a task: {running['description']}"}
+        try:
+            ctx = errand.prepare(plan, self.nav, self.eyes)
+        except errand.ErrandError as e:
+            return {"error": str(e)}
+        ctx["previous_origin"] = self._last_origin
+        title = errand.fill(plan["title"], ctx)
+        task = {"description": title, "t0": time.monotonic(),
+                "limit_s": float(plan.get("limit_s") or 900.0),
+                "cancel": threading.Event(), "stage": "starting", "rounds": 1,
+                "done": 0, "plan": plan, "kind": "errand"}
+        with self._lock:
+            if self._task is not None:
+                return {"error": f"already doing a task: {self._task['description']}"}
+            self._task = task
+        self.stop_head()
+        threading.Thread(target=self._errand, args=(task, ctx), name=plan["name"],
+                         daemon=True).start()
+        self.node.get_logger().warn(f'errand {plan["name"]} started: {title}')
+        out = {"ok": True, "started": title}
+        if ctx.get("place"):
+            out["place"] = ctx["place"]
+        if "last_seen_ago_min" in ctx:
+            out["last_seen"] = f"{ctx['place']}, {ctx['last_seen_ago_min']} min ago"
+        return out
+
+    def _errand(self, task, ctx):
+        act = _ErrandAct(self, task)
+        try:
+            runner = errand.ErrandRunner(self.nav, self.eyes, act)
+            msg = runner.run(task["plan"], ctx)
+            origin = runner.origin
+        except Exception as e:   # noqa: BLE001 - the robot must not be left driving
+            self.node.get_logger().error(f'{task["description"]} crashed: {e!r}')
+            msg, origin = "Something went wrong, so I stopped.", None
+        finally:
+            act.release_head()
+        if origin is not None and task["plan"]["name"] != "go_back":
+            self._last_origin = origin
+        if msg is None:          # cancelled: task_stop already said why
+            return
+        with self._lock:
+            if self._task is not task or task["cancel"].is_set():
+                return
+            task["cancel"].set()
+            self._task = None
+            self._last = (time.monotonic(), task["description"], msg)
+        self.node.get_logger().warn(f'{task["description"]} ended: {msg}')
+        self._announce(msg)
+
+    def remember_place(self, name, src="taught"):
+        """Remember the robot's current map spot as ``name`` (rooms learned or
+        recognized while navigation runs). The stored name, or None."""
+        if self.nav is None or not self.nav.localized():
+            return None
+        pose = self.nav.pose()
+        if pose is None:
+            return None
+        try:
+            return self.nav.places.add(name, *pose, src=src)
+        except (OSError, ValueError) as e:
+            self.node.get_logger().warn(f'could not remember place {name!r}: {e}')
+            return None
+
     def groot_active(self):
         """The policy client is running, whoever started it."""
         with self._lock:
@@ -725,3 +815,71 @@ class Body:
         for label in due:
             self._announce(f"Your {label} is done." if "timer" in label
                            else f"Your {label} timer is done.")
+
+
+class _ErrandAct:
+    """errand.ErrandRunner's hands and voice for one running errand: the head
+    on the agent's mux source and speech through announce, both only while the
+    errand is still the running task."""
+
+    def __init__(self, body, task):
+        self.body, self.task = body, task
+        self._plan = None
+
+    def cancelled(self):
+        with self.body._lock:
+            return self.task["cancel"].is_set() or self.body._task is not self.task
+
+    def stage(self, text):
+        self.body._stage(self.task, text)
+
+    def log(self, text):
+        self.body.node.get_logger().info(f'{self.task["description"]}: {text}')
+
+    def head(self):
+        return self.body.head_pose()
+
+    def look(self, yaw, pitch, timeout_s):
+        """Turn the head and hold it there: True settled, False not within
+        timeout_s, None cancelled."""
+        if self.cancelled():
+            return None
+        if not self.body.head_enabled or self.body.head_pose() is None:
+            time.sleep(min(timeout_s, 1.0))   # can't turn; watch where it points
+            return False
+        cur = self.body.head_pose()
+        frames, end = hm.look_plan(cur, (yaw, pitch, 0.0), hold_s=600.0)
+        plan = self.body._start_plan(frames, end, "errand", quiet=True)
+        self._plan = plan
+        got = self.body._wait_head(plan, frames[0][1], frames[0][2], timeout_s)
+        if got is None or self.cancelled():
+            return None
+        return got
+
+    def release_head(self):
+        if self._plan is not None and self.body._plan_is(self._plan):
+            self.body.stop_head()
+
+    def say(self, text):
+        """Speak and wait until it has been said; False if cancelled."""
+        if self.cancelled():
+            return False
+        self.body._announce(text)
+        busy = self.body._speech_busy
+        if busy is None:
+            end = time.monotonic() + 2.0 + len(text.split()) / 2.5
+            while time.monotonic() < end:
+                if self.cancelled():
+                    return False
+                time.sleep(0.1)
+            return True
+        started = time.monotonic()
+        while not busy() and time.monotonic() - started < 5.0:   # queued
+            time.sleep(0.05)
+        end = time.monotonic() + 30.0
+        while busy() and time.monotonic() < end:
+            if self.cancelled():
+                return False
+            time.sleep(0.1)
+        time.sleep(0.5)
+        return not self.cancelled()

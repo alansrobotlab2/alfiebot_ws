@@ -1,0 +1,12 @@
+name: go_back
+title: go back
+kind: errand
+description: >-
+  Drive back to where you were sent from by the last errand or go_to_place.
+  For "come back", "go back", "come back here".
+triggers: [come, back, return]
+steps:
+  - return: previous
+say:
+  done: "I'm back."
+  failed: "I couldn't come back: {why}."

@@ -1,0 +1,319 @@
+"""
+navigation — the agent's ROS-side handles for errands (errand.py).
+
+  * ``Navigation`` — where Alfie is on the map (TF map -> base_footprint),
+    whether RTAB-Map has recognized where he is (``nav/localization_pose``),
+    and driving there through Nav2's ``nav/navigate_to_pose`` action
+    (alfie_nav, run with ``launch_nav:=true`` on the house map). Also owns the
+    named places (alfie_nav.places) of that map.
+  * ``Eyes`` — the people and dogs face_node / pet_node see (``faces``,
+    ``pets``), recorded as last-seen positions on the map whenever Alfie knows
+    where he is, and placed on the map from the depth image while an errand is
+    looking for someone.
+
+Callbacks run on the node's executor; the errand thread only reads what they
+stored (under a lock) and polls action futures, never spins.
+"""
+from collections import deque
+import math
+import os
+import threading
+import time
+
+import numpy as np
+import rclpy
+from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import PoseWithCovarianceStamped
+from nav2_msgs.action import NavigateToPose
+from rtabmap_msgs.msg import Info
+from rclpy.action import ActionClient
+from rclpy.duration import Duration
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
+from sensor_msgs.msg import CameraInfo, Image
+from tf2_ros import Buffer, TransformException, TransformListener
+
+from alfie_msgs.msg import Faces, Pets
+from alfie_agent import head_motion as hm
+from alfie_agent.errand import Sighting, match_name
+
+WIDE_HFOV_DEG = 104.0
+GUESS_M = 2.0              # distance assumed when depth has nothing at a box
+MIN_SCORE = 0.6            # unnamed detections less sure than this are ignored
+DEPTH_MATCH_S = 0.25       # a depth frame this close to a sighting's stamp
+# Real widths (m) a box can have, measured with depth: anything else is a
+# false detection (a lamp, a picture of a face, a doorway).
+PLAUSIBLE_WIDTH_M = {'person': (0.07, 0.45), 'pet': (0.12, 1.3)}
+FRESH_MAP_IDS = 3          # RTAB-Map's first node ids: a map started from scratch
+
+
+def _yaw(q):
+    return math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+
+
+def _rotate(q, v):
+    """Rotate vector v by quaternion q (geometry_msgs Quaternion)."""
+    x, y, z, w = q.x, q.y, q.z, q.w
+    vx, vy, vz = v
+    # t = 2 q_vec x v ; v' = v + w t + q_vec x t
+    tx, ty, tz = 2 * (y * vz - z * vy), 2 * (z * vx - x * vz), 2 * (x * vy - y * vx)
+    return (vx + w * tx + (y * tz - z * ty),
+            vy + w * ty + (z * tx - x * tz),
+            vz + w * tz + (x * ty - y * tx))
+
+
+class Navigation:
+    def __init__(self, node, places, action='nav/navigate_to_pose',
+                 map_frame='map', base_frame='base_footprint'):
+        self.node = node
+        self.places = places
+        self.map_frame, self.base_frame = map_frame, base_frame
+        self.buffer = Buffer(cache_time=Duration(seconds=10.0))
+        # TF (~45 Hz of messages) on its own node and thread, off the agent's
+        # executor; Alfie's TF lives on /alfie/tf.
+        self._tf_node = rclpy.create_node(
+            f'agent_tf_listener_{os.getpid()}', use_global_arguments=False,
+            cli_args=['--ros-args', '-r', '/tf:=/alfie/tf', '-r', '/tf_static:=/alfie/tf_static'],
+            start_parameter_services=False, enable_rosout=False)
+        self.listener = TransformListener(self.buffer, self._tf_node, spin_thread=True)
+        self.client = ActionClient(node, NavigateToPose, action)
+        self._lock = threading.Lock()
+        self._localized = False
+        self._info_t, self._ref_id = None, None
+        node.create_subscription(PoseWithCovarianceStamped, 'nav/localization_pose',
+                                 self._on_localized, 10)
+        node.create_subscription(Info, 'nav/info', self._on_info, 10)
+
+    def _on_localized(self, msg):
+        with self._lock:
+            self._localized = True
+
+    def _on_info(self, msg):
+        """RTAB-Map's per-update info. A restart (a gap, or node ids going
+        back) forgets the match; a loop closure or proximity link to the map is
+        a match; so is a brand-new map (node ids from 1), which is its own map."""
+        now = time.monotonic()
+        with self._lock:
+            restarted = (self._info_t is None or now - self._info_t > 15.0
+                         or (self._ref_id is not None and msg.ref_id < self._ref_id))
+            if restarted:
+                self._localized = 0 < msg.ref_id <= FRESH_MAP_IDS
+            if msg.loop_closure_id > 0 or msg.proximity_detection_id > 0:
+                self._localized = True
+            self._info_t, self._ref_id = now, msg.ref_id
+
+    def localized(self):
+        """RTAB-Map has matched what Alfie sees to the map since it started."""
+        with self._lock:
+            return self._localized
+
+    def ready(self):
+        if not self.client.server_is_ready():
+            return ("Navigation isn't running. It starts with the bringup's "
+                    "launch_nav:=true, on a map built beforehand.")
+        if self.pose() is None:
+            return "I don't know where I am on the map yet."
+        return None
+
+    def pose(self):
+        """(x, y, yaw) of base_footprint in the map, or None."""
+        try:
+            tf = self.buffer.lookup_transform(self.map_frame, self.base_frame, Time())
+        except TransformException:
+            return None
+        t = tf.transform.translation
+        return (t.x, t.y, _yaw(tf.transform.rotation))
+
+    def to_map(self, frame, point, stamp):
+        """A point in ``frame`` at ``stamp`` (rclpy Time) -> map (x, y), or None."""
+        for when in (stamp, Time()):
+            try:
+                tf = self.buffer.lookup_transform(self.map_frame, frame, when)
+                break
+            except TransformException:
+                tf = None
+        if tf is None:
+            return None
+        r = _rotate(tf.transform.rotation, point)
+        t = tf.transform.translation
+        return (t.x + r[0], t.y + r[1])
+
+    def go(self, x, y, yaw, cancelled, timeout_s):
+        """Drive to (x, y, yaw) on the map. Blocks the calling (task) thread."""
+        if not self.client.wait_for_server(timeout_sec=2.0):
+            return "navigation isn't running"
+        goal = NavigateToPose.Goal()
+        goal.pose.header.frame_id = self.map_frame
+        goal.pose.pose.position.x, goal.pose.pose.position.y = float(x), float(y)
+        goal.pose.pose.orientation.z = math.sin(yaw / 2.0)
+        goal.pose.pose.orientation.w = math.cos(yaw / 2.0)
+        self.node.get_logger().info(f'nav: goal ({x:.2f}, {y:.2f}, {math.degrees(yaw):.0f} deg)')
+        sent = self.client.send_goal_async(goal)
+        deadline = time.monotonic() + 10.0
+        while not sent.done():
+            if cancelled():
+                return 'cancelled'
+            if time.monotonic() > deadline:
+                return 'the navigator did not answer'
+            time.sleep(0.05)
+        handle = sent.result()
+        if handle is None or not handle.accepted:
+            return 'the navigator refused the goal'
+        result = handle.get_result_async()
+        deadline = time.monotonic() + timeout_s
+        while not result.done():
+            if cancelled() or time.monotonic() > deadline:
+                timed_out = not cancelled()
+                stop = handle.cancel_goal_async()
+                end = time.monotonic() + 3.0
+                while not stop.done() and time.monotonic() < end:
+                    time.sleep(0.05)
+                return 'it took too long' if timed_out else 'cancelled'
+            time.sleep(0.1)
+        res = result.result()
+        status = res.status if res is not None else GoalStatus.STATUS_UNKNOWN
+        if status == GoalStatus.STATUS_SUCCEEDED:
+            return 'arrived'
+        if status == GoalStatus.STATUS_CANCELED:
+            return 'navigation was cancelled'
+        msg = getattr(res.result, 'error_msg', '') if res is not None else ''
+        return f'the way was blocked or I got stuck{": " + msg if msg else ""}'
+
+
+class Eyes:
+    """Faces and dogs in view, for errands, and last-seen bookkeeping.
+
+    ``list_faces()`` / ``list_pets()`` return ``{name: samples}`` (or an error
+    dict), as the people tools' backend; ``head_yaw()`` the current servo yaw.
+    """
+
+    def __init__(self, node, nav, list_faces, list_pets, head_yaw):
+        self.node, self.nav = node, nav
+        self._list_faces, self._list_pets = list_faces, list_pets
+        self._head_yaw = head_yaw
+        self._lock = threading.Lock()
+        self._sightings = deque(maxlen=400)
+        self._depth = deque(maxlen=6)          # (stamp s, HxW float32, frame_id)
+        self._info = None                      # (fx, fy, cx, cy, w, h)
+        self._depth_sub = self._info_sub = None
+        node.create_subscription(Faces, 'faces', self._on_faces, qos_profile_sensor_data)
+        node.create_subscription(Pets, 'pets', self._on_pets, qos_profile_sensor_data)
+
+    def now(self):
+        return self.node.get_clock().now().nanoseconds * 1e-9
+
+    # --- names ----------------------------------------------------------------------
+
+    def known(self, name):
+        """(canonical name, 'person' | 'pet') of an enrolled face or dog, or None."""
+        names = {}
+        for kind, lister in (('person', self._list_faces), ('pet', self._list_pets)):
+            try:
+                listed = lister() or {}
+            except Exception:   # noqa: BLE001 - a missing service just means none
+                listed = {}
+            if isinstance(listed, dict) and 'error' not in listed:
+                for n in listed:
+                    names.setdefault(n, (n, kind))
+        return match_name(name, names)
+
+    # --- sightings ------------------------------------------------------------------
+
+    def _add(self, stamp, items, kind):
+        yaw = self._head_yaw()
+        t = stamp.sec + stamp.nanosec * 1e-9
+        got = [Sighting(name=i.name, kind=kind,
+                        box=(float(i.x0), float(i.y0), float(i.x1), float(i.y1)),
+                        stamp=t, head_yaw=float(yaw) if yaw is not None else 0.0,
+                        extra={'track': int(i.track_id)})
+               for i in items if i.name or i.score >= MIN_SCORE]
+        with self._lock:
+            self._sightings.extend(got)
+        named = [s.name for s in got if s.name]
+        if named and self.nav.localized():
+            pose = self.nav.pose()
+            if pose is not None:
+                for n in named:
+                    self.nav.places.saw(n, pose[0], pose[1])
+
+    def _on_faces(self, msg):
+        if msg.faces:
+            self._add(msg.header.stamp, msg.faces, 'person')
+
+    def _on_pets(self, msg):
+        if msg.pets:
+            self._add(msg.header.stamp, msg.pets, 'pet')
+
+    def detections(self, since):
+        with self._lock:
+            return [s for s in self._sightings if s.stamp >= since]
+
+    # --- depth while looking ----------------------------------------------------------
+
+    def start(self):
+        if self._depth_sub is None:
+            self._info_sub = self.node.create_subscription(
+                CameraInfo, '/alfie/depth/left/camera_info_resize', self._on_info,
+                qos_profile_sensor_data)
+            self._depth_sub = self.node.create_subscription(
+                Image, '/alfie/depth/depth', self._on_depth, qos_profile_sensor_data)
+
+    def stop(self):
+        for sub in (self._depth_sub, self._info_sub):
+            if sub is not None:
+                self.node.destroy_subscription(sub)
+        self._depth_sub = self._info_sub = None
+        with self._lock:
+            self._depth.clear()
+
+    def _on_info(self, msg):
+        with self._lock:
+            self._info = (msg.k[0], msg.k[4], msg.k[2], msg.k[5], msg.width, msg.height)
+
+    def _on_depth(self, msg):
+        if msg.encoding != '32FC1':
+            return
+        img = np.frombuffer(msg.data, dtype=np.float32).reshape(msg.height, msg.width)
+        t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        with self._lock:
+            self._depth.append((t, img, msg.header.frame_id))
+
+    def locate(self, s):
+        """Map (x, y) of a sighting: depth at its box, else GUESS_M along its
+        bearing. None when depth shows the box is no face or dog (wrong size)."""
+        with self._lock:
+            frames, info = list(self._depth), self._info
+        cx, cy = (s.box[0] + s.box[2]) / 2.0, (s.box[1] + s.box[3]) / 2.0
+        if frames and info is not None:
+            t, img, frame = min(frames, key=lambda f: abs(f[0] - s.stamp))
+            if abs(t - s.stamp) <= DEPTH_MATCH_S:
+                got = self._depth_point(img, frame, t, info, s.box, cx, cy)
+                if got is not None:
+                    xy, width_m = got
+                    lo, hi = PLAUSIBLE_WIDTH_M.get(s.kind, (0.0, math.inf))
+                    if not lo <= width_m <= hi:
+                        return None        # not a real face / dog
+                    return xy
+        robot = self.nav.pose()
+        if robot is None:
+            return None
+        bearing_deg, _ = hm.image_offset_to_angles(cx, cy, WIDE_HFOV_DEG)
+        heading = robot[2] + hm.YAW_SIGN * s.head_yaw + math.radians(bearing_deg)
+        return (robot[0] + GUESS_M * math.cos(heading), robot[1] + GUESS_M * math.sin(heading))
+
+    def _depth_point(self, img, frame, t, info, box, cx, cy):
+        fx, fy, px, py, w, h = info
+        h, w = img.shape
+        bw, bh = (box[2] - box[0]) * w, (box[3] - box[1]) * h
+        u, v = cx * w, cy * h
+        u0, u1 = int(max(0, u - bw / 4)), int(min(w, u + bw / 4 + 1))
+        v0, v1 = int(max(0, v - bh / 4)), int(min(h, v + bh / 4 + 1))
+        patch = img[v0:v1, u0:u1]
+        vals = patch[np.isfinite(patch) & (patch > 0.3) & (patch < 8.0)]
+        if vals.size < 5:
+            return None
+        z = float(np.median(vals))
+        point = ((u - px) / fx * z, (v - py) / fy * z, z)
+        sec = int(t)
+        xy = self.nav.to_map(frame, point, Time(seconds=sec, nanoseconds=int((t - sec) * 1e9)))
+        return None if xy is None else (xy, bw / fx * z)
