@@ -60,6 +60,10 @@ class GStreamerCameraNode(Node):
         self.declare_parameter('use_hardware_accel', True)  # Use Jetson hardware encoder/decoder
         self.declare_parameter('jpeg_quality', 70)  # JPEG quality (0-100, lower = smaller files, faster)
         self.declare_parameter('camera_frame_id', 'stereo_camera_link')
+        # Full-resolution eyes for stereo depth (alfie_depth): the wide crop
+        # (e.g. 800x582 of an 800x600 eye) WITHOUT the downscale, on
+        # stereo_camera/{left,right}_full. The four GR00T streams are unchanged.
+        self.declare_parameter('publish_full', True)
 
         # Auto gain: the camera's onboard AE only varies exposure time, which
         # caps at the frame period (100ms @ 10fps), and leaves gain fixed. In
@@ -87,6 +91,7 @@ class GStreamerCameraNode(Node):
         self.frame_id = self.get_parameter('camera_frame_id').get_parameter_value().string_value
         self.use_hardware_accel = self.get_parameter('use_hardware_accel').get_parameter_value().bool_value
         self.jpeg_quality = self.get_parameter('jpeg_quality').get_parameter_value().integer_value
+        self.publish_full = bool(self.get_parameter('publish_full').value)
         self.auto_gain = self.get_parameter('auto_gain').value
         self.auto_gain_target = self.get_parameter('auto_gain_target').value
         self.auto_gain_deadband = self.get_parameter('auto_gain_deadband').value
@@ -149,6 +154,14 @@ class GStreamerCameraNode(Node):
             1
         )
         
+        # Full-resolution publishers (no CameraInfo: alfie_depth's stereo_decode
+        # publishes the calibrated one for the pair it uses).
+        if self.publish_full:
+            self.left_full_image_pub = self.create_publisher(
+                CompressedImage, 'stereo_camera/left_full/image_raw/compressed', 1)
+            self.right_full_image_pub = self.create_publisher(
+                CompressedImage, 'stereo_camera/right_full/image_raw/compressed', 1)
+
         # GLib main loop and bus (for cleanup)
         self.main_loop = None
         self.bus = None
@@ -542,11 +555,23 @@ class GStreamerCameraNode(Node):
             f'nvjpegenc quality={self.jpeg_quality} ! '
             f'appsink name=right_center_sink emit-signals=true max-buffers=1 drop=true sync=false'
         )
+        if self.publish_full:
+            # Branches 5/6: the wide crop at native resolution (no scaling).
+            for side, x0 in (('left', left_wide_x_start), ('right', right_wide_x_start)):
+                pipeline_str += (
+                    f' t. ! queue max-size-buffers=1 leaky=downstream ! '
+                    f'nvvidconv left={x0} right={x0 + wide_w} top={wide_y} bottom={wide_y_end} flip-method={flip_method} ! '
+                    f'video/x-raw(memory:NVMM),format=I420,width={wide_w},height={wide_h} ! '
+                    f'nvjpegenc quality={self.jpeg_quality} ! '
+                    f'appsink name={side}_full_sink emit-signals=true max-buffers=1 drop=true sync=false'
+                )
 
         flip_str = "Flip→" if self.flip_vertical else ""
         self._detail(f'🚀 Hardware Pipeline: {self.source_width}x{self.source_height}@{self.framerate}fps → 4 streams (2×wide + 2×center) all {self.output_width}x{self.output_height}')
         self._detail(f'   Full GPU: Decode→Tee→{flip_str}Crop/Scale→Encode')
         self._detail(f'   Wide crop per eye: {wide_w}x{wide_h} at ({wide_x},{wide_y})')
+        if self.publish_full:
+            self.get_logger().info(f'Full-resolution eyes: {wide_w}x{wide_h} on stereo_camera/{{left,right}}_full')
         self._detail(f'   Center crop coordinates: Left[{left_center_x_start}:{left_center_x_end}, {center_y_start}:{center_y_end}], Right[{right_center_x_start}:{right_center_x_end}, {center_y_start}:{center_y_end}]')
         self.get_logger().debug(f'Pipeline: {pipeline_str}')
 
@@ -565,6 +590,12 @@ class GStreamerCameraNode(Node):
 
             right_center_sink = pipeline.get_by_name('right_center_sink')
             right_center_sink.connect('new-sample', self._on_new_sample_hardware_right_center)
+
+            if self.publish_full:
+                pipeline.get_by_name('left_full_sink').connect(
+                    'new-sample', self._on_full_sample, self.left_full_image_pub, 'left_full_camera_link')
+                pipeline.get_by_name('right_full_sink').connect(
+                    'new-sample', self._on_full_sample, self.right_full_image_pub, 'right_full_camera_link')
 
             return pipeline
 
@@ -629,6 +660,12 @@ class GStreamerCameraNode(Node):
             self._publish_compressed_image(right_center, self.right_center_image_pub,
                                           'right_center_camera_link', stamp)
 
+            if self.publish_full:
+                self._publish_compressed_image(left_half[wide_y:wide_y+wide_h, wide_x:wide_x+wide_w],
+                                               self.left_full_image_pub, 'left_full_camera_link', stamp)
+                self._publish_compressed_image(right_half[wide_y:wide_y+wide_h, wide_x:wide_x+wide_w],
+                                               self.right_full_image_pub, 'right_full_camera_link', stamp)
+
             # Publish camera info
             self._publish_camera_info(self.left_wide_info_pub,
                                      self._left_wide_camera_info_template, stamp)
@@ -656,6 +693,27 @@ class GStreamerCameraNode(Node):
         if publisher is self.left_wide_image_pub:
             self._auto_gain_update(msg.data)
     
+    def _on_full_sample(self, sink, publisher, frame_id):
+        """Hardware pipeline full-resolution eye: publish the JPEG as is."""
+        sample = sink.emit('pull-sample')
+        if sample is None:
+            return Gst.FlowReturn.OK
+        buf = sample.get_buffer()
+        stamp = self.get_clock().now().to_msg()
+        success, map_info = buf.map(Gst.MapFlags.READ)
+        if not success:
+            return Gst.FlowReturn.OK
+        try:
+            msg = CompressedImage()
+            msg.header.stamp = stamp
+            msg.header.frame_id = frame_id
+            msg.format = 'jpeg'
+            msg.data = bytes(map_info.data)
+            publisher.publish(msg)
+        finally:
+            buf.unmap(map_info)
+        return Gst.FlowReturn.OK
+
     def _on_new_sample_hardware_left_wide(self, sink):
         """Callback for hardware pipeline LEFT WIDE image - full FOV downsampled"""
         sample = sink.emit('pull-sample')
