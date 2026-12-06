@@ -266,7 +266,7 @@ class StereoCalibrateNode(Node):
         request = self.cov.next_request()
         if request is None or len(self.pairs) >= self.max_views:
             self.done = True
-            threading.Thread(target=self._solve, daemon=True).start()
+            threading.Thread(target=self._solve_and_exit, daemon=True).start()
         else:
             self.say(f'{n + 1}. {request}')
 
@@ -311,6 +311,12 @@ class StereoCalibrateNode(Node):
         self.say('Calibration passed.' if not cal['problems'] else
                  'Calibration did not pass: ' + '; '.join(cal['problems']))
         return text
+
+    def _solve_and_exit(self):
+        self._solve()
+        self.get_logger().info('finished; exiting')
+        time.sleep(3.0)             # let the last speech request go out
+        rclpy.try_shutdown()
 
     def _on_solve(self, req, res):
         if len(self.pairs) < 12:
