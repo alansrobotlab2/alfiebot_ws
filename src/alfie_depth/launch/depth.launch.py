@@ -38,6 +38,21 @@ ESS_DIR = os.path.expanduser(
     'dnn_stereo_disparity_v4.1.0_onnx_trt10.16')
 TF_REMAPS = [('/tf', '/alfie/tf'), ('/tf_static', '/alfie/tf_static')]
 
+# Isaac ROS 4.x nodes each preallocate an output pool, by default 40 blocks of
+# 9.2 MB (a 1920x1200 RGBA frame): 369 MB per node, ~3 GB for this pipeline
+# (measured 2026-12-05). Size each pool to what the node really emits; at
+# rate_hz only a few messages are ever in flight.
+POOL_BLOCKS = 10
+RGB_BYTES = MODEL_W * MODEL_H * 3               # resized rgb8 image
+TENSOR_BYTES = MODEL_W * MODEL_H * 3 * 4        # float32 CHW tensor
+DEPTH_BYTES = MODEL_W * MODEL_H * 4             # float32 depth
+
+
+def pool(nbytes):
+    """Pool parameters for a node whose largest output is ``nbytes``."""
+    return {'memory_pool_block_size': int(nbytes * 1.25),
+            'memory_pool_num_blocks': POOL_BLOCKS}
+
 
 def ess_side(side):
     """Format -> resize -> normalize -> tensor -> planar -> reshape for one eye."""
@@ -51,26 +66,29 @@ def ess_side(side):
              {'image_width': IMAGE_W, 'image_height': IMAGE_H, 'encoding_desired': 'rgb8'},
              [('image_raw', f'{side}/image_rect'), ('image', f'{side}/image_rgb')]),
         node('resize', 'isaac_ros_image_proc', 'nvidia::isaac_ros::image_proc::ResizeNode',
-             {'output_width': MODEL_W, 'output_height': MODEL_H, 'keep_aspect_ratio': False},
+             {'output_width': MODEL_W, 'output_height': MODEL_H, 'keep_aspect_ratio': False,
+              **pool(RGB_BYTES)},
              [('image', f'{side}/image_rgb'), ('camera_info', f'{side}/camera_info_rect'),
               ('resize/image', f'{side}/image_resize'),
               ('resize/camera_info', f'{side}/camera_info_resize')]),
         node('normalize', 'isaac_ros_image_proc',
              'nvidia::isaac_ros::image_proc::ImageNormalizeNode',
-             {'mean': [127.5, 127.5, 127.5], 'stddev': [127.5, 127.5, 127.5]},
+             {'mean': [127.5, 127.5, 127.5], 'stddev': [127.5, 127.5, 127.5],
+              **pool(TENSOR_BYTES)},
              [('image', f'{side}/image_resize'), ('normalized_image', f'{side}/image_normalize')]),
         node('tensor', 'isaac_ros_tensor_proc',
              'nvidia::isaac_ros::dnn_inference::ImageToTensorNode',
-             {'scale': False, 'tensor_name': f'{side}_image'},
+             {'scale': False, 'tensor_name': f'{side}_image', **pool(TENSOR_BYTES)},
              [('image', f'{side}/image_normalize'), ('tensor', f'{side}/tensor')]),
         node('planar', 'isaac_ros_tensor_proc',
              'nvidia::isaac_ros::dnn_inference::InterleavedToPlanarNode',
-             {'input_tensor_shape': [MODEL_H, MODEL_W, 3], 'output_tensor_name': f'{side}_image'},
+             {'input_tensor_shape': [MODEL_H, MODEL_W, 3], 'output_tensor_name': f'{side}_image',
+              **pool(TENSOR_BYTES)},
              [('interleaved_tensor', f'{side}/tensor'), ('planar_tensor', f'{side}/tensor_planar')]),
         node('reshape', 'isaac_ros_tensor_proc', 'nvidia::isaac_ros::dnn_inference::ReshapeNode',
              {'output_tensor_name': f'{side}_image',
               'input_tensor_shape': [3, MODEL_H, MODEL_W],
-              'output_tensor_shape': [1, 3, MODEL_H, MODEL_W]},
+              'output_tensor_shape': [1, 3, MODEL_H, MODEL_W], **pool(TENSOR_BYTES)},
              [('tensor', f'{side}/tensor_planar'), ('reshaped_tensor', f'{side}/tensor_reshape')]),
     ]
 
@@ -130,7 +148,8 @@ def generate_launch_description():
             parameters=[{'input_tensor1_name': 'left_image',
                          'input_tensor2_name': 'right_image',
                          'output_tensor1_name': 'input_left',
-                         'output_tensor2_name': 'input_right'}],
+                         'output_tensor2_name': 'input_right',
+                         **pool(2 * TENSOR_BYTES)}],
             remappings=[('tensor1', 'left/tensor_reshape'),
                         ('tensor2', 'right/tensor_reshape')]),
         ComposableNode(
@@ -159,7 +178,8 @@ def generate_launch_description():
             remappings=[('right/camera_info', 'right/camera_info_resize')]),
         ComposableNode(
             name='disparity_to_depth', namespace=NS, package='isaac_ros_stereo_image_proc',
-            plugin='nvidia::isaac_ros::stereo_image_proc::DisparityToDepthNode'),
+            plugin='nvidia::isaac_ros::stereo_image_proc::DisparityToDepthNode',
+            parameters=[pool(DEPTH_BYTES)]),
     ]
 
     # Live colored cloud of the current stereo frame (Foxglove/RViz), at the ESS
@@ -198,6 +218,11 @@ def generate_launch_description():
         name='depth_container', namespace=NS, package='rclcpp_components',
         executable='component_container_mt', output='screen',
         remappings=TF_REMAPS,
+        # First in line for the OOM killer. On 2026-12-05 the container (9.5 GB
+        # RSS) pushed the full stack past 64 GB and the kernel killed the LLM
+        # server instead (the largest process), whose respawn then OOM'd again
+        # every minute until a reboot. Losing the depth map is the cheap failure.
+        prefix='choom -n 1000 --',
         composable_node_descriptions=rectify + ess,
     )
 
