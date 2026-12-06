@@ -1,0 +1,106 @@
+# alfie_nav
+
+Map building, localization and autonomous driving for Alfie.
+
+- **RTAB-Map** does visual SLAM on the ESS stereo depth. It uses the left image and depth from `alfie_depth`, plus wheel odometry. It builds a persistent, loop-closed map and publishes `map -> odom`.
+- **Nav2** plans on that map. It avoids live obstacles from nvblox and drives the mecanum base through the command mux.
+
+```
+bringup     cameras, odom -> base_footprint (wheels), robot TF, command mux
+alfie_depth ESS depth, nvblox  -> /alfie/depth/{depth, left/image_resize, nvblox_node/static_map_slice}
+alfie_nav   rtabmap            -> map -> odom TF, /alfie/nav/map (2D), cloud_map + octomap_* (3D)
+            Nav2               -> /alfie/cmd/base/nav (mux source "nav", priority 40)
+```
+
+## Running it
+
+Start the bringup and the depth pipeline first, then the nav launch:
+
+```bash
+ros2 run alfie_depth depth                                      # supervised depth + nvblox
+ros2 launch alfie_nav nav.launch.py                             # map "home", extend it
+ros2 launch alfie_nav nav.launch.py map:=garage fresh:=true     # start a new map
+ros2 launch alfie_nav nav.launch.py mode:=localization          # fixed map, localize only
+ros2 launch alfie_nav nav.launch.py use_nav2:=false             # SLAM only, drive by VR/joystick
+```
+
+Maps are stored as RTAB-Map databases in `~/alfie_maps/<map>.db`. Each database holds the pose graph, images and local grids.
+
+- **`mapping`** (the default) adds to the database and localizes in what is already there. A restart in a known room re-localizes as soon as a view matches.
+- **`localization`** never changes the database. Use it once a map is good.
+- **`fresh:=true`** deletes the map first.
+
+## Building a map
+
+1. Launch with `use_nav2:=false`. Drive slowly (under 0.2 m/s, turn gently) with VR or the joystick, head level and looking forward.
+2. Cover each room from a few positions. Come back through places you have already mapped, so RTAB-Map can close loops.
+3. Watch `/alfie/nav/info` in Foxglove, or the `rtabmap` log for "loop closure". Each closure snaps the accumulated drift out.
+4. Stop the launch. The database is saved when it exits.
+
+RTAB-Map adds a node every 10 cm or 6° of base motion. Turning the head alone adds nothing, so look where you drive.
+
+To export the 2D grid for other tools:
+
+```bash
+ros2 run nav2_map_server map_saver_cli -t /alfie/nav/map -f ~/alfie_maps/home \
+  --ros-args -r /tf:=/alfie/tf -r /tf_static:=/alfie/tf_static
+```
+
+## Navigating
+
+Send a goal in the `map` frame to `/alfie/nav/goal_pose` (Foxglove "Publish pose"). You can also use the `/alfie/nav/navigate_to_pose` action:
+
+```bash
+ros2 action send_goal /alfie/nav/navigate_to_pose nav2_msgs/action/NavigateToPose \
+  "{pose: {header: {frame_id: map}, pose: {position: {x: 1.0, y: 0.0}, orientation: {w: 1.0}}}}"
+```
+
+Speeds are kept low because Alfie sees only where the head points:
+
+- 0.25 m/s forward, 0.10 m/s sideways or backwards, 0.8 rad/s.
+- The MPPI controller (Omni model) prefers driving forward.
+- VR, joystick and GR00T all outrank `nav` in the mux. Taking the controls stops Nav2 driving, and the mux's e-stop gate applies as usual.
+
+To cancel, cancel the action, or drive with VR or the joystick (the mux takes over immediately).
+
+## Visualizing (Foxglove)
+
+| What | Topic | Frame |
+|---|---|---|
+| 2D map (RTAB-Map) | `/alfie/nav/map` | map |
+| 3D map, colored points | `/alfie/nav/cloud_map` | map |
+| 3D map, obstacles only | `/alfie/nav/cloud_obstacles` | map |
+| Trajectory / graph | `/alfie/nav/mapPath`, `/alfie/nav/mapGraph` | map |
+| Costmaps | `/alfie/nav/{local,global}_costmap/costmap` | odom / map |
+| Plan | `/alfie/nav/plan` | map |
+| Live depth points | `/alfie/depth/points` | camera |
+
+Set the 3D panel's display frame to `map`.
+
+`cloud_map` is the whole map, re-sent on every map update (about 1 Hz). On a big map, subscribe only while you look at it.
+
+## Parameters
+
+- **`config/rtabmap.yaml`** (sensor topics are in the launch)
+  - The grid is built from the depth image at 5 cm cells, out to 3 m.
+  - Points below 0.10 m count as floor. This matches nvblox's slice floor and absorbs stereo floor error.
+  - Obstacles count up to 1.3 m.
+  - Odometry comes from TF, with `odom_tf_angular_variance` raised because mecanum wheels slip in yaw.
+- **`config/nav2.yaml`**
+  - Nav2 Jazzy, starting from the `nav2_bringup` defaults.
+  - Footprint is 0.26 × 0.29 m, from the URDF chassis, wheels and tucked shoulders. Arms reaching forward are not covered.
+  - Both costmaps take nvblox's ESDF slice through `nvblox::nav2::NvbloxCostmapLayer`. The global costmap adds RTAB-Map's map through the static layer.
+
+## Cost (measured 2026-12-05, idle)
+
+| | RAM | CPU |
+|---|---|---|
+| rtabmap | 310 MB | ~0.2 core |
+| Nav2 (7 servers + lifecycle manager) | ~500 MB | ~0.15 core |
+
+## Known limits
+
+- **One forward camera.** Obstacles behind or beside Alfie are only known from earlier views (nvblox keeps 5 m around him). Behaviors that reverse (backup) rely on that memory.
+- **The head must look ahead while driving.** Other nodes (idle behavior, room sweeps) can steer the head away. The map stays correct because the TF follows the head, but the robot is blind ahead.
+- **Wheel-only odometry.** RTAB-Map corrects drift visually between nodes and at loop closures. For better odometry, bringup's `foundations.launch.py use_ekf:=true` fuses the BNO085 gyro.
+- **Stereo range.** Depth is trusted to 3 m. Featureless walls give little depth or visual matching, and long bare corridors can fail to localize.

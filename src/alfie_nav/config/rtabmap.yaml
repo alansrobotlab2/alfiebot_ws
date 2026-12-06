@@ -1,0 +1,71 @@
+# RTAB-Map (0.23) for Alfie: RGB-D SLAM on the ESS stereo depth + wheel odometry.
+#
+# Inputs (from alfie_depth, all 480x288, left rectified eye):
+#   rgb   /alfie/depth/left/image_resize        rgb8
+#   depth /alfie/depth/depth                    32FC1 metres, same stamp as rgb
+#   info  /alfie/depth/left/camera_info_resize
+#   odom  TF odom -> base_footprint (bringup's wheel odometry)
+#         -> view_footprint (view_frame: follows the head's heading)
+# Outputs (/alfie/nav): map->odom TF, map (2D grid for Nav2), cloud_map and
+# octomap_* (3D), mapPath, info. The map database is the launch's database_path.
+#
+# RTAB-Map's own parameters are strings. Mapping vs localization (Mem/*) is set
+# by the launch, not here.
+
+/alfie/nav/rtabmap:
+  ros__parameters:
+    # view_footprint (alfie_nav view_frame): base_footprint turned to where the
+    # camera looks, so head sweeps count as motion and add views. Still planar.
+    frame_id: view_footprint
+    odom_frame_id: odom          # odometry from TF, not a topic
+    map_frame_id: map
+    publish_tf: true
+    tf_delay: 0.05
+    wait_for_transform: 0.3      # depth lands ~0.1-0.2 s after its stamp
+    odom_tf_linear_variance: 0.001
+    odom_tf_angular_variance: 0.005  # mecanum wheels slip in yaw
+
+    subscribe_depth: true
+    subscribe_rgb: true
+    subscribe_scan: false
+    approx_sync: true            # rgb and depth share stamps; approx tolerates a drop
+    approx_sync_max_interval: 0.02
+    sync_queue_size: 10
+    topic_queue_size: 5
+
+    map_always_update: false
+    map_empty_ray_tracing: true
+
+    # --- RTAB-Map core ---
+    Rtabmap/DetectionRate: "1"          # loop-closure checks per second
+    RGBD/LinearUpdate: "0.10"           # new node every 10 cm ...
+    RGBD/AngularUpdate: "0.10"          # ... or 6 deg of base or head turn
+    RGBD/NeighborLinkRefining: "true"   # correct wheel odometry between nodes visually
+    RGBD/ProximityBySpace: "true"
+    RGBD/OptimizeMaxError: "3.0"
+    RGBD/CreateOccupancyGrid: "true"
+    Reg/Strategy: "0"                   # visual
+    Reg/Force3DoF: "true"               # planar base
+    Optimizer/GravitySigma: "0"         # no IMU orientation in the graph
+    Mem/STMSize: "30"
+    Mem/SaveDepth16Format: "true"       # mm uint16 in the database (rvl compression needs it)
+
+    # Features: 480x288 wide-angle stereo, depth trusted to ~4 m.
+    Kp/MaxFeatures: "400"
+    Kp/MaxDepth: "4.0"
+    Vis/MaxDepth: "4.0"
+    Vis/MinInliers: "12"
+    Vis/FeatureType: "8"                # GFTT/ORB (default family, fast on CPU)
+
+    # --- Occupancy grid (2D for Nav2, 3D for viewing) ---
+    Grid/Sensor: "1"                    # from the depth image
+    Grid/3D: "true"                     # also an OctoMap / 3D cloud_map
+    Grid/RayTracing: "true"             # clear free space along each ray
+    Grid/CellSize: "0.05"
+    Grid/RangeMax: "3.0"                # stereo error grows with z^2; nvblox uses 3 m too
+    Grid/DepthDecimation: "2"
+    Grid/MaxGroundHeight: "0.10"        # below = floor (free); matches nvblox's 0.1 m slice floor
+    Grid/MaxObstacleHeight: "1.3"       # just above the head
+    Grid/NormalsSegmentation: "false"   # stereo normals are too noisy; split by height
+    Grid/NoiseFilteringRadius: "0.10"
+    Grid/NoiseFilteringMinNeighbors: "5"

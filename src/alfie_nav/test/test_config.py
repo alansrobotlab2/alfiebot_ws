@@ -1,0 +1,68 @@
+"""Static checks on the nav configs: no ROS needed."""
+import importlib.util
+import os
+
+import yaml
+
+PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _yaml(name):
+    with open(os.path.join(PKG, 'config', name)) as f:
+        return yaml.safe_load(f)
+
+
+def _launch():
+    spec = importlib.util.spec_from_file_location(
+        'nav_launch', os.path.join(PKG, 'launch', 'nav.launch.py'))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_every_nav2_node_has_parameters():
+    nav2 = _yaml('nav2.yaml')
+    for _, _, name, _ in _launch().NAV2_NODES:
+        assert f'/alfie/nav/{name}' in nav2, name
+
+
+def test_costmaps_share_footprint_and_obstacle_source():
+    nav2 = _yaml('nav2.yaml')
+    local = nav2['/alfie/nav/local_costmap/local_costmap']['ros__parameters']
+    glob = nav2['/alfie/nav/global_costmap/global_costmap']['ros__parameters']
+    assert local['footprint'] == glob['footprint']
+    assert local['nvblox_layer'] == glob['nvblox_layer']
+    assert glob['static_layer']['map_topic'] == '/alfie/nav/map'
+
+
+def test_frames_agree():
+    nav2 = _yaml('nav2.yaml')
+    rtab = _yaml('rtabmap.yaml')['/alfie/nav/rtabmap']['ros__parameters']
+    for key, params in nav2.items():
+        base = params['ros__parameters'].get('robot_base_frame')
+        if base is not None:
+            assert base == 'base_footprint', key
+    assert rtab['frame_id'] == 'view_footprint'
+    assert rtab['odom_frame_id'] == 'odom' and rtab['map_frame_id'] == 'map'
+
+
+def test_velocity_limits_match_controller():
+    nav2 = _yaml('nav2.yaml')
+    mppi = nav2['/alfie/nav/controller_server']['ros__parameters']['FollowPath']
+    smoother = nav2['/alfie/nav/velocity_smoother']['ros__parameters']
+    assert smoother['max_velocity'] == [mppi['vx_max'], mppi['vy_max'], mppi['wz_max']]
+    assert smoother['min_velocity'][0] == mppi['vx_min']
+
+
+def test_rtabmap_params_are_strings():
+    rtab = _yaml('rtabmap.yaml')['/alfie/nav/rtabmap']['ros__parameters']
+    for key, value in rtab.items():
+        if '/' in key:   # RTAB-Map's own parameters must be strings
+            assert isinstance(value, str), key
+
+
+def test_velocity_goes_to_the_mux():
+    remaps = {name: dict(r) for _, _, name, r in _launch().NAV2_NODES}
+    assert remaps['velocity_smoother']['cmd_vel_smoothed'] == '/alfie/cmd/base/nav'
+    assert remaps['controller_server']['cmd_vel'] == 'cmd_vel_nav'
+    assert remaps['behavior_server']['cmd_vel'] == 'cmd_vel_nav'

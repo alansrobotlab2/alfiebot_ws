@@ -1,0 +1,279 @@
+# Nav2 (Jazzy 1.3) for Alfie's mecanum base. Starts from
+# nav2_bringup/params/nav2_params.yaml; only what differs for Alfie is commented.
+#
+# Every node lives in /alfie/nav, so the keys are fully qualified.
+# Frames: map (RTAB-Map) -> odom (wheel odometry) -> base_footprint.
+# Obstacles come from nvblox (/alfie/depth), the static map from RTAB-Map
+# (/alfie/nav/map). Velocity goes out on /alfie/cmd/base/nav (command mux
+# source "nav", priority 40: VR, joystick and GR00T all override it).
+#
+# Alfie only sees where his head points (one forward stereo pair, ~100 deg,
+# trusted to 3 m), so he is kept slow and prefers to drive forward rather than
+# strafe or reverse into space he has not looked at.
+
+/alfie/nav/bt_navigator:
+  ros__parameters:
+    global_frame: map
+    robot_base_frame: base_footprint
+    odom_topic: /alfie/low/odom
+    bt_loop_duration: 10
+    default_server_timeout: 20
+    wait_for_service_timeout: 1000
+    action_server_result_timeout: 900.0
+    navigators: ["navigate_to_pose", "navigate_through_poses"]
+    navigate_to_pose:
+      plugin: "nav2_bt_navigator::NavigateToPoseNavigator"
+    navigate_through_poses:
+      plugin: "nav2_bt_navigator::NavigateThroughPosesNavigator"
+    error_code_names:
+      - compute_path_error_code
+      - follow_path_error_code
+
+/alfie/nav/controller_server:
+  ros__parameters:
+    controller_frequency: 20.0
+    costmap_update_timeout: 0.30
+    odom_topic: /alfie/low/odom
+    min_x_velocity_threshold: 0.001
+    min_y_velocity_threshold: 0.001   # holonomic: vy is real
+    min_theta_velocity_threshold: 0.001
+    failure_tolerance: 0.3
+    progress_checker_plugins: ["progress_checker"]
+    goal_checker_plugins: ["general_goal_checker"]
+    controller_plugins: ["FollowPath"]
+    use_realtime_priority: false
+    progress_checker:
+      plugin: "nav2_controller::SimpleProgressChecker"
+      required_movement_radius: 0.3
+      movement_time_allowance: 15.0
+    general_goal_checker:
+      stateful: True
+      plugin: "nav2_controller::SimpleGoalChecker"
+      xy_goal_tolerance: 0.15
+      yaw_goal_tolerance: 0.2
+    FollowPath:
+      plugin: "nav2_mppi_controller::MPPIController"
+      time_steps: 56
+      model_dt: 0.05
+      batch_size: 1000          # half the default: shares the CPU with the LLM/GR00T stack
+      ax_max: 1.0               # command mux slews at 1.0 m/s^2 / 3.0 rad/s^2 anyway
+      ax_min: -1.0
+      ay_max: 1.0
+      ay_min: -1.0
+      az_max: 2.0
+      vx_std: 0.2
+      vy_std: 0.1
+      wz_std: 0.4
+      vx_max: 0.25
+      vx_min: -0.10
+      vy_max: 0.10
+      wz_max: 0.8
+      iteration_count: 1
+      prune_distance: 1.5
+      transform_tolerance: 0.3  # depth/TF arrive ~0.1-0.2 s late
+      temperature: 0.3
+      gamma: 0.015
+      motion_model: "Omni"
+      visualize: false
+      regenerate_noises: true
+      TrajectoryVisualizer:
+        trajectory_step: 5
+        time_step: 3
+      AckermannConstraints:
+        min_turning_r: 0.2
+      critics: [
+        "ConstraintCritic", "CostCritic", "GoalCritic",
+        "GoalAngleCritic", "PathAlignCritic", "PathFollowCritic",
+        "PathAngleCritic", "PreferForwardCritic", "TwirlingCritic"]
+      ConstraintCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 4.0
+      GoalCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 5.0
+        threshold_to_consider: 1.4
+      GoalAngleCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 3.0
+        threshold_to_consider: 0.5
+      PreferForwardCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 5.0
+        threshold_to_consider: 0.5
+      TwirlingCritic:
+        enabled: true
+        twirling_cost_power: 1
+        twirling_cost_weight: 10.0
+      CostCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 3.81
+        near_collision_cost: 253
+        critical_cost: 300.0
+        consider_footprint: true   # rectangular base, not a circle
+        collision_cost: 1000000.0
+        near_goal_distance: 1.0
+        trajectory_point_step: 2
+      PathAlignCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 14.0
+        max_path_occupancy_ratio: 0.05
+        trajectory_point_step: 4
+        threshold_to_consider: 0.5
+        offset_from_furthest: 20
+        use_path_orientations: false
+      PathFollowCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 5.0
+        offset_from_furthest: 5
+        threshold_to_consider: 1.4
+      PathAngleCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 2.0
+        offset_from_furthest: 4
+        threshold_to_consider: 0.5
+        max_angle_to_furthest: 1.0
+        mode: 0
+
+# Base footprint from the URDF meshes (base_footprint frame, x forward):
+# chassis + wheels +-0.124 x +-0.116 m, shoulders of the tucked arms +-0.138 m.
+# Arms reaching forward are NOT covered: navigate with the arms tucked.
+
+/alfie/nav/local_costmap/local_costmap:
+  ros__parameters:
+    update_frequency: 5.0
+    publish_frequency: 2.0
+    global_frame: odom
+    robot_base_frame: base_footprint
+    transform_tolerance: 0.3
+    rolling_window: true
+    width: 4
+    height: 4
+    resolution: 0.05
+    footprint: "[[0.13, 0.145], [0.13, -0.145], [-0.13, -0.145], [-0.13, 0.145]]"
+    footprint_padding: 0.02
+    plugins: ["nvblox_layer", "inflation_layer"]
+    nvblox_layer:
+      plugin: "nvblox::nav2::NvbloxCostmapLayer"
+      enabled: true
+      nvblox_map_slice_topic: /alfie/depth/nvblox_node/static_map_slice
+      max_obstacle_distance: 1.0
+      inflation_distance: 0.3
+    inflation_layer:
+      plugin: "nav2_costmap_2d::InflationLayer"
+      cost_scaling_factor: 4.0
+      inflation_radius: 0.45
+    always_send_full_costmap: True
+
+/alfie/nav/global_costmap/global_costmap:
+  ros__parameters:
+    update_frequency: 1.0
+    publish_frequency: 1.0
+    global_frame: map
+    robot_base_frame: base_footprint
+    transform_tolerance: 0.3
+    resolution: 0.05
+    track_unknown_space: true
+    footprint: "[[0.13, 0.145], [0.13, -0.145], [-0.13, -0.145], [-0.13, 0.145]]"
+    footprint_padding: 0.02
+    plugins: ["static_layer", "nvblox_layer", "inflation_layer"]
+    static_layer:
+      plugin: "nav2_costmap_2d::StaticLayer"
+      map_topic: /alfie/nav/map         # RTAB-Map's 2D grid
+      map_subscribe_transient_local: True
+    nvblox_layer:
+      plugin: "nvblox::nav2::NvbloxCostmapLayer"
+      enabled: true
+      nvblox_map_slice_topic: /alfie/depth/nvblox_node/static_map_slice
+      max_obstacle_distance: 1.0
+      inflation_distance: 0.3
+    inflation_layer:
+      plugin: "nav2_costmap_2d::InflationLayer"
+      cost_scaling_factor: 4.0
+      inflation_radius: 0.45
+    always_send_full_costmap: True
+
+/alfie/nav/planner_server:
+  ros__parameters:
+    expected_planner_frequency: 20.0
+    planner_plugins: ["GridBased"]
+    costmap_update_timeout: 1.0
+    GridBased:
+      plugin: "nav2_navfn_planner::NavfnPlanner"
+      tolerance: 0.3
+      use_astar: false
+      allow_unknown: true   # the stereo map has holes; the local costmap catches what is really there
+
+/alfie/nav/smoother_server:
+  ros__parameters:
+    smoother_plugins: ["simple_smoother"]
+    simple_smoother:
+      plugin: "nav2_smoother::SimpleSmoother"
+      tolerance: 1.0e-10
+      max_its: 1000
+      do_refinement: True
+
+/alfie/nav/behavior_server:
+  ros__parameters:
+    local_costmap_topic: local_costmap/costmap_raw
+    global_costmap_topic: global_costmap/costmap_raw
+    local_footprint_topic: local_costmap/published_footprint
+    global_footprint_topic: global_costmap/published_footprint
+    cycle_frequency: 10.0
+    behavior_plugins: ["spin", "backup", "drive_on_heading", "wait"]
+    spin:
+      plugin: "nav2_behaviors::Spin"
+    backup:
+      plugin: "nav2_behaviors::BackUp"
+    drive_on_heading:
+      plugin: "nav2_behaviors::DriveOnHeading"
+    wait:
+      plugin: "nav2_behaviors::Wait"
+    local_frame: odom
+    global_frame: map
+    robot_base_frame: base_footprint
+    transform_tolerance: 0.3
+    simulate_ahead_time: 2.0
+    max_rotational_vel: 0.8
+    min_rotational_vel: 0.3
+    rotational_acc_lim: 2.0
+
+/alfie/nav/waypoint_follower:
+  ros__parameters:
+    loop_rate: 20
+    stop_on_failure: false
+    action_server_result_timeout: 900.0
+    waypoint_task_executor_plugin: "wait_at_waypoint"
+    wait_at_waypoint:
+      plugin: "nav2_waypoint_follower::WaitAtWaypoint"
+      enabled: True
+      waypoint_pause_duration: 200
+
+/alfie/nav/velocity_smoother:
+  ros__parameters:
+    smoothing_frequency: 20.0
+    stamp_smoothed_velocity_with_smoothing_time: False
+    scale_velocities: False
+    feedback: "OPEN_LOOP"
+    max_velocity: [0.25, 0.10, 0.8]
+    min_velocity: [-0.10, -0.10, -0.8]
+    max_accel: [1.0, 1.0, 2.0]
+    max_decel: [-1.0, -1.0, -2.0]
+    odom_topic: /alfie/low/odom
+    odom_duration: 0.1
+    deadband_velocity: [0.0, 0.0, 0.0]
+    velocity_timeout: 1.0
+
+/alfie/nav/map_saver:
+  ros__parameters:
+    save_map_timeout: 5.0
+    free_thresh_default: 0.25
+    occupied_thresh_default: 0.65
+    map_subscribe_transient_local: True
