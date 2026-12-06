@@ -17,7 +17,10 @@ hold_head:=true centres the head and keeps it still (idle face tracking would mo
 Capture ends when the view is covered, or at max_views (60).
 
 board_width_mm / board_height_mm are MEASURED on the print: outer edge to outer edge
-of the whole black/white pattern. Every accepted pair is saved, so a session can be
+of the whole black/white pattern. The solved baseline must agree with the URDF's
+(CAD) baseline within calib_core.LIMITS['cad_baseline_pct'], which catches a wrong
+measurement; cad_baseline_check:=false (or --no-cad-check with --solve) skips that
+check if the CAD itself is in doubt. Every accepted pair is saved, so a session can be
 re-solved. Live view with coverage (Foxglove Image panel):
 /alfie/depth/stereo_calibrate/preview/compressed
 """
@@ -40,6 +43,7 @@ from sensor_msgs.msg import CompressedImage
 from std_srvs.srv import Trigger
 
 from alfie_depth import calib_core as cc
+from alfie_depth.urdf_geometry import stereo_baseline_m
 from alfie_msgs.msg import HeadCmd, ServoCmd, SpeechRequest
 
 PAIR_TOLERANCE_S = 0.010
@@ -64,7 +68,20 @@ def install(cal, out_dir, session):
     return dirs[-1]
 
 
-def solve_session(session, out_dir):
+def cad_baseline(enabled, log):
+    """The URDF's stereo baseline (m) for the calibration check, or None."""
+    if not enabled:
+        log('URDF baseline check disabled')
+        return None
+    b = stereo_baseline_m()
+    if b is None:
+        log('URDF baseline not found (alfie_urdf installed?); check skipped')
+    else:
+        log(f'URDF baseline {b * 1000:.1f} mm')
+    return b
+
+
+def solve_session(session, out_dir, cad=None):
     """Re-detect and solve the saved pairs of a session."""
     with open(os.path.join(session, 'board.json')) as f:
         board = json.load(f)
@@ -82,7 +99,7 @@ def solve_session(session, out_dir):
         rights.append(cc.match_order(pa, pb))
     if len(lefts) < 12:
         raise RuntimeError(f'only {len(lefts)} usable pairs in {session}')
-    cal = cc.solve(lefts, rights, size, board['pitch_x'], board['pitch_y'])
+    cal = cc.solve(lefts, rights, size, board['pitch_x'], board['pitch_y'], cad)
     where = install(cal, out_dir, session)
     return cal, where
 
@@ -100,6 +117,8 @@ class StereoCalibrateNode(Node):
         self.min_views = int(p('min_views', 35).value)
         self.max_views = int(p('max_views', 60).value)
         hold_head = bool(p('hold_head', False).value)
+        self.cad = cad_baseline(bool(p('cad_baseline_check', True).value),
+                                self.get_logger().info)
         self.out_dir = os.path.expanduser(p('output_dir', CALIB_DIR).value)
         data_dir = os.path.expanduser(p('data_dir', DATA_DIR).value)
         if width <= 0 or height <= 0:
@@ -230,7 +249,7 @@ class StereoCalibrateNode(Node):
         self.say(f'I have {len(self.pairs)} views. Solving now.')
         try:
             cal = cc.solve([p[0] for p in self.pairs], [p[1] for p in self.pairs],
-                           self.cov.size, *self.pitch)
+                           self.cov.size, *self.pitch, self.cad)
             where = install(cal, self.out_dir, self.session)
         except Exception as e:  # noqa: BLE001 - keep the session; it can be re-solved
             self.get_logger().error(f'solve failed: {e!r}')
@@ -296,7 +315,8 @@ class StereoCalibrateNode(Node):
 def main(args=None):
     if '--solve' in sys.argv:
         session = os.path.expanduser(sys.argv[sys.argv.index('--solve') + 1])
-        cal, where = solve_session(session, os.path.expanduser(CALIB_DIR))
+        cad = cad_baseline('--no-cad-check' not in sys.argv, print)
+        cal, where = solve_session(session, os.path.expanduser(CALIB_DIR), cad)
         print(cc.report(cal))
         print(f'written to {where}')
         return

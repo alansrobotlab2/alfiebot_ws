@@ -52,7 +52,8 @@ def test_corners_are_subpixel(views):
 
 
 def test_solve_recovers_the_cameras(views):
-    cal = cc.solve(views[0], views[1], sb.SIZE, sb.PITCH, sb.PITCH)
+    cal = cc.solve(views[0], views[1], sb.SIZE, sb.PITCH, sb.PITCH,
+                   cad_baseline=sb.BASELINE * 1.01)   # CAD within tolerance
     print(cc.report(cal))
     assert cal['problems'] == []
     assert cal['baseline'] == pytest.approx(sb.BASELINE, rel=0.015)
@@ -60,8 +61,13 @@ def test_solve_recovers_the_cameras(views):
 
 
 def test_scale_is_set_by_the_measured_board(views):
-    cal = cc.solve(views[0], views[1], sb.SIZE, sb.PITCH * 1.03, sb.PITCH * 1.03)
+    # The nominal size typed for a print that came out 3% small: every other
+    # check passes (it only rescales), the URDF baseline does not.
+    cal = cc.solve(views[0], views[1], sb.SIZE, sb.PITCH * 1.03, sb.PITCH * 1.03,
+                   cad_baseline=sb.BASELINE)
+    print(cc.report(cal))
     assert cal['baseline'] == pytest.approx(sb.BASELINE * 1.03, rel=0.015)
+    assert [p for p in cal['problems'] if 'URDF' in p] and len(cal['problems']) == 1
 
 
 def test_swapped_eyes_are_refused(views):

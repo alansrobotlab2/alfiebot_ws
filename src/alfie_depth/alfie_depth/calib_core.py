@@ -17,7 +17,11 @@ UPSCALE = 2                     # corners are ~7-15 px apart at 352x256
 # A result is installed only if it meets all of these.
 LIMITS = {'views': 20, 'rms_px': 0.5, 'epipolar_px': 0.4, 'scale_pct': 1.5, 'edge_pct': 6.0,
           'reach': 0.60,
-          'baseline_m': (0.03, 0.15)}
+          'baseline_m': (0.03, 0.15),
+          # Against the URDF's (CAD) baseline: catches a board measured wrong
+          # or not at all (the nominal size typed for a print that came out
+          # 97%), which every other check accepts because it only rescales.
+          'cad_baseline_pct': 2.5}
 
 
 def object_points(pitch_x, pitch_y):
@@ -93,10 +97,11 @@ def check(cal, obj, lefts, rights):
     return _rms(np.concatenate(dy)), float((np.mean(ratio) - 1.0) * 100.0)
 
 
-def solve(lefts, rights, size, pitch_x, pitch_y):
+def solve(lefts, rights, size, pitch_x, pitch_y, cad_baseline=None):
     """Calibrate from matched corner lists; returns the result with its checks.
 
-    Every fifth view is held out and the checks are measured on those, from a
+    ``cad_baseline`` (metres, from the URDF) is the expected baseline; None
+    skips that check. Every fifth view is held out and the checks are measured on those, from a
     fit that never saw them. The 8-coefficient model is used only when it is
     clearly better on the held-out views.
     """
@@ -131,7 +136,8 @@ def solve(lefts, rights, size, pitch_x, pitch_y):
     cal['reach'] = min(reach([v[i] for i in keep], size) for v in (lefts, rights))
     cal.update(views=len(keep), dropped=len(lefts) - len(keep), epipolar=epi, scale=scale,
                size=size, baseline=float(-cal['p2'][0, 3] / cal['p2'][0, 0]),
-               epipolar_plumb=plumb[0], epipolar_rational=rational[0])
+               epipolar_plumb=plumb[0], epipolar_rational=rational[0],
+               cad_baseline=cad_baseline)
     cal['problems'] = problems(cal)
     return cal
 
@@ -164,6 +170,13 @@ def problems(cal):
         out.append('negative baseline: the left and right eyes are swapped')
     elif not lo < cal['baseline'] < hi:
         out.append(f"baseline {cal['baseline'] * 1000:.0f} mm is implausible")
+    elif cal.get('cad_baseline'):
+        off = (cal['baseline'] / cal['cad_baseline'] - 1.0) * 100.0
+        if not abs(off) < LIMITS['cad_baseline_pct']:
+            out.append(f"baseline {cal['baseline'] * 1000:.1f} mm is {off:+.1f}% off the "
+                       f"URDF's {cal['cad_baseline'] * 1000:.1f} mm (limit "
+                       f"{LIMITS['cad_baseline_pct']}%): check the board measurement; "
+                       "depth scales with it")
     return out
 
 
@@ -175,7 +188,11 @@ def report(cal):
         f"stereo RMS {cal['rms']:.3f} px; held-out row misalignment {cal['epipolar']:.3f} px "
         f"(5-coef {cal['epipolar_plumb']:.3f}, 8-coef {cal['epipolar_rational']:.3f}); "
         f"held-out scale error {cal['scale']:+.2f}%",
-        f"baseline {cal['baseline'] * 1000:.2f} mm; left fx {cal['k1'][0, 0]:.1f}, "
+        f"baseline {cal['baseline'] * 1000:.2f} mm"
+        + (f" (URDF {cal['cad_baseline'] * 1000:.1f} mm, "
+           f"{(cal['baseline'] / cal['cad_baseline'] - 1) * 100:+.1f}%)"
+           if cal.get('cad_baseline') else '')
+        + f"; left fx {cal['k1'][0, 0]:.1f}, "
         f"right fx {cal['k2'][0, 0]:.1f}; rectified fx {cal['p1'][0, 0]:.1f} "
         f"(hfov {hfov:.0f} deg, varies {cal['edge']:.1f}% between halves); boards reached "
         f"{cal['reach'] * 100:.0f}% of the image"]

@@ -16,7 +16,7 @@ Calibration comes from the standard camera_calibration YAMLs (see
 alfie_bringup/config/stereo_calibration). With ``allow_uncalibrated`` the node
 instead fabricates a pinhole model (``uncalibrated_hfov_deg``, ``uncalibrated_baseline_m``,
 no distortion) so the pipeline can be smoke-tested before calibration — that
-depth is NOT metric.
+depth is NOT metric. The baseline defaults to the URDF's (CAD) value.
 """
 
 import math
@@ -31,8 +31,10 @@ from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, CompressedImage, Image
 
 from alfie_bringup.stereo_camera_info_pub import load_camera_info
+from alfie_depth.urdf_geometry import stereo_baseline_m
 
 PAIR_TOLERANCE_S = 0.010  # eyes are ~1 ms apart; frame period is 33 ms
+FALLBACK_BASELINE_M = 0.06  # only if the URDF can't be read
 
 
 def fabricated_info(width, height, hfov_deg, baseline_m, frame_id, right):
@@ -63,7 +65,8 @@ class StereoDecodeNode(Node):
         self.declare_parameter('rate_hz', 10.0)
         self.declare_parameter('allow_uncalibrated', False)
         self.declare_parameter('uncalibrated_hfov_deg', 100.0)
-        self.declare_parameter('uncalibrated_baseline_m', 0.06)
+        # 0 = the URDF's baseline (distance between the two optical frames)
+        self.declare_parameter('uncalibrated_baseline_m', 0.0)
 
         gp = lambda n: self.get_parameter(n).value  # noqa: E731
         self._left_frame = gp('left_frame_id')
@@ -74,6 +77,8 @@ class StereoDecodeNode(Node):
         self._allow_uncalibrated = gp('allow_uncalibrated')
         self._hfov = gp('uncalibrated_hfov_deg')
         self._baseline = gp('uncalibrated_baseline_m')
+        if self._baseline <= 0:
+            self._baseline = stereo_baseline_m() or FALLBACK_BASELINE_M
 
         self._left_info = self._load(gp('left_yaml'), self._left_frame, 'left')
         self._right_info = self._load(gp('right_yaml'), self._right_frame, 'right')
@@ -84,7 +89,7 @@ class StereoDecodeNode(Node):
                     'allow_uncalibrated:=true for a NON-metric smoke test')
             self.get_logger().warn(
                 f'UNCALIBRATED: fabricating pinhole CameraInfo (hfov {self._hfov} deg, '
-                f'baseline {self._baseline} m) on the first frame. Depth is not metric.')
+                f'baseline {self._baseline * 1000:.1f} mm) on the first frame. Depth is not metric.')
             self._left_info = self._right_info = None  # filled in by _check_size
 
         # Reliable: the Isaac ROS rectify nodes subscribe RELIABLE and would
@@ -178,11 +183,11 @@ def main(args=None):
     node = StereoDecodeNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':
