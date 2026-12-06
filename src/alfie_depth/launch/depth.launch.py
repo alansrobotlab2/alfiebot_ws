@@ -40,9 +40,11 @@ TF_REMAPS = [('/tf', '/alfie/tf'), ('/tf_static', '/alfie/tf_static')]
 
 # Isaac ROS 4.x nodes each preallocate an output pool, by default 40 blocks of
 # 9.2 MB (a 1920x1200 RGBA frame): 369 MB per node, ~3 GB for this pipeline
-# (measured 2026-12-05). Size each pool to what the node really emits; at
-# rate_hz only a few messages are ever in flight.
-POOL_BLOCKS = 10
+# (measured 2026-12-05). Size each block to what the node really emits, but
+# keep the default count: nvblox and the point cloud hold on to images and
+# depth while they integrate them, and 10 blocks ran out on the live cameras
+# ("CUDAMemoryPool exhausted", the container aborts).
+POOL_BLOCKS = 40
 RGB_BYTES = MODEL_W * MODEL_H * 3               # resized rgb8 image
 TENSOR_BYTES = MODEL_W * MODEL_H * 3 * 4        # float32 CHW tensor
 DEPTH_BYTES = MODEL_W * MODEL_H * 4             # float32 depth
