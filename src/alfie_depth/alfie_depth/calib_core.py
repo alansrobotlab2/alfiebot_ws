@@ -242,13 +242,27 @@ class Coverage:
         n = n if n[2] < 0 else -n    # facing the camera
         return pts.mean(0), float(np.linalg.norm(tv)), n
 
-    def is_new(self, pts):
+    def similar(self, pts):
+        """(view index, centre shift px, distance change, angle deg) of the first
+        accepted view this board pose is too close to, or None if it is new."""
         c, dist, n = self.pose(pts)
-        for c0, d0, n0 in self.views:
+        for i, (c0, d0, n0) in enumerate(self.views):
             angle = np.degrees(np.arccos(np.clip(np.dot(n, n0), -1, 1)))
-            if (np.linalg.norm(c - c0) < 25 and abs(dist / d0 - 1) < 0.15 and angle < 10):
-                return False
-        return True
+            shift, change = float(np.linalg.norm(c - c0)), dist / d0 - 1
+            if shift < 25 and abs(change) < 0.15 and angle < 10:
+                return i, shift, float(change), float(angle)
+        return None
+
+    def is_new(self, pts):
+        return self.similar(pts) is None
+
+    def describe(self, pts):
+        """Where the board is, for the log: centre px, distance m, tilt deg."""
+        c, dist, n = self.pose(pts)
+        tilt_lr = np.degrees(np.arcsin(np.clip(n[0], -1, 1)))
+        tilt_ud = np.degrees(np.arcsin(np.clip(n[1], -1, 1)))
+        return (f'centre ({c[0]:.0f},{c[1]:.0f}) px, {dist:.2f} m, '
+                f'tilt {tilt_lr:+.0f} deg right / {tilt_ud:+.0f} deg down')
 
     def add(self, left, right):
         c, dist, n = self.pose(left)

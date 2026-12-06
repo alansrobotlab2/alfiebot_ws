@@ -14,6 +14,10 @@ and, if they all pass, writes left.yaml / right.yaml.
     ros2 run alfie_depth stereo_calibrate --solve ~/alfiebot_ws/data/stereo_calibration/<session>
 
 hold_head:=true centres the head and keeps it still (idle face tracking would move it).
+Every frame that is not accepted is counted with its reason (eyes out of sync, board
+not found in an eye, board moving, too close to an accepted view); the reason is
+logged when it changes and the counts every 3 s. still_px (0.5) is how far a corner
+may move between frames for the board to count as still.
 Capture ends when the view is covered, or at max_views (60).
 
 board_width_mm / board_height_mm are MEASURED on the print: outer edge to outer edge
@@ -47,8 +51,9 @@ from alfie_depth.urdf_geometry import stereo_baseline_m
 from alfie_msgs.msg import HeadCmd, ServoCmd, SpeechRequest
 
 PAIR_TOLERANCE_S = 0.010
-STILL_PX = 0.5              # max corner motion between consecutive frames
+STILL_PX = 0.5              # default still_px: max corner motion between frames
 SAY_EVERY_S = 6.0
+TALLY_EVERY_S = 3.0         # how often the rejection counts are logged
 CALIB_DIR = '~/alfiebot_ws/src/alfie_bringup/config/stereo_calibration'
 DATA_DIR = '~/alfiebot_ws/data/stereo_calibration'
 
@@ -117,6 +122,9 @@ class StereoCalibrateNode(Node):
         self.min_views = int(p('min_views', 35).value)
         self.max_views = int(p('max_views', 60).value)
         hold_head = bool(p('hold_head', False).value)
+        # A hand-held board jitters; raise this if the log keeps saying "board
+        # moving" by a little while it is held still (blur costs corner accuracy).
+        self.still_px = float(p('still_px', STILL_PX).value)
         self.cad = cad_baseline(bool(p('cad_baseline_check', True).value),
                                 self.get_logger().info)
         self.out_dir = os.path.expanduser(p('output_dir', CALIB_DIR).value)
@@ -141,6 +149,11 @@ class StereoCalibrateNode(Node):
         self.latest = {}
         self.busy = self.done = False
         self.last_said = 0.0
+        # Why frames are not accepted: the reason is logged when it changes,
+        # and the counts every TALLY_EVERY_S (frames arrive too fast to log each).
+        self.last_reason = None
+        self.tally = {}
+        self.create_timer(TALLY_EVERY_S, self._log_tally)
         self.lock = threading.Lock()
         self.speech = self.create_publisher(SpeechRequest, '/alfie/speechrequest', 10)
         self.preview = self.create_publisher(CompressedImage, '~/preview/compressed',
@@ -182,6 +195,8 @@ class StereoCalibrateNode(Node):
         a, b = self.latest['left'], self.latest['right']
         dt = Time.from_msg(a.header.stamp).nanoseconds - Time.from_msg(b.header.stamp).nanoseconds
         if abs(dt) > PAIR_TOLERANCE_S * 1e9:
+            self._reject('eyes out of sync', f'{dt / 1e6:+.1f} ms apart '
+                         f'(limit {PAIR_TOLERANCE_S * 1e3:.0f} ms)')
             return
         self.latest = {}
         # Detect off the executor thread; frames arriving meanwhile are dropped.
@@ -193,6 +208,7 @@ class StereoCalibrateNode(Node):
             imgs = [cv2.imdecode(np.frombuffer(m.data, np.uint8), cv2.IMREAD_COLOR)
                     for m in (a, b)]
             if any(i is None for i in imgs):
+                self._reject('JPEG decode failed')
                 return
             grays = [cv2.cvtColor(i, cv2.COLOR_BGR2GRAY) for i in imgs]
             pts = [cc.detect(g) for g in grays]
@@ -208,6 +224,11 @@ class StereoCalibrateNode(Node):
                     self._consider(grays, pts)
                 else:
                     self.prev = None
+                    missing = [s for s, p in zip(('left', 'right'), pts) if p is None]
+                    self._reject(f"board not found in {' and '.join(missing)} eye"
+                                 f"{'s' if len(missing) == 2 else ''}",
+                                 'the whole pattern and its white border must be visible, '
+                                 'without glare')
                 self._publish_preview(imgs, pts)
         except Exception as e:  # noqa: BLE001 - one bad frame must not stop the session
             self.get_logger().error(f'frame failed: {e!r}', throttle_duration_sec=5.0)
@@ -217,17 +238,30 @@ class StereoCalibrateNode(Node):
     def _consider(self, grays, pts):
         prev, self.prev = self.prev, pts
         if prev is None:
+            self._reject('board found, waiting for a second frame to check it is still')
             return
         # An order flip between frames is not motion
         moved = max(min(np.abs(n - o).max(), np.abs(n - o[::-1]).max())
                     for n, o in zip(pts, prev))
-        if moved > STILL_PX or not self.cov.is_new(pts[0]):
+        if moved > self.still_px:
+            self._reject('board moving', f'a corner moved {moved:.2f} px since the last '
+                         f'frame (limit {self.still_px} px); {self.cov.describe(pts[0])}')
+            return
+        same = self.cov.similar(pts[0])
+        if same is not None:
+            i, shift, change, angle = same
+            self._reject('too close to an accepted view',
+                         f'view {i + 1}: centre {shift:.0f} px away (need 25), distance '
+                         f'{change * 100:+.0f}% (need 15%), angle {angle:.0f} deg (need 10); '
+                         f'{self.cov.describe(pts[0])}')
             return
         n = len(self.pairs)
         for side, g in zip(('left', 'right'), grays):
             cv2.imwrite(os.path.join(self.session, f'{side}_{n:03d}.png'), g)
         self.pairs.append((pts[0], pts[1]))
         self.cov.add(*pts)
+        self.last_reason = None
+        self.get_logger().info(f'ACCEPTED view {n + 1}: {self.cov.describe(pts[0])}')
         self.get_logger().info(self.cov.summary())
         request = self.cov.next_request()
         if request is None or len(self.pairs) >= self.max_views:
@@ -235,6 +269,23 @@ class StereoCalibrateNode(Node):
             threading.Thread(target=self._solve, daemon=True).start()
         else:
             self.say(f'{n + 1}. {request}')
+
+    def _reject(self, reason, detail=''):
+        """Count a frame that was not accepted; log the reason when it changes."""
+        count, _ = self.tally.get(reason, (0, ''))
+        self.tally[reason] = (count + 1, detail)
+        if reason != self.last_reason:
+            self.last_reason = reason
+            self.get_logger().info(f'not accepted: {reason}' + (f' ({detail})' if detail else ''))
+
+    def _log_tally(self):
+        tally, self.tally = self.tally, {}
+        if tally and not self.done:
+            lines = [f'  {count:3d} x {reason}' + (f' (latest: {detail})' if detail else '')
+                     for reason, (count, detail) in
+                     sorted(tally.items(), key=lambda kv: -kv[1][0])]
+            self.get_logger().info(f'frames not accepted in the last {TALLY_EVERY_S:.0f} s '
+                                   f'({len(self.pairs)} views so far):\n' + '\n'.join(lines))
 
     def _prompt(self):
         if self.done or time.monotonic() - self.last_said < SAY_EVERY_S:
