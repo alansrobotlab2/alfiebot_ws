@@ -1,0 +1,58 @@
+# INTERIM: right.yaml (352x256) rescaled to the 800x582 full eyes with
+# calib_core.scale_yaml. Replace by calibrating at full resolution:
+#   ros2 run alfie_depth stereo_calibrate --ros-args -p board_width_mm:=... -p board_height_mm:=...
+image_width: 800
+image_height: 582
+camera_name: right_full
+camera_matrix:
+  rows: 3
+  cols: 3
+  data:
+  - 297.43503784972245
+  - 0.0
+  - 396.2979952656813
+  - 0.0
+  - 297.1079136248705
+  - 271.07526148354077
+  - 0.0
+  - 0.0
+  - 1.0
+distortion_model: plumb_bob
+distortion_coefficients:
+  rows: 1
+  cols: 5
+  data:
+  - -0.002156202956173694
+  - -0.02261516811686872
+  - -0.0009347243592044573
+  - 0.0007460417016714409
+  - 0.00350858373728997
+rectification_matrix:
+  rows: 3
+  cols: 3
+  data:
+  - 0.9999927069530694
+  - 0.0010815033948806186
+  - -0.0036628392101921542
+  - -0.0010582964799691133
+  - 0.9999793939769146
+  - 0.0063317951738073
+  - 0.0036696115916189966
+  - -0.006327872625885098
+  - 0.9999732456315006
+projection_matrix:
+  rows: 3
+  cols: 4
+  data:
+  - 301.8132238363964
+  - 0.0
+  - 395.55443260886454
+  - -17.959508017492574
+  - 0.0
+  - 301.90754046884524
+  - 266.440123796463
+  - 0.0
+  - 0.0
+  - 0.0
+  - 1.0
+  - 0.0

@@ -110,3 +110,24 @@ def test_coverage_finishes_and_asks_for_what_is_missing(views):
     assert 'Keep going' in cov.next_request()
     cov.views = cov.views * 10
     assert cov.next_request() is None
+
+
+def test_scale_yaml_round_trip_and_baseline():
+    d = {'image_width': 352, 'image_height': 256, 'camera_name': 'right_wide',
+         'camera_matrix': {'rows': 3, 'cols': 3, 'data': [131.5, 0, 174.4, 0, 131.4, 120.0, 0, 0, 1]},
+         'distortion_model': 'plumb_bob',
+         'distortion_coefficients': {'rows': 1, 'cols': 5, 'data': [0.01, -0.03, 0, 0, 0.005]},
+         'rectification_matrix': {'rows': 3, 'cols': 3, 'data': [1, 0, 0, 0, 1, 0, 0, 0, 1]},
+         'projection_matrix': {'rows': 3, 'cols': 4,
+                               'data': [132.8, 0, 173.8, -7.9, 0, 132.8, 116.9, 0, 0, 0, 1, 0]}}
+    big = cc.scale_yaml(d, 800, 582)
+    assert big['camera_name'] == 'right_full'
+    p = big['projection_matrix']['data']
+    # Baseline (-P[3] / P[0]) is metric and must not change.
+    assert abs(-p[3] / p[0] - 7.9 / 132.8) < 1e-12
+    assert big['distortion_coefficients'] == d['distortion_coefficients']
+    back = cc.scale_yaml(big, 352, 256)
+    for a, b in zip(back['camera_matrix']['data'], d['camera_matrix']['data']):
+        assert abs(a - b) < 1e-9
+    assert cc.yaml_name('left', (800, 582)) == 'left_full.yaml'
+    assert cc.yaml_name('left', (352, 256)) == 'left.yaml'

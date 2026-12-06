@@ -13,6 +13,9 @@ COLS, ROWS = 8, 5               # inner corners
 NOMINAL_MM = 27.0
 SQUARES_X, SQUARES_Y = COLS + 1, ROWS + 1
 UPSCALE = 2                     # corners are ~7-15 px apart at 352x256
+# Pixel limits below are in 352-wide pixels (the wide stream); px_scale()
+# converts them for a calibration at another width (800 for the full eyes).
+REF_WIDTH = 352
 
 # A result is installed only if it meets all of these.
 LIMITS = {'views': 20, 'rms_px': 0.5, 'epipolar_px': 0.4, 'scale_pct': 1.5, 'edge_pct': 6.0,
@@ -32,15 +35,34 @@ def object_points(pitch_x, pitch_y):
     return grid
 
 
+def stream_name(size):
+    """'wide' for the 352-wide GR00T stream, 'full' for the full-resolution eyes."""
+    return 'full' if size[0] > 1.5 * REF_WIDTH else 'wide'
+
+
+def yaml_name(side, size):
+    """left.yaml / right.yaml for the wide stream, left_full.yaml / right_full.yaml for full."""
+    stream = stream_name(size)
+    return f'{side}.yaml' if stream == 'wide' else f'{side}_{stream}.yaml'
+
+
+def px_scale(size):
+    """Image width relative to REF_WIDTH: multiplies every pixel limit."""
+    return size[0] / REF_WIDTH
+
+
 def detect(gray):
     """Inner corners as (ROWS*COLS, 2) float32 pixel coordinates, or None."""
-    big = cv2.resize(gray, None, fx=UPSCALE, fy=UPSCALE, interpolation=cv2.INTER_CUBIC)
+    # Small images are upscaled so the corners are far enough apart; the full
+    # 800-wide eyes are already big enough.
+    up = UPSCALE if gray.shape[1] < 2 * REF_WIDTH else 1
+    big = gray if up == 1 else cv2.resize(gray, None, fx=up, fy=up, interpolation=cv2.INTER_CUBIC)
     ok, pts = cv2.findChessboardCornersSB(
         big, (COLS, ROWS), flags=cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_ACCURACY)
     if not ok:
         return None
     # cv2.resize aligns pixel edges, so centres map as x = (X + 0.5) / s - 0.5
-    return ((pts.reshape(-1, 2) + 0.5) / UPSCALE - 0.5).astype(np.float32)
+    return ((pts.reshape(-1, 2) + 0.5) / up - 0.5).astype(np.float32)
 
 
 def match_order(left, right):
@@ -152,10 +174,12 @@ def problems(cal):
     out = []
     if cal['views'] < LIMITS['views']:
         out.append(f"only {cal['views']} usable views (need {LIMITS['views']})")
-    if not cal['rms'] < LIMITS['rms_px']:
-        out.append(f"stereo RMS {cal['rms']:.2f} px (limit {LIMITS['rms_px']})")
-    if not cal['epipolar'] < LIMITS['epipolar_px']:
-        out.append(f"row misalignment {cal['epipolar']:.2f} px (limit {LIMITS['epipolar_px']})")
+    s = px_scale(cal['size'])
+    if not cal['rms'] < LIMITS['rms_px'] * s:
+        out.append(f"stereo RMS {cal['rms']:.2f} px (limit {LIMITS['rms_px'] * s:.2f})")
+    if not cal['epipolar'] < LIMITS['epipolar_px'] * s:
+        out.append(f"row misalignment {cal['epipolar']:.2f} px "
+                   f"(limit {LIMITS['epipolar_px'] * s:.2f})")
     if not abs(cal['scale']) < LIMITS['scale_pct']:
         out.append(f"scale error {cal['scale']:+.1f}% (limit {LIMITS['scale_pct']}%)")
     if not cal['edge'] < LIMITS['edge_pct']:
@@ -209,12 +233,34 @@ def to_yaml(cal, side):
                 'data': [float(x) for x in np.asarray(m).reshape(-1)]}
     d = cal[f'd{i}']
     return {'image_width': int(cal['size'][0]), 'image_height': int(cal['size'][1]),
-            'camera_name': f'{side}_wide',
+            'camera_name': f'{side}_{stream_name(cal["size"])}',
             'camera_matrix': mat(cal[f'k{i}'], 3, 3),
             'distortion_model': cal['model'],
             'distortion_coefficients': mat(d, 1, len(d)),
             'rectification_matrix': mat(cal[f'r{i}'], 3, 3),
             'projection_matrix': mat(cal[f'p{i}'], 3, 4)}
+
+
+def scale_yaml(d, width, height):
+    """A calibration YAML dict rescaled to width x height.
+
+    Only valid when both images are the same crop of the sensor scaled
+    differently (the wide stream is the full eye's crop shrunk to 352x256).
+    Pixel centres map as x' = (x + 0.5) / s - 0.5; distortion and
+    rectification are in normalised coordinates and do not change.
+    """
+    sx, sy = width / d['image_width'], height / d['image_height']
+    k = list(d['camera_matrix']['data'])
+    k[0], k[2] = k[0] * sx, (k[2] + 0.5) * sx - 0.5
+    k[4], k[5] = k[4] * sy, (k[5] + 0.5) * sy - 0.5
+    p = list(d['projection_matrix']['data'])
+    p[0], p[2], p[3] = p[0] * sx, (p[2] + 0.5) * sx - 0.5, p[3] * sx
+    p[5], p[6] = p[5] * sy, (p[6] + 0.5) * sy - 0.5
+    out = dict(d, image_width=int(width), image_height=int(height))
+    out['camera_name'] = d['camera_name'].replace('_wide', '_full')
+    out['camera_matrix'] = dict(d['camera_matrix'], data=k)
+    out['projection_matrix'] = dict(d['projection_matrix'], data=p)
+    return out
 
 
 class Coverage:
@@ -249,7 +295,7 @@ class Coverage:
         for i, (c0, d0, n0) in enumerate(self.views):
             angle = np.degrees(np.arccos(np.clip(np.dot(n, n0), -1, 1)))
             shift, change = float(np.linalg.norm(c - c0)), dist / d0 - 1
-            if shift < 25 and abs(change) < 0.15 and angle < 10:
+            if shift < 25 * px_scale(self.size) and abs(change) < 0.15 and angle < 10:
                 return i, shift, float(change), float(angle)
         return None
 

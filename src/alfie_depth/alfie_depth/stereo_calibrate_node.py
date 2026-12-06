@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-Headless stereo calibration of the wide cameras (bringup must be running).
+Headless stereo calibration of the head cameras (bringup must be running).
 
 Hold the printed chessboard (config/stereo_calibration/chessboard_letter.pdf in
 alfie_bringup) in front of Alfie. He says where to move it; hold still and each
 accepted view is announced. When the view is covered it solves, prints the checks
-and, if they all pass, writes left.yaml / right.yaml.
+and, if they all pass, writes left_full.yaml / right_full.yaml (stream:=full, the
+800x582 eyes alfie_depth uses) or left.yaml / right.yaml (stream:=wide, 352x256).
 
     ros2 run alfie_depth stereo_calibrate --ros-args \\
-        -p board_width_mm:=243.0 -p board_height_mm:=162.0
+        -p board_width_mm:=243.0 -p board_height_mm:=162.0                 # full eyes
+    ros2 run alfie_depth stereo_calibrate --ros-args -p stream:=wide ...  # GR00T stream
     ros2 service call /alfie/depth/stereo_calibrate/solve std_srvs/srv/Trigger   # solve now
     ros2 service call /alfie/depth/stereo_calibrate/undo  std_srvs/srv/Trigger   # drop last
     ros2 run alfie_depth stereo_calibrate --solve ~/alfiebot_ws/data/stereo_calibration/<session>
@@ -17,7 +19,8 @@ hold_head:=true centres the head and keeps it still (idle face tracking would mo
 Every frame that is not accepted is counted with its reason (eyes out of sync, board
 not found in an eye, board moving, too close to an accepted view); the reason is
 logged when it changes and the counts every 3 s. still_px (0.5) is how far a corner
-may move between frames for the board to count as still.
+may move between frames for the board to count as still, in 352-wide pixels like
+every pixel limit here (scaled up for the full eyes).
 Capture ends when the view is covered, or at max_views (60).
 
 board_width_mm / board_height_mm are MEASURED on the print: outer edge to outer edge
@@ -65,7 +68,7 @@ def install(cal, out_dir, session):
     for d in dirs:
         os.makedirs(d, exist_ok=True)
         for side in ('left', 'right'):
-            path = os.path.join(d, f'{side}.yaml')
+            path = os.path.join(d, cc.yaml_name(side, cal['size']))
             if os.path.exists(path) and d == out_dir:
                 shutil.copy2(path, path + time.strftime('.%Y%m%d-%H%M%S.bak'))
             with open(path, 'w') as f:
@@ -113,8 +116,9 @@ class StereoCalibrateNode(Node):
     def __init__(self):
         super().__init__('stereo_calibrate', namespace='/alfie/depth')
         p = self.declare_parameter
-        left = p('left_topic', '/alfie/stereo_camera/left_wide/image_raw/compressed').value
-        right = p('right_topic', '/alfie/stereo_camera/right_wide/image_raw/compressed').value
+        stream = p('stream', 'full').value
+        left = p('left_topic', f'/alfie/stereo_camera/left_{stream}/image_raw/compressed').value
+        right = p('right_topic', f'/alfie/stereo_camera/right_{stream}/image_raw/compressed').value
         nominal = (cc.SQUARES_X * cc.NOMINAL_MM, cc.SQUARES_Y * cc.NOMINAL_MM)
         width = float(p('board_width_mm', 0.0).value)
         height = float(p('board_height_mm', 0.0).value)
@@ -243,15 +247,17 @@ class StereoCalibrateNode(Node):
         # An order flip between frames is not motion
         moved = max(min(np.abs(n - o).max(), np.abs(n - o[::-1]).max())
                     for n, o in zip(pts, prev))
-        if moved > self.still_px:
+        limit = self.still_px * cc.px_scale(self.cov.size)
+        if moved > limit:
             self._reject('board moving', f'a corner moved {moved:.2f} px since the last '
-                         f'frame (limit {self.still_px} px); {self.cov.describe(pts[0])}')
+                         f'frame (limit {limit:.2f} px); {self.cov.describe(pts[0])}')
             return
         same = self.cov.similar(pts[0])
         if same is not None:
             i, shift, change, angle = same
             self._reject('too close to an accepted view',
-                         f'view {i + 1}: centre {shift:.0f} px away (need 25), distance '
+                         f'view {i + 1}: centre {shift:.0f} px away '
+                         f'(need {25 * cc.px_scale(self.cov.size):.0f}), distance '
                          f'{change * 100:+.0f}% (need 15%), angle {angle:.0f} deg (need 10); '
                          f'{self.cov.describe(pts[0])}')
             return
