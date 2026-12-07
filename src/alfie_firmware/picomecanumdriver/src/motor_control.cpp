@@ -4,27 +4,30 @@
  *
  * Drives a Hiwonder 4-channel encoder motor controller over I2C. The Hiwonder
  * board runs its own per-channel closed-loop velocity PID, so this module only
- * converts body/wheel velocities to the controller's speed units (pulses per
- * 10 ms), pushes them over I2C, reads back accumulated encoder counts, and
- * keeps the odometry (wheel_odometry.h: pose straight from the counts,
- * velocity over a short window). No GPIO PWM or encoder interrupts are used.
+ * converts body velocities to the controller's speed targets (counts per
+ * 10 ms, wheel_command.h), pushes them over I2C, reads back accumulated
+ * encoder counts, and keeps the odometry (wheel_odometry.h: pose straight
+ * from the counts, velocity over a short window). Commands and odometry share
+ * METRES_PER_COUNT and ROTATION_LEVER_MM (config.h), so both are real
+ * distances. No GPIO PWM or encoder interrupts are used.
  *
  * @author Alfie Bot Project
  */
 
 #include "motor_control.h"
 #include "driverboard.h"
+#include "wheel_command.h"
 #include "wheel_odometry.h"
 
-// Wheel contact circumference in meters (distance travelled per wheel revolution)
-static const float WHEEL_CIRCUMFERENCE_M = PI * (WHEEL_DIAMETER_MM / 1000.0f);
+static const float ROTATION_LEVER_M = ROTATION_LEVER_MM / 1000.0f;
 
-// Odometry from the accumulated counts, at the calibrated distance per count
-// (config.h ODOM_DISTANCE_SCALE; the command path does not use that scale).
-static WheelOdometry wheel_odom(
-    WHEEL_CIRCUMFERENCE_M / COUNTS_PER_WHEEL_REV * ODOM_DISTANCE_SCALE,
-    (ROBOT_CENTER_TO_WHEEL_X + ROBOT_CENTER_TO_WHEEL_Y) / 1000.0f,
-    ODOM_MAX_COUNTS_PER_S);
+// Speed targets (counts per control window, as the register takes them) per
+// m/s of wheel speed. The controller runs HIWONDER_SPEED_GAIN x its target.
+static const float TARGETS_PER_MPS =
+    (HIWONDER_CONTROL_PERIOD_MS / 1000.0f) / METRES_PER_COUNT / HIWONDER_SPEED_GAIN;
+
+// Odometry from the accumulated counts
+static WheelOdometry wheel_odom(METRES_PER_COUNT, ROTATION_LEVER_M, ODOM_MAX_COUNTS_PER_S);
 
 // Set by readEncoders() when it got a fresh reading for updateOdometry().
 static bool counts_fresh = false;
@@ -123,9 +126,10 @@ void DriverBoard::updatePeripherals(void) {
  * @brief Update motor control - push closed-loop speed targets to the controller
  *
  * Runs inverse mecanum kinematics on the current body velocity command, converts
- * each wheel's linear velocity (m/s) into the Hiwonder speed unit (pulses per
+ * each wheel's speed (m/s) into the Hiwonder speed target (counts per
  * HIWONDER_CONTROL_PERIOD_MS), and writes all four channels over I2C. The
- * controller closes the velocity loop internally.
+ * controller closes the velocity loop internally. A command beyond the
+ * register's range slows all four wheels together (wheel_command.h).
  */
 void DriverBoard::updateMotorControl(void) {
     // Snapshot the current velocity command
@@ -137,20 +141,11 @@ void DriverBoard::updateMotorControl(void) {
     float wheel_velocities[4];
     mecanumDriveKinematics(linear_x, linear_y, angular_z, wheel_velocities);
 
-    // Convert m/s -> pulses per control window and clamp to the int8 register range
-    const float window_s = HIWONDER_CONTROL_PERIOD_MS / 1000.0f;
     int8_t speed_pulses[4];
+    wheelSpeedTargets(wheel_velocities, TARGETS_PER_MPS, HIWONDER_MAX_SPEED, speed_pulses);
     for (int i = 0; i < 4; i++) {
         motors[i].target_velocity = wheel_velocities[i];
-
-        float rev_per_s = wheel_velocities[i] / WHEEL_CIRCUMFERENCE_M;
-        float pulses = rev_per_s * COUNTS_PER_WHEEL_REV * window_s;
-        int32_t p = (int32_t)lroundf(pulses);
-        if (p > HIWONDER_MAX_SPEED)  p = HIWONDER_MAX_SPEED;
-        if (p < -HIWONDER_MAX_SPEED) p = -HIWONDER_MAX_SPEED;
-
-        speed_pulses[i] = (int8_t)p;
-        motors[i].speed_cmd = (int16_t)p;
+        motors[i].speed_cmd = (int16_t)speed_pulses[i];
     }
 
     hw.setSpeeds(speed_pulses);
@@ -186,8 +181,7 @@ void DriverBoard::readEncoders(void) {
     }
 
     // Per-wheel speed for diagnostics only (is_moving); the odometry does not
-    // use it. In the command path's units, i.e. without ODOM_DISTANCE_SCALE,
-    // so it compares with target_velocity.
+    // use it.
     float dt = (float)(now_us - last_us) * 1e-6f; // seconds
     if (dt <= 0.0f) {
         return;
@@ -199,9 +193,7 @@ void DriverBoard::readEncoders(void) {
 
         float previous_velocity = motors[i].current_velocity;
 
-        // counts -> wheel revolutions -> meters travelled -> m/s
-        float rev = (float)count_diff / COUNTS_PER_WHEEL_REV;
-        motors[i].current_velocity = (rev * WHEEL_CIRCUMFERENCE_M) / dt;
+        motors[i].current_velocity = ((float)count_diff * METRES_PER_COUNT) / dt;
         motors[i].current_acceleration = (motors[i].current_velocity - previous_velocity) / dt;
 
         const float VELOCITY_THRESHOLD = 0.01f; // 1 cm/s
@@ -218,8 +210,7 @@ void DriverBoard::readEncoders(void) {
  *
  * The pose is accumulated from the counts themselves (every count is a fixed
  * distance), and the velocity is the distance over the last ~65 ms divided by
- * the microseconds it took (wheel_odometry.h). Both are real distances: the
- * calibrated ODOM_DISTANCE_SCALE is applied. Nothing happens on a tick whose
+ * the microseconds it took (wheel_odometry.h). Nothing happens on a tick whose
  * I2C read failed, so the published state simply holds.
  */
 void DriverBoard::updateOdometry(void) {
@@ -314,37 +305,5 @@ void DriverBoard::resetEncoders(void) {
  */
 void mecanumDriveKinematics(float linear_x, float linear_y, float angular_z,
                            float wheel_velocities[4]) {
-    float wheel_separation_x = ROBOT_CENTER_TO_WHEEL_X / 1000.0f; // mm -> m
-    float wheel_separation_y = ROBOT_CENTER_TO_WHEEL_Y / 1000.0f; // mm -> m
-
-    // Standard mecanum inverse kinematics (X-roller config), body frame with
-    // +x forward, +y left, +z CCW. Strafe (y) is a DIAGONAL wheel pattern
-    // [FL-, FR+, RL+, RR-]; rotation (z) is a SIDE pattern [FL-, FR+, RL-, RR+].
-    // (Verified on hardware 2026-07-13: the earlier RL/RR terms had y and w
-    //  swapped, which made strafe rotate the robot and rotate strafe it.)
-    float k = wheel_separation_x + wheel_separation_y;
-    wheel_velocities[0] = linear_x - linear_y - angular_z * k; // FL
-    wheel_velocities[1] = linear_x + linear_y + angular_z * k; // FR
-    wheel_velocities[2] = linear_x + linear_y - angular_z * k; // RL
-    wheel_velocities[3] = linear_x - linear_y + angular_z * k; // RR
-}
-
-/**
- * @brief Convert wheel velocities to robot velocities (forward kinematics)
- *
- * @param wheel_velocities Input array of wheel velocities [FL, FR, RL, RR]
- * @param linear_x Output forward/backward velocity (m/s)
- * @param linear_y Output left/right strafe velocity (m/s)
- * @param angular_z Output rotational velocity (rad/s)
- */
-void mecanumDriveOdometry(float wheel_velocities[4], float *linear_x,
-                         float *linear_y, float *angular_z) {
-    float wheel_separation_x = ROBOT_CENTER_TO_WHEEL_X / 1000.0f; // mm -> m
-    float wheel_separation_y = ROBOT_CENTER_TO_WHEEL_Y / 1000.0f; // mm -> m
-
-    // Inverse of the corrected mecanum kinematics above (must stay in sync).
-    *linear_x = (wheel_velocities[0] + wheel_velocities[1] + wheel_velocities[2] + wheel_velocities[3]) / 4.0f;
-    *linear_y = (-wheel_velocities[0] + wheel_velocities[1] + wheel_velocities[2] - wheel_velocities[3]) / 4.0f;
-    *angular_z = (-wheel_velocities[0] + wheel_velocities[1] - wheel_velocities[2] + wheel_velocities[3]) /
-                 (4.0f * (wheel_separation_x + wheel_separation_y));
+    mecanumWheelSpeeds(linear_x, linear_y, angular_z, ROTATION_LEVER_M, wheel_velocities);
 }

@@ -1,5 +1,6 @@
 /**
- * Host test of include/wheel_odometry.h against a simulated controller:
+ * Host test of include/wheel_odometry.h and include/wheel_command.h against a
+ * simulated controller:
  *
  *   g++ -std=c++17 -O1 -Wall -I include test/native/test_wheel_odometry.cpp -o /tmp/t && /tmp/t
  *
@@ -12,6 +13,10 @@
  * sampled at 50 Hz) on the same readings. With a continuous register that one
  * reads 10-16 % fast, which is what odom_check measured on the robot
  * (2026-12-06: 8 % to 26 % above the command, changing from run to run).
+ *
+ * Last, the commands: the speed targets for a body velocity, held by a
+ * controller that runs a few percent over its target, must come back from the
+ * odometry as that velocity.
  */
 #include <cassert>
 #include <cmath>
@@ -19,10 +24,11 @@
 #include <cstdlib>
 #include <initializer_list>
 
+#include "wheel_command.h"
 #include "wheel_odometry.h"
 
-static const double M_PER_COUNT = 6.59e-5;     // 0.2513 m / 7436 counts x 1.95
-static const double LEVER_M = 0.17675;
+static const double M_PER_COUNT = 6.20e-5;     // 78.2 mm wheel, 3960 counts per turn
+static const double LEVER_M = 0.1708;
 static const double MAX_CPS = 30000.0;
 
 struct Result {
@@ -107,7 +113,7 @@ static Result drive(const double cps[4], double seconds, double register_period_
 
 int main() {
     setvbuf(stdout, NULL, _IONBF, 0);       // so a failed assert does not swallow the table
-    // 0.2 m/s real forward = 3035 counts/s on every wheel
+    // 0.2 m/s forward = 3226 counts/s on every wheel
     const double v = 0.2, c = v / M_PER_COUNT;
     const double fwd[4] = {c, c, c, c};
     const double left[4] = {-c, c, c, -c};
@@ -198,6 +204,48 @@ int main() {
             o.update(c1, (uint32_t)(i * 3000));
         }
         assert(o.vx == 0.0f && o.vy == 0.0f && o.wz == 0.0f);
+    }
+    // Commands are the inverse of the odometry: the targets for a body
+    // velocity, held by a controller that runs GAIN x its target, are reported
+    // as that velocity, to the register's whole counts (half a count per wheel).
+    {
+        const double GAIN = 1.06;
+        const float per_mps = (float)(0.01 / M_PER_COUNT / GAIN);
+        const float cases[][3] = {{0.2f, 0, 0}, {-0.05f, 0, 0}, {0, 0.15f, 0}, {0, 0, 0.8f},
+                                  {0, 0, -0.1f}, {0.1f, -0.05f, 0.3f}};
+        printf("%-30s %s\n", "commanded (m/s, m/s, rad/s)", "targets -> reported");
+        for (const float *c : cases) {
+            float wheel[4];
+            int8_t target[4];
+            mecanumWheelSpeeds(c[0], c[1], c[2], (float)LEVER_M, wheel);
+            assert(wheelSpeedTargets(wheel, per_mps, 100, target) == 1.0f);
+            WheelOdometry o((float)M_PER_COUNT, (float)LEVER_M, (float)MAX_CPS);
+            for (int i = 0; i <= 1000; i++) {       // 1 s in 1 ms steps
+                int32_t counts[4];
+                for (int k = 0; k < 4; k++) {
+                    counts[k] = (int32_t)floor(GAIN * target[k] * 100.0 * i * 1e-3);
+                }
+                o.update(counts, (uint32_t)(i * 1000));
+            }
+            // half a register count per wheel, plus the window's own count steps
+            const double step = 0.5 / per_mps;
+            const double tol = step + 0.02 * (fabs(c[0]) + fabs(c[1]) + fabs(c[2]) * LEVER_M) + 1e-3;
+            printf("%+.2f %+.2f %+.2f              %4d %4d %4d %4d -> %+.3f %+.3f %+.3f\n",
+                   c[0], c[1], c[2], target[0], target[1], target[2], target[3], o.vx, o.vy, o.wz);
+            assert(NEAR(o.vx, c[0], tol) && NEAR(o.vy, c[1], tol) && NEAR(o.wz, c[2], tol / LEVER_M));
+        }
+        // Past the register's range all four wheels slow together, so the base
+        // still goes where it was told (the turn stays the same share of it).
+        float wheel[4];
+        int8_t target[4];
+        mecanumWheelSpeeds(1.0f, 0.0f, 2.0f, (float)LEVER_M, wheel);
+        float scale = wheelSpeedTargets(wheel, per_mps, 100, target);
+        assert(scale < 1.0f && target[1] == 100 && target[3] == 100 && target[0] == target[2]);
+        double fwd = (target[0] + target[1]) / 2.0, turn = (target[1] - target[0]) / 2.0;
+        assert(NEAR(turn / fwd, 2.0 * LEVER_M / 1.0, 0.02));
+        float nan_wheel[4] = {NAN, 0, 0, 0};
+        wheelSpeedTargets(nan_wheel, per_mps, 100, target);
+        assert(target[0] >= -100 && target[0] <= 100 && target[1] == 0);
     }
     printf("all passed\n");
     return 0;

@@ -77,85 +77,69 @@
 // =============================================================================
 
 /**
- * @brief Wheel Configuration
+ * @brief Wheels, gearing and encoders: the distance the base moves per count
+ *
+ * The Hiwonder controller reports accumulated encoder counts (reg 60) and
+ * takes closed-loop speed targets (reg 51) in counts per 10 ms. One number
+ * ties both to the floor: METRES_PER_COUNT. The commands and the odometry
+ * both use it, so a commanded 0.1 m/s is 0.1 m/s on the floor and is reported
+ * as 0.1 m/s.
+ *
+ * Measured on the robot 2026-12-06 with alfie_bringup's odom_check (tape for
+ * straight runs, the BNO085 gyro checked against a floor mark for turns):
+ * 6.20e-5 m per count, i.e. 16120 counts per metre. With the motor the
+ * controller is set up for (HIWONDER_MOTOR_TYPE 3: JGB37-520 12 V 110 RPM,
+ * 90:1, 11-pulse ring read in quadrature = 3960 counts per wheel turn) that
+ * is a rolling diameter of 78.2 mm for the nominal 80 mm wheels.
+ *
+ * Until that date this file said 169:1 and 80 mm, which is 1.83x fewer metres
+ * per count: the base drove about twice as far and as fast as it was told,
+ * and reported about 60 % of it.
+ *
+ * To recalibrate: `odom_check drive --distance 1.5` with a tape; multiply
+ * WHEEL_DIAMETER_MM by the "real / wheel" it prints.
  */
-#define WHEEL_DIAMETER_MM       80.0   ///< Wheel diameter in millimeters
-#define WHEEL_RADIUS_MM         (WHEEL_DIAMETER_MM / 2.0)  ///< Wheel radius in mm
-#define WHEEL_CIRCUMFERENCE_MM  (PI * WHEEL_DIAMETER_MM)   ///< Wheel circumference in mm
+#define WHEEL_DIAMETER_MM       78.2    ///< Rolling diameter (mm), measured; the wheels are nominally 80
+#define GEAR_RATIO              90.0    ///< Gearbox reduction (motor:wheel)
+#define ENCODER_PPR             11      ///< Encoder pulses per motor revolution (magnetic ring)
+#define ENCODER_COUNTS_PER_REV  (ENCODER_PPR * 4)  ///< Quadrature (4x) counts per motor revolution
+#define COUNTS_PER_WHEEL_REV    ((float)ENCODER_COUNTS_PER_REV * GEAR_RATIO)  ///< 3960
+#define METRES_PER_COUNT        ((float)(PI * WHEEL_DIAMETER_MM / 1000.0) / COUNTS_PER_WHEEL_REV)
 
 /**
- * @brief Robot Base Dimensions
+ * @brief Rotation lever arm: wheel travel per radian the base turns
+ *
+ * For ideal mecanum wheels this is half the wheelbase plus half the track
+ * (85.25 + 91.5 = 176.75 mm). Measured against the gyro it is 170.8 mm: the
+ * base turns 3.5 % further than the geometry says for the same wheel travel.
+ * Used for commands and odometry alike.
+ *
+ * To recalibrate: `odom_check spin`; divide by the "wheel / gyro" it prints.
  */
 #define WHEELBASE_LENGTH_MM     170.5   ///< Distance between front and rear axles (mm)
 #define WHEELBASE_WIDTH_MM      183.0   ///< Distance between left and right wheels (mm)
-#define ROBOT_CENTER_TO_WHEEL_X (WHEELBASE_LENGTH_MM / 2.0)  ///< X distance from center to wheel
-#define ROBOT_CENTER_TO_WHEEL_Y (WHEELBASE_WIDTH_MM / 2.0)   ///< Y distance from center to wheel
+#define ROTATION_LEVER_MM       170.8   ///< Measured; geometric would be (length + width) / 2
 
 /**
- * @brief Robot Weight and Load Capacity
- */
-#define ROBOT_WEIGHT_KG         10.0     ///< Robot weight in kilograms
-#define MAX_PAYLOAD_KG          1.0     ///< Maximum payload capacity in kg
-#define TOTAL_WEIGHT_KG         (ROBOT_WEIGHT_KG + MAX_PAYLOAD_KG)
-
-
-
-// =============================================================================
-// MOTOR AND GEARING SPECIFICATIONS
-// =============================================================================
-
-/**
- * @brief Motor Specifications
- */
-#define MOTOR_VOLTAGE           12.0    ///< Motor operating voltage (V)
-#define MOTOR_MAX_CURRENT_MA    2000    ///< Maximum motor current (mA)
-#define MOTOR_STALL_TORQUE_NM   0.5     ///< Motor stall torque (N·m)
-#define MOTOR_FREE_SPEED_RPM    60     ///< Motor free speed (RPM)
-
-/**
- * @brief Gear Ratio Configuration
- */
-#define GEAR_RATIO              169.0    ///< Gear reduction ratio (motor:wheel)
-#define WHEEL_MAX_RPM           (MOTOR_FREE_SPEED_RPM / GEAR_RATIO)  ///< Max wheel RPM
-
-/**
- * @brief Encoder Configuration
+ * @brief Speed the controller really holds, per unit of speed target
  *
- * The Hiwonder controller reports accumulated encoder counts (reg 60) and accepts
- * closed-loop targets (reg 51) in the same "pulses" units. COUNTS_PER_WHEEL_REV is
- * the number of those counts per full revolution of the wheel output shaft and is
- * the single calibration constant tying commanded speed and odometry together.
+ * The controller's closed loop runs a little faster than the target it is
+ * given: with a target of N counts per 10 ms the encoders count
+ * HIWONDER_SPEED_GAIN x N. The targets are divided by it.
  *
- * Starting estimate: 44 quadrature counts/motor-rev x 169:1 gearing. MUST be
- * verified empirically (spin a wheel N turns, read the reg 60 delta) before relying
- * on odometry or the top-speed headroom against the +/-100 pulses/10ms register limit.
+ * Checked 2026-12-06 with `odom_check steady` on this value: at 0.1, 0.2 and
+ * 0.3 m/s and at 0.3 and 0.6 rad/s, both directions, the settled speed was
+ * 1.003x to 1.005x the target that was actually written, the same at every
+ * speed. What is left against the command is the target being a whole number
+ * of counts: 0.1 m/s is 15.65 counts, 16 are sent, and he does 0.1027 m/s.
+ *
+ * To recalibrate: `odom_check steady` (settled speed against the command);
+ * multiply by the "wheels / commanded" it prints for straight runs.
  */
-#define ENCODER_PPR             11     ///< Encoder pulses per motor revolution (magnetic ring)
-#define ENCODER_COUNTS_PER_REV  (ENCODER_PPR * 4)  ///< Quadrature encoding (4x) per motor rev
-#define COUNTS_PER_WHEEL_REV    ((float)ENCODER_COUNTS_PER_REV * GEAR_RATIO)  ///< Counts per wheel revolution (CALIBRATE)
-
-/**
- * @brief Odometry distance scale (calibrated on the robot, 2026-12-06)
- *
- * The base moves 1.95x further per encoder count than WHEEL_DIAMETER_MM and
- * COUNTS_PER_WHEEL_REV say. Measured with alfie_bringup's odom_check, as real
- * motion against the closed-loop speed target the controller was given:
- *   forward 0.910 m by tape  -> 1.947      back 0.785 m by tape -> 1.955
- *   360 deg turns by the gyro (ending on a floor mark) -> 1.954 CCW, 1.938 CW
- * The turns agreeing with the straight runs also says the rotation lever arm
- * (wheelbase/2 + track/2) is right; it is the count-to-distance scale that is
- * off (the real gearbox or encoder is not 169:1 x 44).
- *
- * ONLY THE ODOMETRY uses this. The command path keeps the uncorrected
- * constants on purpose: a commanded 0.1 m/s is a real ~0.2 m/s, and the GR00T
- * demonstrations and teleoperation were recorded that way. Correcting commands
- * here would halve what the trained policy does. Nav2's commands are scaled
- * in ROS instead (alfie_nav guard, cmd_scale_*).
- */
-#define ODOM_DISTANCE_SCALE     1.95f
+#define HIWONDER_SPEED_GAIN     1.03f
 
 /// A wheel cannot count faster than the controller's speed limit allows
-/// (HIWONDER_MAX_SPEED pulses per window); 3x that is taken as a corrupt read.
+/// (HIWONDER_MAX_SPEED counts per window); 3x that is taken as a corrupt read.
 #define ODOM_MAX_COUNTS_PER_S   (3.0f * HIWONDER_MAX_SPEED * 1000.0f / HIWONDER_CONTROL_PERIOD_MS)
 
 
