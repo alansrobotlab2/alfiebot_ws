@@ -35,6 +35,13 @@ Steps (``say`` templates take {who}, {place}, {message}):
     release: true     open the gripper ("let go").
     watch: "{who}"    tell the user when {who} is next seen (in {place}, if
                       given); returns at once, the watch lasts 4 hours.
+    go: pointed       drive to where someone just pointed (body_node).
+    seek: "{what}"    find a thing: where objects_node last saw it (checked
+                      with the detector; a spot where it isn't is forgotten),
+                      else every place, head tilted down at table height.
+                      Sets {found_place}; ``missing`` when it isn't found.
+    patrol: true      visit every place, look all round, and report who and
+                      what is where ({report}).
 
 With no place, ``find`` searches where {who} was last seen, then every other
 place, nearest first. The plan's ``say`` has the final report: ``done``
@@ -58,6 +65,7 @@ test/test_errand.py:
           head() -> [yaw, pitch, roll] | None; say(text) -> bool (False: cancelled);
           listen(seconds) -> text | '' (nothing) | None (cancelled);
           run_task(task_id) -> 'ok' | why | None; hold() -> 'ok' | why;
+          detect(prompt) -> {'stamp', 'detections': [{label, score, x0..y1}]} | {'error'};
           release() -> 'ok' | why; watch(who, kind, place) -> 'ok' | why;
           cancelled() -> bool; stage(text); log(text)
 """
@@ -68,12 +76,14 @@ import time
 
 from alfie_agent import head_motion as hm
 from alfie_nav import keepout
+from alfie_nav.objects import canonical
 from alfie_nav.places import normalize
 
 STEP_KINDS = ('go', 'find', 'say', 'return', 'mark', 'block', 'unblock', 'come',
-              'follow', 'ask', 'tour', 'task', 'hold', 'hand_over', 'release', 'watch')
+              'follow', 'ask', 'tour', 'task', 'hold', 'hand_over', 'release', 'watch',
+              'seek', 'patrol')
 # Steps that drive, and so need navigation and a localized robot.
-MOVING = ('go', 'find', 'return', 'come', 'follow', 'tour')
+MOVING = ('go', 'find', 'return', 'come', 'follow', 'tour', 'seek', 'patrol')
 MAPPED = MOVING + ('mark', 'block')
 
 # Head pitch while searching (servo, + = down): faces of people standing or
@@ -97,6 +107,14 @@ FOLLOW_GAP_M = 1.2        # follow this far behind
 FOLLOW_LOST_S = 8.0
 FOLLOW_MAX_S = 600.0
 LISTEN_S = 12.0           # wait this long for an answer
+POINTED_STANDOFF_M = 0.6  # stop this short of where someone pointed
+SEEK_STANDOFF_M = 0.9     # stand this far from a thing to look at it
+SEEK_PITCHES = (0.45, 0.15)   # head pitch (down +) for the floor-to-table band, then tables
+SEEK_TRIES = 3            # detector calls per look
+SEEK_SCORE = 0.15
+CAMERA_HEIGHT_M = 1.0     # eyes above the floor (back up), for looking at a height
+PATROL_DWELL_S = 1.5
+PATROL_ROOM_M = 4.0       # who counts as in the room being checked
 HAND_OVER_S = 20.0
 TOUR_SKIP_M = 2.5         # places this close to one already visited are skipped
 
@@ -165,7 +183,14 @@ def prepare(plan, nav, eyes):
     if 'go' in kinds:
         step = plan['steps'][kinds.index('go')]
         place = fill(step['go'], ctx)
-        if place:
+        if place == 'pointed':
+            got = eyes.pointed() if hasattr(eyes, 'pointed') else None
+            if got is None:
+                raise ErrandError("I didn't see where you pointed. Stand where I can see "
+                                  "you, point at the spot with your arm straight, and ask again.")
+            ctx['pointed'] = (got[0], got[1])
+            ctx['place'] = 'spot you pointed at'
+        elif place:
             key = nav.places.resolve(place)
             if key is None:
                 names = nav.places.names()
@@ -186,7 +211,24 @@ def prepare(plan, nav, eyes):
         if key is None:
             raise ErrandError(f"I don't know where the {normalize(ctx['place'])} is on my map.")
         ctx['place'] = key
-    if 'tour' in kinds and not nav.places.names():
+    if 'seek' in kinds:
+        step = plan['steps'][kinds.index('seek')]
+        what = canonical(fill(step['seek'], ctx))
+        if not what:
+            raise ErrandError('Say what to look for.')
+        objects = getattr(nav, 'objects', None)
+        spots = objects.where(what) if objects is not None else []
+        ctx['what'] = what
+        ctx['object_spots'] = [(s['x'], s['y'], s.get('z', 0.5), s.get('place')) for s in spots]
+        if spots:
+            ctx['place'] = spots[0].get('place') or 'spot where I last saw it'
+            ctx['last_seen_ago_min'] = round((time.time() - spots[0].get('t', 0)) / 60)
+        names = nav.places.names()
+        if not spots and not names:
+            raise ErrandError(f"I haven't seen any {what} and I haven't learned any rooms "
+                              "to look in.")
+        ctx['search'] = _nearest_first(names, nav)
+    if ('tour' in kinds or 'patrol' in kinds) and not nav.places.names():
         raise ErrandError("I haven't learned any places yet. Teach me the rooms "
                           "('this is the kitchen') with navigation running.")
     if 'mark' in kinds:
@@ -194,6 +236,17 @@ def prepare(plan, nav, eyes):
         if not normalize(fill(step['mark'], ctx)):
             raise ErrandError('Say what to call this place.')
     return ctx
+
+
+def _nearest_first(names, nav):
+    robot = nav.pose()
+
+    def dist(name):
+        poses = nav.places.poses(name)
+        if not poses or robot is None:
+            return math.inf
+        return math.hypot(poses[0][0] - robot[0], poses[0][1] - robot[1])
+    return sorted(names, key=dist)
 
 
 def _search_house(ctx, nav):
@@ -280,6 +333,12 @@ class ErrandRunner:
                 res = self.act.release()
             elif kind == 'watch':
                 res = self.act.watch(ctx['who'], ctx.get('kind'), ctx.get('place') or '')
+            elif kind == 'seek':
+                res = self._seek(ctx)
+                if res in (True, False):
+                    found, res = res, 'ok'
+            elif kind == 'patrol':
+                res = self._patrol(ctx)
             elif kind == 'return':
                 res = self._return(value == 'previous', ctx)
             elif kind == 'mark':
@@ -298,7 +357,8 @@ class ErrandRunner:
                 return fill(say.get('failed') or "I couldn't finish: {why}.",
                             {**ctx, 'why': res})
         if found is False:
-            return fill(say.get('missing') or "I couldn't find {who}.", ctx)
+            return fill(say.get('missing') or "I couldn't find {who}{what}.",
+                        {'who': '', 'what': '', **ctx})
         if 'ask' in kinds and not ctx.get('answer'):
             return fill(say.get('no_answer') or "{who} didn't answer.", ctx)
         return fill(say.get('done') or 'Done.', ctx)
@@ -315,6 +375,10 @@ class ErrandRunner:
         return f"I couldn't get to {what} ({res})"
 
     def _go_place(self, ctx):
+        if ctx.get('pointed') is not None:
+            return self._approach(ctx['pointed'], 'where you pointed',
+                                  standoff=POINTED_STANDOFF_M,
+                                  near_enough=POINTED_STANDOFF_M + 0.3)
         spots = ctx.get('spots') or []
         if not spots:
             return f"I don't know where the {ctx.get('place')} is"
@@ -447,9 +511,13 @@ class ErrandRunner:
                     return True
         return False
 
+    @staticmethod
+    def _kind_ok(s, kind):
+        """A body (body_node) is a person."""
+        return kind is None or s.kind == kind or (kind == 'person' and s.kind == 'body')
+
     def _matches(self, s, who, kind):
-        return s.name and normalize(s.name) == normalize(who) and \
-            (kind is None or s.kind == kind)
+        return s.name and normalize(s.name) == normalize(who) and self._kind_ok(s, kind)
 
     def _sweep(self, who, kind):
         """Turn the head all the way round, watching at each stop.
@@ -487,7 +555,7 @@ class ErrandRunner:
             for s in self.eyes.detections(since):
                 if self._matches(s, who, kind):
                     return s, []
-                if not s.name and (kind is None or s.kind == kind):
+                if not s.name and self._kind_ok(s, kind):
                     unknown[(s.kind, s.extra.get('track'))] = s
             time.sleep(0.1)
         return False, list(unknown.values())
@@ -495,18 +563,18 @@ class ErrandRunner:
     def _now(self):
         return getattr(self.eyes, 'now', time.time)()
 
-    def _approach(self, xy, what):
-        """Walk up to STANDOFF_M from xy, facing it. 'ok', None (cancelled) or
+    def _approach(self, xy, what, standoff=STANDOFF_M, near_enough=NEAR_ENOUGH_M):
+        """Walk up to ``standoff`` from xy, facing it. 'ok', None (cancelled) or
         'ok' anyway when the way is blocked (we look from where we are)."""
         robot = self.nav.pose()
         if robot is None:
             return 'ok'
         dx, dy = xy[0] - robot[0], xy[1] - robot[1]
         d = math.hypot(dx, dy)
-        if d <= NEAR_ENOUGH_M:
+        if d <= near_enough:
             return 'ok'
         yaw = math.atan2(dy, dx)
-        for standoff in (STANDOFF_M, STANDOFF_M + 0.5):
+        for standoff in (standoff, standoff + 0.5):
             gx, gy = xy[0] - dx / d * standoff, xy[1] - dy / d * standoff
             res = self._drive(gx, gy, yaw, what)
             if res is None:
@@ -565,7 +633,8 @@ class ErrandRunner:
         """The asker in view: the face named as the voice, else the face
         nearest the middle of the view (idle_behavior turns to whoever talks).
         A sighting, False, or None if cancelled."""
-        name = (ctx.get('caller') or {}).get('name') or ''
+        caller = ctx.get('caller') or {}
+        name, track = caller.get('name') or '', caller.get('track')
         since = self._now()
         end = time.monotonic() + seconds
         best = None
@@ -573,11 +642,16 @@ class ErrandRunner:
             if self.act.cancelled():
                 return None
             for s in self.eyes.detections(since):
-                if s.kind != 'person':
+                if s.kind not in ('person', 'body'):
                     continue
+                if track is not None and s.extra.get('track') == ('body', track):
+                    return s
                 if name and s.name and normalize(s.name) == normalize(name):
                     return s
-                off = abs((s.box[0] + s.box[2]) / 2.0 - 0.5)
+                if track is not None:
+                    continue           # a wave: only that person will do
+                # A whole body has a measured position: prefer it to a face.
+                off = abs((s.box[0] + s.box[2]) / 2.0 - 0.5) + (0.0 if s.kind == 'body' else 0.05)
                 if best is None or off < best[0]:
                     best = (off, s)
             time.sleep(0.1)
@@ -681,7 +755,7 @@ class ErrandRunner:
         the person nearest where they were. (sighting, xy) or None."""
         best = None
         for s in reversed(self.eyes.detections(self._now() - 1.0)):
-            if s.kind != 'person':
+            if s.kind not in ('person', 'body'):
                 continue
             same = (name and s.name == name) or (track is not None and s.extra.get('track') == track)
             xy = self.eyes.locate(s)
@@ -747,3 +821,165 @@ class ErrandRunner:
             return "I couldn't get to any of the rooms"
         ctx['visited'] = ', '.join(visited)
         return 'ok'
+
+    # --- things -------------------------------------------------------------------------
+
+    def _spot_detect(self, what):
+        """Best box of ``what`` in view now: a Sighting (kind 'object') or None;
+        False if the detector isn't there."""
+        best = None
+        for _ in range(SEEK_TRIES):
+            if self.act.cancelled():
+                return None
+            snap = self.act.detect(what)
+            if 'error' in snap:
+                return False
+            for d in snap.get('detections', []):
+                if d['score'] >= SEEK_SCORE and (best is None or d['score'] > best[0]):
+                    best = (d['score'], Sighting(
+                        name=what, kind='object', box=(d['x0'], d['y0'], d['x1'], d['y1']),
+                        stamp=snap.get('stamp') or self._now(),
+                        head_yaw=(self.act.head() or [0.0])[0]))
+            if best is not None:
+                return best[1]
+            time.sleep(0.3)
+        return None
+
+    def _look_at_height(self, xy, z):
+        """Head toward a map point at height z (pitch down + from the eyes)."""
+        robot = self.nav.pose()
+        if robot is None:
+            return True
+        d = max(0.3, math.hypot(xy[0] - robot[0], xy[1] - robot[1]))
+        bearing = math.remainder(math.atan2(xy[1] - robot[1], xy[0] - robot[0]) - robot[2],
+                                 2 * math.pi)
+        pitch = math.atan2(CAMERA_HEIGHT_M - z, d)
+        return self.act.look(hm.YAW_SIGN * bearing, max(-0.3, min(0.6, pitch)), HEAD_TIMEOUT_S)
+
+    def _seek(self, ctx):
+        """True found (head on it), False not found, None cancelled, or why."""
+        what = ctx['what']
+        self.eyes.start()
+        try:
+            for x, y, z, place in ctx.get('object_spots') or []:
+                self.act.stage(f'checking for the {what} where I last saw it')
+                if self._approach((x, y), f'the {what}', standoff=SEEK_STANDOFF_M,
+                                  near_enough=SEEK_STANDOFF_M + 0.6) is None:
+                    return None
+                if self._look_at_height((x, y), z) is None:
+                    return None
+                hit = self._spot_detect(what)
+                if hit is None and self.act.cancelled():
+                    return None
+                if hit is False:
+                    return "my object detector isn't running"
+                if hit:
+                    ctx['found_place'] = place or ctx.get('place') or 'here'
+                    return self._center(hit, None)
+                self.act.log(f'no {what} at ({x:.1f}, {y:.1f}) any more')
+                if getattr(self.nav, 'objects', None) is not None:
+                    self.nav.objects.forget(what, near=(x, y))
+            for place in ctx.get('search') or []:
+                spots = self.nav.places.poses(place)
+                if not spots:
+                    continue
+                res = self._drive(*spots[0], f'the {place}')
+                if res is None:
+                    return None
+                if res != 'ok':
+                    continue
+                self.act.stage(f'looking for the {what} in the {place}')
+                for yaw in hm.room_sweep_yaws():
+                    for pitch in SEEK_PITCHES:
+                        if self.act.look(yaw, pitch, HEAD_TIMEOUT_S) is None:
+                            return None
+                        hit = self._spot_detect(what)
+                        if hit is False:
+                            return "my object detector isn't running"
+                        if hit is None:
+                            if self.act.cancelled():
+                                return None
+                            continue
+                        ctx['found_place'] = place
+                        xy = self.eyes.locate(hit)
+                        if xy is not None:
+                            if self._approach(xy, f'the {what}', standoff=SEEK_STANDOFF_M,
+                                              near_enough=SEEK_STANDOFF_M + 0.6) is None:
+                                return None
+                            again = self._spot_detect(what) if self._look_at_height(
+                                xy, 0.5) is not None else None
+                            if again:
+                                hit = again
+                        return self._center(hit, None)
+            ctx['place'] = 'house'
+            return False
+        finally:
+            self.eyes.stop()
+
+    # --- house check --------------------------------------------------------------------
+
+    def _patrol(self, ctx):
+        """Every place, nearest first: look all round, note who is there."""
+        names = _nearest_first(self.nav.places.names(), self.nav)
+        report, visited = [], []
+        self.eyes.start()
+        try:
+            for name in names:
+                spots = self.nav.places.poses(name)
+                if not spots or any(math.hypot(spots[0][0] - v[0], spots[0][1] - v[1])
+                                    < TOUR_SKIP_M for v in visited):
+                    continue
+                res = self._drive(*spots[0], f'the {name}')
+                if res is None:
+                    return None
+                if res != 'ok':
+                    report.append(f"couldn't get into the {name}")
+                    continue
+                visited.append(spots[0])
+                self.act.stage(f'checking the {name}')
+                seen = {}
+                for yaw in hm.room_sweep_yaws():
+                    if self.act.look(yaw, 0.1, HEAD_TIMEOUT_S) is None:
+                        return None
+                    since = self._now()
+                    end = time.monotonic() + PATROL_DWELL_S
+                    while time.monotonic() < end:
+                        if self.act.cancelled():
+                            return None
+                        time.sleep(0.1)
+                    for s in self.eyes.detections(since):
+                        # Only this room: not someone seen through a doorway.
+                        xy = self.eyes.locate(s)
+                        if xy is None or math.hypot(xy[0] - spots[0][0],
+                                                    xy[1] - spots[0][1]) > PATROL_ROOM_M:
+                            continue
+                        seen[(s.kind, s.extra.get('track'), s.name)] = s
+                report.append(self._room_summary(name, list(seen.values())))
+            self.act.look(0.0, 0.0, HEAD_TIMEOUT_S)
+        finally:
+            self.eyes.stop()
+        if not visited:
+            return "I couldn't get to any of the rooms"
+        ctx['report'] = '; '.join(report)
+        return 'ok'
+
+    @staticmethod
+    def _room_summary(place, seen):
+        names = sorted({s.name for s in seen if s.name})
+        named_bodies = sum(1 for s in seen if s.kind == 'body' and s.name)
+        strangers = {s.extra.get('track') for s in seen if s.kind == 'body' and not s.name}
+        # A person seen both as a named face and an unnamed body is one person.
+        faces = {s.name for s in seen if s.kind == 'person' and s.name}
+        if faces and len(strangers) and named_bodies < len(faces):
+            strangers = set(list(strangers)[len(faces) - named_bodies:])
+        unknown_dogs = {s.extra.get('track') for s in seen if s.kind == 'pet' and not s.name}
+        parts = list(names)
+        if strangers:
+            parts.append('someone I didn\'t recognize' if len(strangers) == 1
+                         else f'{len(strangers)} people I didn\'t recognize')
+        if unknown_dogs:
+            parts.append('a dog I didn\'t recognize')
+        if not parts:
+            return f'the {place}: nobody'
+        listed = parts[0] if len(parts) == 1 else ', '.join(parts[:-1]) + ' and ' + parts[-1]
+        return f'the {place}: {listed}'

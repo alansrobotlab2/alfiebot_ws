@@ -32,9 +32,10 @@ def tmp_reg(tmp_path):
     return skills.SkillRegistry(skill_dir=tmp_path, log=errors.append), tmp_path, errors
 
 
-PACKAGED = ["allow_again", "ask_someone", "bring_soda", "clean_room", "come_here",
-            "deliver_message", "follow_me", "go_back", "go_to_place", "keep_out", "let_go",
-            "look_for", "pick_up_soda_can", "put_soda_can_in_trash", "remember_place",
+PACKAGED = ["allow_again", "ask_someone", "bring_soda", "bring_that", "check_house",
+            "clean_room", "come_here", "deliver_message", "find_object", "follow_me",
+            "go_back", "go_there", "go_to_place", "keep_out", "let_go", "look_for",
+            "pick_up_soda_can", "put_soda_can_in_trash", "remember_place",
             "tell_everyone", "tell_me_when_seen"]
 
 

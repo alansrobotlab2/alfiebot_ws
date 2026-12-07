@@ -9,6 +9,7 @@ from alfie_agent import errand
 from alfie_agent import head_motion as hm
 from alfie_agent.skills import SkillRegistry
 from alfie_nav.keepout import ZoneStore
+from alfie_nav.objects import ObjectStore
 from alfie_nav.places import PlaceStore
 
 errand.DWELL_S = {k: 0.05 for k in errand.DWELL_S}
@@ -39,6 +40,10 @@ class FakeWorld:
         self.blocked = set()              # goal xy (rounded) that fail
         self.localize_after_looks = None
         self.started = False
+        self.things = []                  # (label, x, y) the detector can see
+        self.objects = None               # ObjectStore
+        self.point = None                 # (x, y, name) someone pointed at
+        self.detects = []
 
     # nav
     def ready(self):
@@ -96,7 +101,29 @@ class FakeWorld:
     def detections(self, since):
         return self._visible()
 
+    def pointed(self):
+        return self.point
+
+    def detect(self, prompt):
+        self.detects.append(prompt)
+        x, y, yaw = self.robot
+        heading = yaw + hm.YAW_SIGN * self.head_yaw
+        out = []
+        for label, tx, ty in self.things:
+            off = math.remainder(math.atan2(ty - y, tx - x) - heading, 2 * math.pi)
+            if label != prompt or abs(off) > math.radians(40) or math.hypot(tx - x, ty - y) > 3.5:
+                continue
+            cx = 0.5 - math.tan(off) / (2 * math.tan(math.radians(52)))
+            out.append({'label': label, 'score': 0.3, 'x0': cx - 0.02, 'y0': 0.6,
+                        'x1': cx + 0.02, 'y1': 0.65, 'xy': (tx, ty)})
+        return {'stamp': 1.0, 'detections': out}
+
     def locate(self, s):
+        if 'xy' not in s.extra:                  # a thing: where the fake put it
+            for label, tx, ty in self.things:
+                if label == s.name:
+                    return (tx, ty)
+            return None
         return s.extra['xy']
 
     # act
@@ -376,3 +403,64 @@ def test_watch_resolves_who_and_place(store, skills):
     plan = plan_for(skills, 'tell_me_when_seen', who='gracie', place='the kitchen')
     ctx = errand.prepare(plan, world, world)
     assert (ctx['who'], ctx['kind'], ctx['place']) == ('Gracie', 'pet', 'kitchen')
+
+
+def test_find_object_checks_last_spot_then_searches(store, skills, tmp_path):
+    store.add('kitchen', 0.0, 6.0, 0.0)
+    world = FakeWorld(store)
+    world.objects = ObjectStore(tmp_path / 'home.objects.json')
+    world.objects.add('keys', 6.0, 1.5, 0.8, 0.3, place='family room')
+    world.things = [('keys', 1.0, 6.5)]                  # moved to the kitchen
+    msg = run(world, plan_for(skills, 'find_object', what='car keys'))
+    assert msg == "Here's the keys, in the kitchen."
+    assert world.objects.where('keys') == []             # the old spot is forgotten
+    assert world.detects and set(world.detects) == {'keys'}
+
+
+def test_find_object_known_spot_and_missing(store, skills, tmp_path):
+    world = FakeWorld(store)
+    world.objects = ObjectStore(tmp_path / 'home.objects.json')
+    world.objects.add('remote', 6.5, 0.5, 0.5, 0.3, place='family room')
+    world.things = [('remote', 6.5, 0.5)]
+    assert run(world, plan_for(skills, 'find_object', what='the remote')) == \
+        "Here's the remote, in the family room."
+    assert len(world.goals) == 1                          # straight there
+    nothing = FakeWorld(store)
+    nothing.objects = ObjectStore(tmp_path / 'other.objects.json')
+    assert run(nothing, plan_for(skills, 'find_object', what='wallet')) == \
+        "I looked all around the house and couldn't find the wallet."
+
+
+def test_go_there_needs_a_point(store, skills):
+    world = FakeWorld(store)
+    with pytest.raises(errand.ErrandError, match="didn't see where you pointed"):
+        errand.prepare(plan_for(skills, 'go_there'), world, world)
+    world.point = (3.0, 0.0, 'Alan')
+    assert run(world, plan_for(skills, 'go_there')) == 'Here?'
+    assert world.goals[0][0] == pytest.approx(3.0 - errand.POINTED_STANDOFF_M, abs=0.01)
+
+
+def test_check_house_reports_who_is_where(store, skills):
+    world = FakeWorld(store, [('Danny', 'body', 6.8, 0.0), ('', 'body', 0.0, 6.8),
+                              ('Gracie', 'pet', 6.5, 0.6)], recognize_m=3)
+    msg = run(world, plan_for(skills, 'check_house'))
+    assert msg == ("I checked the house. the family room: Danny and Gracie; "
+                   "the kitchen: someone I didn't recognize.")
+    assert world.goals[-1] == (0.0, 0.0)
+
+
+def test_come_here_uses_the_waving_body(store, skills):
+    world = FakeWorld(store, [('', 'body', 2.0, 2.0), ('', 'body', 3.0, 0.0)], recognize_m=10)
+    plan = plan_for(skills, 'come_here')
+    ctx = errand.prepare(plan, world, world)
+    ctx['caller'] = {'name': '', 'bearing': math.pi / 4, 'track': 0}
+    orig = world._visible
+
+    def tagged():
+        return [errand.Sighting(s.name, s.kind, s.box, s.stamp, s.head_yaw,
+                                dict(s.extra, track=('body', s.extra['track'])))
+                for s in orig()]
+    world._visible = tagged
+    assert errand.ErrandRunner(world, world, world).run(plan, ctx) == 'Here I am.'
+    gx, gy = world.goals[0]
+    assert math.hypot(gx - 2.0, gy - 2.0) == pytest.approx(errand.COME_M, abs=0.05)

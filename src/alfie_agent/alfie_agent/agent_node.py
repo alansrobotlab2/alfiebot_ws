@@ -67,6 +67,7 @@ The voice behaviour is ported from lloyd's 2026-09/10 voice rework
 """
 import dataclasses
 import json
+import math
 import threading
 import time
 from datetime import datetime, timezone
@@ -905,6 +906,8 @@ class AgentNode(Node):
                 self._resume('pause cap')
         if self._greet is not None:
             self._maybe_greet(now)
+        if getattr(self, 'senses', None) is not None:
+            self.senses.tick()
         # The sign-off after a closer; the window stays shut behind it.
         if self._signoff is not None and now >= self._signoff[1] and not (
                 self._turn_running or self._speaking or self._paused):
@@ -1292,6 +1295,7 @@ class AgentNode(Node):
         d = resp.detections
         return {
             "prompt": d.prompt,
+            "stamp": d.header.stamp.sec + d.header.stamp.nanosec * 1e-9,
             "source_topic": d.source_topic,
             "width": d.image_width,
             "height": d.image_height,
@@ -1332,14 +1336,118 @@ class AgentNode(Node):
         except ImportError as e:
             self.get_logger().warn(f'errands disabled: {e}')
             return
+        from alfie_nav import objects
         places = PlaceStore(map_path(nav_map))
-        nav = Navigation(self, places, zones=keepout.ZoneStore(keepout.map_path(nav_map)))
+        nav = Navigation(self, places, zones=keepout.ZoneStore(keepout.map_path(nav_map)),
+                         objects=objects.ObjectStore(objects.map_path(nav_map)))
         backend = self._people_backend()
         eyes = Eyes(self, nav, backend['list_faces'], backend['list_pets'],
                     head_yaw=lambda: (self.body.head_pose() or [None])[0])
-        self.body.attach_navigation(nav, eyes, caller=self._caller_hint)
+        self.body.attach_navigation(nav, eyes, caller=self._caller_hint,
+                                    detect=self._nanoowl_detect)
+        self._attach_senses(nav, eyes)
         self.get_logger().info(f'Errands: map {nav_map!r}, places '
                                f'{", ".join(places.names()) or "none yet"}')
+
+    def _attach_senses(self, nav, eyes):
+        """Reactions to alfie_senses: sounds, waves, someone lying down (senses.py),
+        and the ``noticed`` tool."""
+        from alfie_agent import senses as senses_mod
+        from alfie_agent.tools import robot as robot_tool
+        self.notify_url = str(self.declare_parameter('notify_url', '').value)
+        wave = str(self.declare_parameter('wave_action', 'come').value)
+
+        def where():
+            if not nav.localized():
+                return None
+            pose = nav.pose()
+            if pose is None:
+                return None
+            return (pose, {n: nav.places.poses(n) for n in nav.places.names()},
+                    nav.places.nearest(pose[0], pose[1])[0])
+
+        def come(caller):
+            if nav.ready():
+                return {'error': 'no navigation'}
+            res = self.skills.resolve('come_here', {}) if self.skills else {}
+            if 'plan' not in res:
+                return {'error': 'no come_here skill'}
+            return self.body.run_errand(res['plan'], caller_override=caller)
+
+        def look(bearing):
+            if not self.body.task_running():
+                self.body.look(math.degrees(bearing), None, relative=False, hold_s=3.0)
+
+        self.senses = senses_mod.Senses(
+            announce=self._senses_say, idle=self._senses_idle, look=look, where=where,
+            come=come, ask=self.body.ask_person, notify=self._notify,
+            log=lambda m: self.get_logger().info(m), wave_action=wave)
+        eyes.on_bodies = self.senses.on_bodies
+        from alfie_msgs.msg import SoundEvent
+        self.create_subscription(
+            SoundEvent, 'sound_events',
+            lambda m: self.senses.on_sound(m.label, m.score,
+                                           m.bearing if m.has_bearing else None), 10)
+
+        def where_is(what):
+            from alfie_nav.objects import canonical
+            spots = nav.objects.where(what)
+            if not spots:
+                return {'seen': False, 'what': canonical(what),
+                        'note': "not seen yet; the find_object skill searches the house"}
+            now = time.time()
+            return {'seen': True, 'what': canonical(what), 'spots': [
+                {'place': sp.get('place') or 'no named place nearby',
+                 'height_m': round(sp.get('z', 0.0), 1),
+                 'ago_min': round((now - sp.get('t', now)) / 60)} for sp in spots]}
+
+        def pointing():
+            got = eyes.pointed()
+            if got is None:
+                return {'pointing': False, 'note': "I didn't see anyone point in the last 20 s"}
+            x, y, name = got
+            near = nav.places.nearest(x, y)[0]
+            return {'pointing': True, 'who': name or 'someone',
+                    'near': near or 'no named place', 'skill': 'go_there or bring_that'}
+
+        robot_tool.configure_noticed({'heard': self.senses.heard, 'where_is': where_is,
+                                      'pointing': pointing})
+
+    def _senses_idle(self):
+        return not (not self._llm_ready or self._turn_running or self._speaking
+                    or self._paused or self._vad_speech or self._announcements
+                    or self._estopped or self.body.task_running()
+                    or self.body.groot_active() or time.monotonic() < self._quiet_until)
+
+    def _senses_say(self, text, listen=False, urgent=False):
+        """Announce for senses.py: urgent ones go first and cut off a reply."""
+        if urgent:
+            self._announcements.insert(0, text)
+            if self._turn_running or self._speaking:
+                self.tts_stop_pub.publish(Empty())
+                self._cancel_active('urgent: ' + text)
+        else:
+            self._announcements.append(text)
+
+    def _notify(self, text):
+        """Push an urgent message off the robot: a POST of {"title", "message"}
+        to ``notify_url`` (ntfy, a home-automation webhook...), when set."""
+        self.get_logger().warn(f'NOTIFY: {text}')
+        url = self.notify_url
+        if not url:
+            return
+
+        def post():
+            import json
+            import urllib.request
+            try:
+                req = urllib.request.Request(
+                    url, data=json.dumps({'title': 'Alfie', 'message': text}).encode(),
+                    headers={'Content-Type': 'application/json'})
+                urllib.request.urlopen(req, timeout=5).read()
+            except Exception as e:   # noqa: BLE001 - best effort
+                self.get_logger().warn(f'notify failed: {e}')
+        threading.Thread(target=post, daemon=True).start()
 
     def _caller_hint(self):
         """Who made the request being handled and where their voice came from

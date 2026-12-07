@@ -87,6 +87,7 @@ class Body:
         self._last_origin = None             # where the last errand started
         self._reply_wait = None              # (threading.Event, [text]) while an errand listens
         self._watches = []                   # sighting watches (watch step)
+        self._detect = None                  # nanoowl, for errands that look for things
         self._hold = None                    # {"stop": Event, "grip": [l, r]} while holding
         self.skill_runner = None             # (name, args) -> result, set by tools/robot.py
         self.hold_pubs = [
@@ -690,15 +691,17 @@ class Body:
 
     # --- errands: go / find / say / return on the house map ---------------------------
 
-    def attach_navigation(self, nav, eyes, caller=None):
+    def attach_navigation(self, nav, eyes, caller=None, detect=None):
         """``caller()`` -> {"name": voice name or '', "bearing": rad CCW+ in the
-        body frame, or None} of whoever made the current request."""
-        self.nav, self.eyes, self._caller = nav, eyes, caller
+        body frame, or None} of whoever made the current request;
+        ``detect(prompt, threshold)`` -> the nanoowl snapshot (find_object)."""
+        self.nav, self.eyes, self._caller, self._detect = nav, eyes, caller, detect
         if hasattr(eyes, 'on_named'):
             eyes.on_named = self._on_sighting
 
-    def run_errand(self, plan):
-        """Start an errand plan (skills.resolve, kind errand) on a worker thread."""
+    def run_errand(self, plan, caller_override=None):
+        """Start an errand plan (skills.resolve, kind errand) on a worker thread.
+        ``caller_override``: who it is for when not the last speaker (a wave)."""
         if [next(iter(st)) for st in plan["steps"]] == ["release"]:
             # "let go": works with no map, and in the middle of anything.
             res = self.release_hold()
@@ -728,7 +731,9 @@ class Body:
         except errand.ErrandError as e:
             return {"error": str(e)}
         ctx["previous_origin"] = self._last_origin
-        if self._caller is not None:
+        if caller_override is not None:
+            ctx["caller"] = caller_override
+        elif self._caller is not None:
             try:
                 ctx["caller"] = self._caller() or {}
             except Exception:   # noqa: BLE001 - only a hint
@@ -838,7 +843,9 @@ class Body:
         active = False
         for attempt in range(1, step["attempts"] + 1):
             self._stage(task, f"{task_id} (attempt {attempt})")
+            t0 = time.time()
             res = self._run_stage(task, step, activate=not active)
+            self._log_attempt(task, task_id, attempt, res, t0)
             active = True
             if res == "cancelled":
                 return None
@@ -853,6 +860,42 @@ class Body:
                     return None
                 active = False
         return f"I couldn't {task_id.replace('_', ' ')}"
+
+    def _log_attempt(self, task, task_id, attempt, res, t0):
+        """One line per GR00T attempt inside an errand, for the training data:
+        ~/alfie_logs/groot_attempts.jsonl (time, errand, task, outcome, place).
+        A failed one is the moment for a VR takeover correction."""
+        import json
+        import os
+        place = None
+        if self.nav is not None:
+            pose = self.nav.pose()
+            if pose is not None:
+                place = self.nav.places.nearest(pose[0], pose[1])[0]
+        line = {"t": round(t0, 1), "duration_s": round(time.time() - t0, 1),
+                "errand": task["description"], "task": task_id, "attempt": attempt,
+                "result": res, "place": place}
+        try:
+            path = os.path.expanduser("~/alfie_logs/groot_attempts.jsonl")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "a") as f:
+                f.write(json.dumps(line) + "\n")
+        except OSError as e:
+            self.node.get_logger().warn(f"attempt log failed: {e}")
+
+    def ask_person(self, question, seconds):
+        """Say ``question`` and wait for whoever answers (the next transcript, no
+        wake word): the text, '' for no answer, None if another errand is
+        already listening. Not for a tool thread that must stay quick."""
+        with self._lock:
+            if self._reply_wait is not None:
+                return None
+        self._announce(question)
+        end = time.monotonic() + 15.0
+        time.sleep(0.5)
+        while self._speech_busy is not None and self._speech_busy() and time.monotonic() < end:
+            time.sleep(0.1)
+        return self._listen({"cancel": threading.Event()}, seconds)
 
     def holding(self):
         with self._lock:
@@ -1112,6 +1155,11 @@ class _ErrandAct:
 
     def listen(self, seconds):
         return self.body._listen(self.task, seconds)
+
+    def detect(self, prompt):
+        if self.body._detect is None:
+            return {"error": "no detector"}
+        return self.body._detect(prompt, 0.1)
 
     def run_task(self, task_id):
         return self.body._errand_task(self.task, task_id)

@@ -33,7 +33,7 @@ from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
 from tf2_ros import Buffer, TransformException, TransformListener
 
-from alfie_msgs.msg import Faces, Pets
+from alfie_msgs.msg import Bodies, Faces, Pets
 from alfie_agent import head_motion as hm
 from alfie_agent.errand import Sighting, match_name
 
@@ -63,11 +63,12 @@ def _rotate(q, v):
 
 
 class Navigation:
-    def __init__(self, node, places, zones=None, action='nav/navigate_to_pose',
+    def __init__(self, node, places, zones=None, objects=None, action='nav/navigate_to_pose',
                  map_frame='map', base_frame='base_footprint'):
         self.node = node
         self.places = places
         self.zones = zones          # alfie_nav.keepout.ZoneStore (the guard draws them)
+        self.objects = objects      # alfie_nav.objects.ObjectStore (alfie_senses objects_node)
         self.map_frame, self.base_frame = map_frame, base_frame
         self.buffer = Buffer(cache_time=Duration(seconds=10.0))
         # TF (~45 Hz of messages) on its own node and thread, off the agent's
@@ -217,12 +218,15 @@ class Eyes:
         self._head_yaw = head_yaw
         self._lock = threading.Lock()
         self.on_named = None                   # (name, kind) -> None, for watches
+        self.on_bodies = None                  # ([body dict]) -> None, for senses
+        self._pointed = None                   # (wall t, x, y, name) on the map
         self._sightings = deque(maxlen=400)
         self._depth = deque(maxlen=6)          # (stamp s, HxW float32, frame_id)
         self._info = None                      # (fx, fy, cx, cy, w, h)
         self._depth_sub = self._info_sub = None
         node.create_subscription(Faces, 'faces', self._on_faces, qos_profile_sensor_data)
         node.create_subscription(Pets, 'pets', self._on_pets, qos_profile_sensor_data)
+        node.create_subscription(Bodies, 'bodies', self._on_bodies, qos_profile_sensor_data)
 
     def now(self):
         return self.node.get_clock().now().nanoseconds * 1e-9
@@ -273,6 +277,39 @@ class Eyes:
         if msg.pets:
             self._add(msg.header.stamp, msg.pets, 'pet')
 
+    def _on_bodies(self, msg):
+        """Whole bodies (alfie_senses body_node): sightings of kind 'body' that
+        carry their map position, plus gestures for senses."""
+        yaw = self._head_yaw()
+        yaw = float(yaw) if yaw is not None else 0.0
+        t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        got, gest = [], []
+        for b in msg.bodies:
+            box = (float(b.x0), float(b.y0), float(b.x1), float(b.y1))
+            extra = {'track': ('body', int(b.track_id))}
+            if b.has_position and b.frame_id == 'map':
+                extra['xy'] = (float(b.x), float(b.y))
+            if b.point_valid and b.frame_id == 'map' and b.pointing:
+                self._pointed = (time.time(), float(b.point_x), float(b.point_y), b.name)
+            got.append(Sighting(name=b.name, kind='body', box=box, stamp=t, head_yaw=yaw,
+                                extra=extra))
+            cx = (box[0] + box[2]) / 2.0
+            bearing_deg, _ = hm.image_offset_to_angles(cx, 0.5, WIDE_HFOV_DEG)
+            gest.append({'track': int(b.track_id), 'name': b.name, 'waving': b.waving,
+                         'lying': b.lying, 'pointing': b.pointing,
+                         'bearing': math.radians(bearing_deg) + hm.YAW_SIGN * yaw})
+        with self._lock:
+            self._sightings.extend(got)
+        if self.on_bodies is not None:
+            self.on_bodies(gest)
+
+    def pointed(self, max_age_s=20.0):
+        """(x, y, name) on the map someone pointed at lately, or None."""
+        p = self._pointed
+        if p is None or time.time() - p[0] > max_age_s:
+            return None
+        return p[1], p[2], p[3]
+
     def detections(self, since):
         with self._lock:
             return [s for s in self._sightings if s.stamp >= since]
@@ -312,6 +349,8 @@ class Eyes:
         bearing. None when depth shows the box is no face or dog (wrong size)."""
         with self._lock:
             frames, info = list(self._depth), self._info
+        if s.extra.get('xy') is not None:          # a body: body_node measured it
+            return s.extra['xy']
         cx, cy = (s.box[0] + s.box[2]) / 2.0, (s.box[1] + s.box[3]) / 2.0
         if frames and info is not None:
             t, img, frame = min(frames, key=lambda f: abs(f[0] - s.stamp))

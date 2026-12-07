@@ -178,6 +178,30 @@ def _skill(params):
     return _body.run_skill(res["plan"])
 
 
+_noticed = None      # {"heard": fn(minutes), "where_is": fn(what), "pointing": fn()}
+
+
+def configure_noticed(backend):
+    global _noticed
+    _noticed = backend
+
+
+def _noticed_tool(params):
+    if not _noticed:
+        return _err("my senses aren't connected (alfie_senses isn't running).")
+    action = str(params.get("action") or "heard").lower().replace(" ", "_")
+    if action == "heard":
+        return _noticed["heard"](float(params.get("minutes") or 30))
+    if action == "where_is":
+        what = str(params.get("what") or "").strip()
+        if not what:
+            return _err("say what to look up, e.g. keys")
+        return _noticed["where_is"](what)
+    if action == "pointing":
+        return _noticed["pointing"]()
+    return _err("action must be heard, where_is or pointing")
+
+
 def _skill_list(params):
     if _skills is None:
         return _err("my skills aren't loaded right now.")
@@ -263,6 +287,22 @@ _TOOLS = [
         },
     },
     {
+        "name": "noticed",
+        "description": "What you have noticed on your own: action heard (sounds "
+                       "in the last minutes and which way: doorbell, knocking, "
+                       "barking, alarms), where_is (what: where and when you last "
+                       "saw a thing such as keys, phone, remote, glasses; the "
+                       "find_object skill goes and gets it), pointing (where "
+                       "someone just pointed: 'go over there' -> go_there).",
+        "parameters": {
+            "type": "object",
+            "properties": {"action": {"type": "string"},
+                           "what": {"type": "string"},
+                           "minutes": {"type": "number"}},
+            "required": ["action"],
+        },
+    },
+    {
         "name": "task",
         "description": "The skill that is running or last ran: action status "
                        "(stage, rounds done, the last result) or stop.",
@@ -276,7 +316,7 @@ _TOOLS = [
 
 _HANDLERS = {"robot_status": _robot_status, "turn_head": _turn_head,
              "gesture": _gesture, "timer": _timer, "skill": _skill,
-             "skill_list": _skill_list, "task": _task}
+             "skill_list": _skill_list, "task": _task, "noticed": _noticed_tool}
 
 
 def list_tools():

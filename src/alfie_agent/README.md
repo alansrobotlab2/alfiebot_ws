@@ -309,6 +309,11 @@ half. Safety checks live in `Body`, next to the state they read.
   Needs the GR00T client running and idle and the e-stop clear. There is no
   free-text way to start the policy: it only knows its trained task strings.
 - **`skill_list(query?)`** — the skills Alfie has, optionally filtered.
+- **`noticed(action, what?, minutes?)`** — what alfie_senses picked up:
+  `heard` (sounds in the last N minutes, with a direction or place),
+  `where_is` (where and how long ago a thing was seen, from
+  `~/alfie_maps/<map>.objects.json`), `pointing` (the spot someone pointed at
+  in the last 20 s, and the nearest place).
 - **`task(action)`** — `status` (stage, rounds done, and the result of the last
   run, so "how did it go?" has an answer after it ended) or `stop`.
 - **Hard-wired stop.** While a task or head motion runs, any transcript with a
@@ -378,10 +383,20 @@ word, the e-stop, VR takeover and the time limit (15 min) work the same way.
 | "Tell me when Gracie comes into the kitchen" | `tell_me_when_seen(who, place?)` | returns at once; for 4 h, the first time Gracie is recognized (in the kitchen, if given) Alfie says "Gracie is in the kitchen." |
 | "Don't go past here" | `keep_out(name?)` | a no-go zone 1.2 m wide, 0.3-0.9 m ahead of Alfie, on the map (alfie_nav guard) |
 | "You can go there again" | `allow_again(name?)` | removes it (no name, or "all": every zone) |
+| "Go over there" (pointing) | `go_there` | drives to 0.6 m short of where the arm's line meets the floor (alfie_senses body_node; the point is good for 20 s) |
+| "Bring me that" (pointing at a can) | `bring_that` | `go_there`, then pick, hold, come back and hand over as `bring_soda` |
+| "Go find my keys" | `find_object(what)` | the last spot objects_node saw them, checked with the detector (an empty spot is forgotten); else every room nearest first, the head sweeping at two downward tilts; walks up to 0.9 m and looks right at it: "Here's the keys, in the kitchen." |
+| "Check the house" | `check_house` | every room (2.5 m rule as `tell_everyone`), a full head sweep in each, comes back: "the family room: Danny and Gracie; the kitchen: someone I didn't recognize" |
 
 **Without a room**, a `find` starts where the person or dog was last seen,
 then tries every other place on the map, nearest first, one spot each
 ("I looked all around the house and didn't see Gracie").
+
+**Whole bodies** (alfie_senses `bodies`): a body counts as a person for
+`find`, `come`, `follow` and the house check, with its map position measured
+by body_node. Its track keeps its id (and name, once a face inside it was
+recognized) when the person turns away, so following from behind works, and a
+wave aims `come_here` at that exact person.
 
 **Answers** (`ask`, `hand_over`): while an errand waits, the next transcript
 goes to it, with no wake word and not to the LLM (own-voice echo is dropped).
@@ -395,6 +410,10 @@ on the mux's `hold` source (priority 60, above groot) and stands the client
 down, so its servo disable never reaches the arms. The hold lasts past the
 errand until `let_go` or a successful hand-over; while holding, GR00T skills
 and errands with a task step are refused.
+
+**GR00T attempts inside errands** are logged one line each to
+`~/alfie_logs/groot_attempts.jsonl` (time, duration, errand, task, attempt,
+result, place): the list of failures to correct with a VR takeover.
 
 **Scheduled and repeating errands**: the `timer` tool takes `skill` + `args`
 and either `at` ("18:00", "6:30 pm"; tomorrow if already passed) or
@@ -431,6 +450,27 @@ spots, up to 3. Found: he walks up, faces them and speaks.
 ROS: `navigation.py` (TF on its own node and thread, the Nav2
 `nav/navigate_to_pose` action, `faces`, `pets`, and `/alfie/depth/depth` only
 while looking); `cmd/{left_arm,right_arm,back}/hold` while holding. Parameters `errands_enabled` (true) and `nav_map` (`home`).
+
+## Senses
+
+`senses.py` reacts to alfie_senses on its own (see that package's README for
+the models and limits):
+
+- **Sounds** (`sound_events`): every one turns the free head toward it and is
+  kept for `noticed heard`. Urgent (smoke alarm, alarm tone, breaking glass, a
+  scream): announced at once, cutting off a reply in progress, and pushed to
+  `notify_url`. Doorbell, knock, baby crying, phone: announced when idle (dropped
+  after 30 s). Barking, a timer beep, running water: only noted.
+- **Waving** (raised hand held over 2 of 4 frames, while idle): with
+  `wave_action: come` Alfie drives to that person (`come_here`), else he turns
+  and says "Yes, Alan?" with the listening window open. 30 s cooldown per person.
+- **Lying down** for 4 s: "Alan, are you OK?" (twice). "Fine / OK / yes" ends it
+  for 10 min; "help / hurt / fell", a bare "no", or silence to both: "Alan may
+  have fallen and needs help!" three times plus `notify_url`.
+
+Parameters: `notify_url` ('' = log only; otherwise a JSON POST of
+`{"title", "message"}`, e.g. an ntfy or home-automation webhook) and
+`wave_action` (`come` or `answer`).
 
 ## Web and lloyd
 
