@@ -779,11 +779,11 @@ class GrootClientNode(Node):
         self.declare_parameter('deadband_base_angular', 0.0)
 
         # Base velocity limits (BEHAVIOR R1Pro-inspired)
-        self.declare_parameter('max_base_linear_x', 0.15)
-        self.declare_parameter('max_base_linear_y', 0.15)
-        self.declare_parameter('max_base_angular_z', 0.8)
-        self.declare_parameter('max_base_linear_accel', 0.3)
-        self.declare_parameter('max_base_angular_accel', 1.5)
+        self.declare_parameter('max_base_linear_x', 0.30)
+        self.declare_parameter('max_base_linear_y', 0.30)
+        self.declare_parameter('max_base_angular_z', 1.6)
+        self.declare_parameter('max_base_linear_accel', 0.6)
+        self.declare_parameter('max_base_angular_accel', 3.0)
 
         # Per-group servo configuration
         self.declare_parameter('servo_speed_arms', 2.0)

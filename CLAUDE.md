@@ -135,7 +135,7 @@ Set `debug_save_images: true` in `config/groot_client.yaml` to save observation 
  - RTC: `rtc_enabled=true, rtc_overlap_steps=6`; the server runs with `--rtc`. Frozen steps = latency_skip, i.e. exactly the steps the client skips, so RTC pins no executed step (only the ramp reaches them)
  - Motion matched to VR teleop (how the data was recorded): 4 rad/s software rate limit on arms/grippers/head, servo speed/accel 0 (unlimited), no deadband, back velocity 0.2 / accel 0.1; joint EMA 0.3
  - Start pose: `back_init_height=0.34`; `ab_trial.py` puts arms + head at the pick-task start pose before activating (the idle node steers the head between trials)
- - Base velocity limits: lx=0.15 m/s, ly=0.15 m/s, az=0.8 rad/s
+ - Base velocity limits: lx=0.30 m/s, ly=0.30 m/s, az=1.6 rad/s (real units; see the base-units pitfall)
  - Launch overrides: `n_action_steps`, `inference_trigger_step`, `latency_skip`, `rtc_enabled`, `rtc_overlap_steps`, `continuous_inference`, `joint_smoothing_alpha`, `csv_log_path`
 
 ## Robot findings, 2026-11-12 (checkpoint-20000, CleanTheRoom; logs in ~/gr00t_ab/2026-11-12, trials.csv)
@@ -154,6 +154,7 @@ Set `debug_save_images: true` in `config/groot_client.yaml` to save observation 
  - **Client runs on system python**, which needs `python3-zmq` and `python3-msgpack` (apt). `av` is only imported when `h264_conditioning` is on.
  - **Don't judge the policy from an off-distribution start.** Trials must start from the training start pose (back 0.34 m, arms tucked, head centred); 75 of 83 pick demos begin with a head scan and a large base turn, and only 8 have the can already in view.
  - **Done conditions live in `config/tasks.yaml`**, keyed by the exact task string, not in `groot_client.yaml` (the old `pick_done_*` / `trash_done_*` parameters are gone). Restart the client after editing it. The agent starts tasks only through its skills (`alfie_agent/skills/`, README "Skills"); there is no phrase shortcut and no free-text task start.
+ - **Base velocity units changed 2026-12-06.** The drive board's firmware had the wrong gearing: the base did 1.98x what it was commanded. Fixed in the firmware (`alfie_bringup` README "Odometry"), so base commands and `current_cmd_vel` are now real m/s and rad/s. Episodes and checkpoints from before that date carry base velocities at 1/1.98 of the real motion (the figures in this file's metrics and findings are in those old units); such a checkpoint now drives the base at half the speed it was shown. Don't mix episodes from before and after without rescaling `[0:6]` of state and action.
  - **Config lives in the checkpoint**, not `alfiebot_config.py`. Always check `processor_config.json` in the checkpoint directory to know actual action representations and normalization stats.
 
 # ROS2 ---

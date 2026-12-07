@@ -88,7 +88,7 @@ This lets you reposition your hand in VR space without moving the robot arm.
 | `head_pitch_down_limit` / `head_pitch_up_limit` | 1.230 / 1.047 | Head pitch limits (rad). Down matches the tilt servo's max angle limit, 2850 counts |
 | `head_*_multiplier` | 2.0 | Headset → head gain |
 | `head_yaw_sign` / `head_pitch_sign` / `head_roll_sign` | -1.0 | Headset → servo direction (servo +yaw turns right, +pitch looks down) |
-| `max_linear_vel` / `max_angular_vel` | 0.15 / 0.5 | Joystick velocity scaling (accel limits are in command_mux) |
+| `max_linear_vel` / `max_angular_vel` | 0.30 / 1.0 | Joystick velocity scaling, real m/s and rad/s (accel limits are in command_mux). Episodes recorded before 2026-12-06 used 0.15 / 0.5 on a base that did twice what it was told: the same motion, with base velocities logged at half their real value |
 | `back_height` | — | Set at runtime to command a back height (0.0–0.350 m) |
 
 ## Debug Visualizer

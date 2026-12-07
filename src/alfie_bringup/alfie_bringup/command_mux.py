@@ -161,10 +161,10 @@ class CommandMuxNode(Node):
         self.resume_fence = bool(self._p('resume_fence', True))
 
         # Base velocity / acceleration limits (<= 0 disables that limit)
-        self.base_max_linear_vel = float(self._p('base_max_linear_vel', 0.7))
-        self.base_max_angular_vel = float(self._p('base_max_angular_vel', 1.5))
-        self.base_max_linear_accel = float(self._p('base_max_linear_accel', 1.0))
-        self.base_max_angular_accel = float(self._p('base_max_angular_accel', 3.0))
+        self.base_max_linear_vel = float(self._p('base_max_linear_vel', 0.6))
+        self.base_max_angular_vel = float(self._p('base_max_angular_vel', 3.0))
+        self.base_max_linear_accel = float(self._p('base_max_linear_accel', 2.0))
+        self.base_max_angular_accel = float(self._p('base_max_angular_accel', 6.0))
         self.base_current = Twist()   # rate-limited velocity actually being sent
         self.base_last_ns = 0         # 0 = slew state reset (base was starved)
 

@@ -176,11 +176,17 @@
     # Physics-based, no phase lag (unlike EMA).
     # BEHAVIOR R1Pro uses ±[0.75, 0.75, 1.0] for a larger robot;
     # Alfie values are more conservative for indoor navigation.
-    max_base_linear_x: 0.15      # m/s — forward/backward
-    max_base_linear_y: 0.15      # m/s — strafe
-    max_base_angular_z: 0.8      # rad/s — rotation
-    max_base_linear_accel: 0.3   # m/s² — limits jerk on velocity changes
-    max_base_angular_accel: 1.5  # rad/s² — limits rotational jerk
+    # Real units since the drive board's 2026-12-06 firmware: the base now does
+    # what it is told, where it used to do 1.98x. These were doubled then, so
+    # they allow the same motion as before (VR teleop tops out at 0.30 m/s and
+    # 1.0 rad/s). A checkpoint trained on episodes from before that date
+    # outputs base velocities in the old units and drives the base at half the
+    # speed it was shown.
+    max_base_linear_x: 0.30      # m/s — forward/backward
+    max_base_linear_y: 0.30      # m/s — strafe
+    max_base_angular_z: 1.6      # rad/s — rotation
+    max_base_linear_accel: 0.6   # m/s² — limits jerk on velocity changes
+    max_base_angular_accel: 3.0  # rad/s² — limits rotational jerk
 
     # ==========================================================================
     # Per-Joint Servo Configuration (Phase A-3)
