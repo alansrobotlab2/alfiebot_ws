@@ -19,10 +19,12 @@ e-stop clear. Commands go to cmd/base/nav (mux priority 40), so the joystick or
 VR takes over at any time; Ctrl-C stops the base. Don't run it with Nav2
 driving.
 
-Measured from the demonstration bags (2026-12-06): real turns are ~1.95x the
-commanded rate. A wheel/gyro ratio near 0.5 here means the wheel odometry
-under-reports turns too (fix the firmware's rotation lever arm); near 1.0
-means only the command path is off.
+Measured 2026-12-06: the base moves 1.98x what it is commanded, turning and
+straight. That is left alone (GR00T and teleoperation were recorded with it;
+the nav guard scales Nav2's commands), so expect gyro/commanded and
+real/commanded near 1.98. The wheel odometry should match reality: wheel/gyro
+and real/wheel near 1.00 with the drive board firmware of that date (0.60 and
+1.5-1.65 before it). See the README, "Odometry".
 """
 import argparse
 import math
@@ -139,29 +141,41 @@ def spin(node, args):
     print(f'\nwheel/gyro {w / g:.3f}   gyro/commanded {g / c:.3f}')
     if abs(w / g - 1.0) > 0.05:
         print(f'The wheel odometry {"under" if w < g else "over"}-reports turns by '
-              f'{abs(1 - w / g) * 100:.0f} %: an effective rotation lever arm of '
-              f'{LEVER_M * w / g * 1000:.1f} mm instead of {LEVER_M * 1000:.1f} mm (firmware '
-              'mecanumDriveKinematics/Odometry k). The EKF takes yaw from the gyro either way.')
+              f'{abs(1 - w / g) * 100:.0f} %. If straight runs are right (drive: real/wheel '
+              f'near 1.00), the rotation lever arm is {LEVER_M * w / g * 1000:.1f} mm, not '
+              f'{LEVER_M * 1000:.1f} mm; if they are off by the same factor, it is the '
+              'firmware\'s ODOM_DISTANCE_SCALE. The EKF takes yaw from the gyro either way.')
     else:
-        print('The wheel odometry turns match the gyro; only the command path is off.')
+        print('The wheel odometry turns match the gyro.')
 
 
 def drive(node, args):
     for sign, name in ((1, 'forward'), (-1, 'back')):
-        input(f'\n{name} {args.distance:.2f} m at {args.speed} m/s (by wheel odometry). '
-              f'Clear {args.distance + 0.3:.1f} m {name}, mark the floor, Enter to go ')
+        input(f'\n{name} {args.distance:.2f} m by wheel odometry, commanded {args.speed} m/s '
+              f'(he moves at about twice that). Clear {args.distance + 0.5:.1f} m {name}, '
+              'mark the floor, Enter to go ')
         node.reset()
+        started = time.monotonic()
+
+        def done():
+            # This leg ends on the wheel odometry: if that stays at zero the
+            # base would run on to the timeout, so give up after 1.5 s.
+            if time.monotonic() - started > 1.5 and abs(node.int['wheel_x']) < 0.01:
+                raise RuntimeError('the wheel odometry is not moving: stopped. Check '
+                                   '/alfie/low/odom while pushing the base by hand.')
+            return abs(node.int['wheel_x']) >= args.distance
         cmd, _, timed_out = node.run_until(
-            sign * args.speed, 0.0, lambda: abs(node.int['wheel_x']) >= args.distance,
-            timeout_s=3 * args.distance / args.speed)
+            sign * args.speed, 0.0, done, timeout_s=3 * args.distance / args.speed)
         w = node.int['wheel_x']
         print(f'  wheel odometry {w:+.3f} m   commanded {cmd:+.3f} m   gyro turned '
               f'{math.degrees(node.int["gyro"]):+.1f} deg' + ('   (TIMED OUT)' if timed_out else ''))
         measured = args.measured
         if measured is None:
-            try:
-                measured = float(input('  measured with a tape (m, Enter to skip): ') or 'nan')
+            text = input('  measured with a tape (m, Enter to skip): ')
+            try:                    # "0.91", "0.91 m", "0.91m"
+                measured = float(text.lower().replace('m', '').strip() or 'nan')
             except ValueError:
+                print(f'  could not read "{text}" as metres')
                 measured = float('nan')
         if not math.isnan(measured):
             print(f'  real/wheel {measured / abs(w):.3f}   real/commanded {measured / abs(cmd):.3f}')
@@ -181,8 +195,13 @@ def main():
     try:
         node.wait_inputs()
         (spin if args.test == 'spin' else drive)(node, args)
-    except (KeyboardInterrupt, EOFError):
+    except KeyboardInterrupt:
         print('\nstopped')
+    except RuntimeError as e:
+        print(f'\n{e}')
+    except EOFError:
+        print('\nnothing to read Enter from: run this in a terminal of its own. '
+              'The base was not moved.')
     finally:
         for _ in range(5):
             node.send()

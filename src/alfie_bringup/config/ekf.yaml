@@ -6,10 +6,28 @@
 #  - The BNO085 gyro z is the yaw rate (right sign, imu_link is base_link
 #    turned 180 deg about z), bias ~1e-5 rad/s and noise ~7e-4 rad/s at rest;
 #    its integral matches the chip's own fused quaternion within 1 %.
-#  - Real turns run ~1.95x the COMMANDED yaw rate (all 11 bags), so the
-#    mecanum yaw kinematics (or the encoder scale) are off. Whether the wheel
-#    odometry's yaw rate is off too needs one live spin: `ros2 run
-#    alfie_bringup odom_check spin`.
+#  - Real turns run ~1.95x the COMMANDED yaw rate (all 11 bags).
+# Measured 2026-12-06 with `odom_check spin` (360 deg each way, ending on the
+# tape mark, so the gyro's scale is right):
+#  - gyro / commanded 1.98; wheel odometry / gyro 0.597 (the wheels reported
+#    60 % of a real turn). The nav guard multiplies Nav2's turn commands by
+#    0.505.
+# and with `odom_check drive --distance 0.5` (tape):
+#  - real / commanded 1.97 forward, 1.98 back: the same 1.98 as turning, so
+#    the board's scale (counts per wheel turn, or the wheel size) is off by
+#    that factor for every motion. The guard multiplies Nav2's linear
+#    commands by 0.505 as well.
+#  - real / wheel odometry 1.65 forward, 1.50 back. The wheel velocity was
+#    not steady: against the command it read +8 % and +26 % on those two legs
+#    while the real distance per command did not change. The firmware took a
+#    count difference over a millisecond-resolution time step every 2-3 ms.
+# Fixed in the drive board's firmware (picomecanumdriver, wheel_odometry.h):
+# the pose comes from the counts, the velocity from a 65 ms window, and both
+# carry the measured 1.95 distance scale, so low/odom is in real metres and
+# the relay's twist_scale is 1.0. The command scale is unchanged (see the
+# guard). Checked after flashing: the two turn directions now agree to 0.5 %
+# and the two straight legs to 1.5 %; wheel/gyro 1.025, real/wheel 0.94. That
+# residual is the relay's twist_scale (0.94, 0.94, 0.975).
 # So yaw comes from the gyro: wheel vyaw is fused only at variance 0.25
 # (gyro 0.0004, i.e. >99.8 % gyro) so the wheels hold yaw if the IMU drops
 # out instead of the filter coasting on its last turn rate.

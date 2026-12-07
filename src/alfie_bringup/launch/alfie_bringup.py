@@ -113,10 +113,11 @@ def generate_launch_description():
             'launch_depth', default_value='true',
             description='Start stereo depth + nvblox (alfie_depth, supervised)'),
         DeclareLaunchArgument(
-            'use_ekf', default_value='false',
-            description='Odometry: true = robot_localization EKF (wheel vx/vy + BNO085 gyro '
-                        'yaw rate, config/ekf.yaml); false = wheel odometry as is. Either way '
-                        'it is odom -> base_footprint TF and /alfie/odom'),
+            'use_ekf', default_value='true',
+            description='Odometry: true (default) = robot_localization EKF (wheel vx/vy + '
+                        'BNO085 gyro yaw rate, config/ekf.yaml); false = the drive board\'s '
+                        'own pose as is (reads 6 % long). Either way it is odom -> '
+                        'base_footprint TF and /alfie/odom'),
         DeclareLaunchArgument(
             'launch_senses', default_value='true',
             description='Body pose, sound events and object memory (alfie_senses '
@@ -618,7 +619,7 @@ def generate_launch_description():
         ),
 
         # Odometry: odom -> base_footprint TF and /alfie/odom (Nav2 reads it).
-        # Plain (use_ekf:=false): the wheel odometry (low/odom) as it is.
+        # Plain (use_ekf:=false): the drive board's pose (low/odom) as it is.
         Node(
             package='alfie_bringup',
             namespace='alfie',
@@ -633,7 +634,7 @@ def generate_launch_description():
             respawn=True,
             condition=UnlessCondition(LaunchConfiguration('use_ekf')),
         ),
-        # Fused (use_ekf:=true): wheel vx/vy + the BNO085 gyro's yaw rate
+        # Fused (use_ekf:=true, the default): wheel vx/vy + the BNO085 gyro's yaw rate
         # (config/ekf.yaml has the measurements behind it). The relay stamps
         # covariances onto low/odom (it has none) as low/odom_cov.
         Node(
