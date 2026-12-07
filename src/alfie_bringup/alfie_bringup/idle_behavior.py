@@ -1052,8 +1052,18 @@ class IdleBehaviorNode(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = IdleBehaviorNode()
+    # rclpy's default executor rebuilds its wait set over every subscription and
+    # timer on each wakeup; with this node's ~20 entities and 100+ wakeups a
+    # second that was ~40% of a core. The events executor does not.
     try:
-        rclpy.spin(node)
+        from rclpy.experimental import EventsExecutor
+        executor = EventsExecutor()
+    except ImportError:
+        from rclpy.executors import SingleThreadedExecutor
+        executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    try:
+        executor.spin()
     except KeyboardInterrupt:
         pass
     finally:
