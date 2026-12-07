@@ -200,5 +200,5 @@ real protection at stairs.
 - **One forward camera.** Obstacles behind or beside Alfie are only known from earlier views (nvblox keeps 5 m around him). Behaviors that reverse (backup) rely on that memory.
 - **The head must look ahead while driving.** Other nodes (idle behavior, room sweeps) can steer the head away. The map stays correct because the TF follows the head, but the robot is blind ahead.
 - **Head pitch alone adds nothing.** Only the heading counts. Looking up or down from the same heading does not trigger a new view, and looking within about 17° of straight up or down holds the last heading.
-- **Wheel-only odometry.** RTAB-Map corrects drift visually between nodes and at loop closures. For better odometry, bringup's `foundations.launch.py use_ekf:=true` fuses the BNO085 gyro.
+- **Odometry.** The bringup fuses the wheels with the BNO085 gyro by default (`use_ekf`, alfie_bringup README "Odometry"): yaw from the gyro, distance from the wheels (calibrated to about 1-2 %; strafing not measured). RTAB-Map corrects the remaining drift visually between nodes and at loop closures.
 - **Stereo range.** Depth is trusted to 3 m. Featureless walls give little depth or visual matching, and long bare corridors can fail to localize.
