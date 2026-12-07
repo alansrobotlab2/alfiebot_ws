@@ -44,6 +44,8 @@ SERVER_ARGS = {
     'device': ('--device', 'CUDA device'),
     'trt_engine_dir': ('--trt-engine-dir', 'Full-pipeline TRT engines dir ("" = PyTorch)'),
     'denoising_steps': ('--denoising-steps', 'Denoising steps (0 = checkpoint default)'),
+    'fused_action_head': ('--fused-action-head',
+                          'Fused action-head engine (false: per-step engines, ~4.8 GB less)'),
     'gpu_image_preprocessing': ('--gpu-image-preprocessing', 'VLM image preprocessing on GPU'),
     'host': ('--host', 'Bind host'),
     'port': ('--port', 'REQ/REP port'),
@@ -58,7 +60,7 @@ SERVER_ARGS = {
 # Plain store_true flags: present when true, absent when false.
 STORE_TRUE = ('rtc', 'verbose')
 # argparse BooleanOptionalAction: --flag / --no-flag.
-BOOL_OPTIONAL = ('gpu_image_preprocessing',)
+BOOL_OPTIONAL = ('gpu_image_preprocessing', 'fused_action_head')
 # Process-level settings, not server flags.
 PROCESS_ARGS = {
     'isaac_groot_dir': 'Isaac-GR00T checkout (server working directory)',

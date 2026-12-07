@@ -107,7 +107,7 @@ STATE_PARTS = [
 ###############################################################################
 
 
-def load_trt_pipeline(policy, engine_dir: str) -> None:
+def load_trt_pipeline(policy, engine_dir: str, fused: bool = True) -> None:
     """Patch policy.model.backbone and action_head.get_action with the TRT engines
     built by Isaac-GR00T scripts/deployment/build_trt_pipeline.py.
 
@@ -122,7 +122,24 @@ def load_trt_pipeline(policy, engine_dir: str) -> None:
         raise FileNotFoundError(
             f'--trt-engine-dir {engine_dir!r} is not a directory (expected the engines/ '
             'dir from build_trt_pipeline.py; the N1.6 single-file DiT .trt is no longer supported)')
+    if not fused:
+        engine_dir = _without_fused_engines(engine_dir)
     load_tensorrt_engines(policy, engine_dir)
+
+
+def _without_fused_engines(engine_dir: str) -> str:
+    """A view of ``engine_dir`` (symlinks in a temp dir) without the fused
+    action-head engines, so Isaac-GR00T loads the per-step engines."""
+    import tempfile
+    view = tempfile.mkdtemp(prefix='groot_engines_nofused_')
+    skipped = []
+    for item in sorted(Path(engine_dir).iterdir()):
+        if item.name.startswith('action_head_fused_') and item.suffix == '.engine':
+            skipped.append(item.name)
+            continue
+        os.symlink(item.resolve(), os.path.join(view, item.name))
+    log.info(f'Fused action head off: skipping {", ".join(skipped) or "nothing"}')
+    return view
 
 
 ###############################################################################
@@ -773,6 +790,12 @@ examples:
     parser.add_argument('--trt-engine-dir', default='',
                         help='Isaac-GR00T full-pipeline TRT engines/ dir (ViT+LLM+fused action '
                              'head, RTC-capable). Enables TRT mode; run from ~/Isaac-GR00T/.venv.')
+    parser.add_argument('--fused-action-head', action=argparse.BooleanOptionalAction,
+                        default=True,
+                        help='Use the fused action-head engine for the step count when the '
+                             'engines dir has one (default). --no-fused-action-head runs the '
+                             'per-step engines instead: the 8-step fused engine holds a copy of '
+                             'the DiT per step (6.9 GB against ~2.1 GB) for ~25 ms less RTT.')
     parser.add_argument('--gpu-image-preprocessing', action=argparse.BooleanOptionalAction,
                         default=True,
                         help='Run the VLM image processor (resize/normalize/patchify) on the GPU '
@@ -876,9 +899,33 @@ def main():
             )
         if args.gpu_image_preprocessing:
             logger.debug('VLM image preprocessing on GPU')
+
+        # Override denoising steps BEFORE wiring the TRT engines: Isaac-GR00T
+        # picks the action-head engines by the step count at setup. Set after,
+        # the setup sees the checkpoint's default (4, no fused engine), loads
+        # the per-component engines (~2 GB with their contexts), and the first
+        # 8-step call then loads the fused engine on top: both stay resident.
+        if args.denoising_steps > 0:
+            model_denoise = policy.model.action_head.num_inference_timesteps
+            policy.model.action_head.num_inference_timesteps = args.denoising_steps
+            logger.info(f'Denoising steps: {model_denoise} -> {args.denoising_steps}')
+
         if args.trt_engine_dir:
             logger.info(f'TensorRT mode: loading full-pipeline engines from {args.trt_engine_dir}')
-            load_trt_pipeline(policy, args.trt_engine_dir)
+            load_trt_pipeline(policy, args.trt_engine_dir, fused=args.fused_action_head)
+            # The token embedding table is the one PyTorch weight left on the
+            # GPU (1.16 GB in the fp32 checkpoint). Its output is cast to the
+            # LLM engine's dtype before the engine anyway (image features are
+            # scattered in first, no arithmetic), so storing it in that dtype
+            # gives identical engine inputs and halves it.
+            backbone = policy.model.backbone
+            llm_engine = getattr(backbone, 'llm_engine', None)
+            embed = getattr(backbone, '_embedding_layer', None)
+            if llm_engine is not None and embed is not None:
+                dtype = llm_engine.dtype_of('inputs_embeds')
+                if embed.weight.dtype != dtype:
+                    embed.to(dtype)
+                    logger.info(f'Token embeddings stored as {dtype}')
             gc.collect()
             torch.cuda.empty_cache()
             logger.debug(
@@ -888,12 +935,6 @@ def main():
 
         # Get language key from loaded policy
         language_key = policy.modality_configs['language'].modality_keys[0]
-
-        # Override denoising steps
-        if args.denoising_steps > 0:
-            model_denoise = policy.model.action_head.num_inference_timesteps
-            policy.model.action_head.num_inference_timesteps = args.denoising_steps
-            logger.info(f'Denoising steps: {model_denoise} -> {args.denoising_steps}')
 
         # torch.compile on backbone for kernel fusion
         if args.compile_backbone and args.trt_engine_dir:

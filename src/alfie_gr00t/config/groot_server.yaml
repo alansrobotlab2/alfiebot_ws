@@ -37,6 +37,10 @@ groot_server:
   # head scan and full-rate base turns that 4 averages away (2026-11-12).
   # Keep 8 with the 40k engines: it is the only fused head in that build.
   denoising_steps: 8
+  # The fused 8-step engine holds one copy of the DiT per step: 6.9 GB on the
+  # GPU against ~2.1 GB for the per-step engines, for ~25 ms less RTT (131 vs
+  # ~155 ms; both inside latency_skip 3). false = per-step engines.
+  fused_action_head: true
 
   # Run the VLM image preprocessing on the GPU (~10 ms less CPU per request).
   gpu_image_preprocessing: true

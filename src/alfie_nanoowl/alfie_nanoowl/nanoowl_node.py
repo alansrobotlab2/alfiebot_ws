@@ -110,6 +110,7 @@ class NanoOwlNode(Node):
             image_encoder_engine=engine,
         )
         self.get_logger().info(f'Model ready in {time.time() - t0:.1f}s')
+        self._drop_torch_vision()
 
         self.bridge = CvBridge()
         self._text = []
@@ -144,6 +145,25 @@ class NanoOwlNode(Node):
             f'camera "{self.image_topic}", default prompt={self._text}')
 
     # ---- prompt handling -------------------------------------------------
+
+    def _drop_torch_vision(self):
+        """With the TensorRT image encoder in use, the PyTorch vision encoder
+        (~88M parameters, 0.33 GB in fp32 on the GPU) is never called: free it.
+        The text encoder and the small heads stay."""
+        if getattr(self.predictor, 'image_encoder_engine', None) is None:
+            return
+        try:
+            import torch
+            vision = self.predictor.model.owlvit.vision_model
+            n = sum(p.numel() for p in vision.encoder.parameters())
+            del vision.encoder
+            torch.cuda.empty_cache()
+            self.get_logger().info(
+                f'Freed the PyTorch vision encoder ({n / 1e6:.0f}M parameters); '
+                'images go through the TensorRT engine')
+        except Exception as e:   # noqa: BLE001 - an optimization only
+            self.get_logger().warn(f'could not free the PyTorch vision encoder: {e}')
+
     def _set_prompt(self, text):
         """Make ``text`` the active queries; encodings are cached per prompt."""
         queries = _parse_prompt(text)
