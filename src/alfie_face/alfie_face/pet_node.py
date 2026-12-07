@@ -31,7 +31,6 @@ from pathlib import Path
 
 import rclpy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
-from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CompressedImage
@@ -43,6 +42,8 @@ from alfie_msgs.srv import Detect, EnrollFace, RenamePerson
 
 from alfie_face.face_store import FaceStore, clean_name, consistent
 from alfie_face.tracker import Det, Tracker
+from alfie_face import feeds
+from alfie_face.feeds import Feeds
 
 
 def _stamp(header):
@@ -145,8 +146,10 @@ class PetNode(Node):
         qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
         rel = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
         self._work = MutuallyExclusiveCallbackGroup()
-        self.create_subscription(CompressedImage, self.image_topic,
-                                 lambda m: self._frames.append(m), img_qos)
+        # The 30 Hz eye is only buffered: on its own node and executor (feeds.py).
+        self.feeds = Feeds(self)
+        self.feeds.subscribe(CompressedImage, self.image_topic,
+                             lambda m: self._frames.append(m), img_qos)
         self.create_subscription(Bool, 'generating',
                                  lambda m: setattr(self, '_generating', bool(m.data)), qos)
         self.create_subscription(String, 'groot_client/status', self._on_groot, qos)
@@ -425,12 +428,8 @@ class PetNode(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = PetNode()
-    ex = MultiThreadedExecutor(num_threads=3)
-    ex.add_node(node)
     try:
-        ex.spin()
-    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
-        pass
+        feeds.spin(node, node.feeds)
     finally:
         node.destroy_node()
         if rclpy.ok():

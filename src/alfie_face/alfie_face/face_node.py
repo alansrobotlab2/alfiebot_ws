@@ -34,7 +34,6 @@ from pathlib import Path
 
 import rclpy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
-from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CompressedImage
@@ -47,6 +46,8 @@ from std_srvs.srv import Trigger
 from alfie_face import models
 from alfie_face.face_store import FaceStore, clean_name, consistent
 from alfie_face.tracker import AutoLinker, Det, Tracker, facing_from_landmarks
+from alfie_face import feeds
+from alfie_face.feeds import Feeds
 
 
 def scale_face(f, k):
@@ -131,12 +132,15 @@ class FaceNode(Node):
         qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
         rel = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
         work = MutuallyExclusiveCallbackGroup()
+        # The three 30 Hz camera streams only keep their latest frame: they sit
+        # on their own node and executor (feeds.py).
+        self.feeds = Feeds(self)
         if full_topic:
-            self.create_subscription(CompressedImage, full_topic, self._on_full, img_qos)
-        self.create_subscription(CompressedImage, wide_topic,
-                                 lambda m: setattr(self, '_wide', m), img_qos)
-        self.create_subscription(CompressedImage, center_topic,
-                                 lambda m: setattr(self, '_center', m), img_qos)
+            self.feeds.subscribe(CompressedImage, full_topic, self._on_full, img_qos)
+        self.feeds.subscribe(CompressedImage, wide_topic,
+                             lambda m: setattr(self, '_wide', m), img_qos)
+        self.feeds.subscribe(CompressedImage, center_topic,
+                             lambda m: setattr(self, '_center', m), img_qos)
         self.create_subscription(ASRResult, 'asrresult', self._on_asr, qos,
                                  callback_group=work)
         self.faces_pub = self.create_publisher(Faces, 'faces', qos)
@@ -459,12 +463,8 @@ class FaceNode(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = FaceNode()
-    ex = MultiThreadedExecutor(num_threads=3)
-    ex.add_node(node)
     try:
-        ex.spin()
-    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
-        pass
+        feeds.spin(node, node.feeds)
     finally:
         node.destroy_node()
         if rclpy.ok():
