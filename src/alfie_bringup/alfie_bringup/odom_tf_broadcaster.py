@@ -15,6 +15,10 @@ transform, so launch this node OR the EKF, never both (see foundations.launch.py
 
 Note: this system remaps ``/tf`` -> ``/alfie/tf``; apply the same remap in the launch
 so the broadcast lands on the namespaced TF topic.
+
+``republish_topic`` (bringup: ``odom`` -> ``/alfie/odom``) also republishes the
+odometry there with the same frames as the TF, so Nav2 reads one topic whichever
+of this node or the EKF is running.
 """
 
 import rclpy
@@ -34,6 +38,7 @@ class OdomTfBroadcaster(Node):
         # Empty -> use the frame ids carried in the Odometry message.
         self.declare_parameter('odom_frame', '')
         self.declare_parameter('base_frame', '')
+        self.declare_parameter('republish_topic', '')
 
         odom_topic = self.get_parameter('odom_topic').get_parameter_value().string_value
         self.odom_frame = self.get_parameter('odom_frame').get_parameter_value().string_value
@@ -47,6 +52,8 @@ class OdomTfBroadcaster(Node):
         )
 
         self.br = TransformBroadcaster(self)
+        out = self.get_parameter('republish_topic').get_parameter_value().string_value
+        self.repub = self.create_publisher(Odometry, out, 10) if out else None
         self.create_subscription(Odometry, odom_topic, self._on_odom, qos)
         self.get_logger().info(f'odom_tf_broadcaster up: "{odom_topic}" -> TF')
 
@@ -63,6 +70,9 @@ class OdomTfBroadcaster(Node):
         t.transform.rotation = p.orientation
 
         self.br.sendTransform(t)
+        if self.repub is not None:
+            msg.header.frame_id, msg.child_frame_id = t.header.frame_id, t.child_frame_id
+            self.repub.publish(msg)
 
 
 def main(args=None):

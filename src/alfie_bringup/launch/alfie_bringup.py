@@ -1,7 +1,7 @@
 from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription,
                             TimerAction)
-from launch.conditions import IfCondition
+from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
@@ -112,6 +112,11 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'launch_depth', default_value='true',
             description='Start stereo depth + nvblox (alfie_depth, supervised)'),
+        DeclareLaunchArgument(
+            'use_ekf', default_value='false',
+            description='Odometry: true = robot_localization EKF (wheel vx/vy + BNO085 gyro '
+                        'yaw rate, config/ekf.yaml); false = wheel odometry as is. Either way '
+                        'it is odom -> base_footprint TF and /alfie/odom'),
         DeclareLaunchArgument(
             'launch_senses', default_value='true',
             description='Body pose, sound events and object memory (alfie_senses '
@@ -611,21 +616,49 @@ def generate_launch_description():
             respawn=True
         ),
 
-        # Wheel /odom -> odom->base_footprint TF (firmware publishes /odom but no TF).
-        # For fused wheel+IMU odometry instead, use foundations.launch.py
-        # (use_ekf:=true), which swaps this for the robot_localization EKF.
+        # Odometry: odom -> base_footprint TF and /alfie/odom (Nav2 reads it).
+        # Plain (use_ekf:=false): the wheel odometry (low/odom) as it is.
         Node(
             package='alfie_bringup',
             namespace='alfie',
             executable='odom_tf_broadcaster',
             name='odom_tf_broadcaster',
-            parameters=[{'base_frame': 'base_footprint'}],
+            parameters=[{'base_frame': 'base_footprint', 'republish_topic': 'odom'}],
             remappings=tf_remaps,
             output='screen',
             emulate_tty=True,
             sigterm_timeout='5',
             sigkill_timeout='10',
-            respawn=True
+            respawn=True,
+            condition=UnlessCondition(LaunchConfiguration('use_ekf')),
+        ),
+        # Fused (use_ekf:=true): wheel vx/vy + the BNO085 gyro's yaw rate
+        # (config/ekf.yaml has the measurements behind it). The relay stamps
+        # covariances onto low/odom (it has none) as low/odom_cov.
+        Node(
+            package='alfie_bringup',
+            namespace='alfie',
+            executable='odom_covariance_relay',
+            name='odom_covariance_relay',
+            output='screen',
+            emulate_tty=True,
+            respawn=True,
+            condition=IfCondition(LaunchConfiguration('use_ekf')),
+        ),
+        Node(
+            package='robot_localization',
+            namespace='alfie',
+            executable='ekf_node',
+            name='ekf_filter_node',
+            parameters=[os.path.join(get_package_share_directory('alfie_bringup'),
+                                     'config', 'ekf.yaml')],
+            remappings=tf_remaps + [('odometry/filtered', 'odom')],
+            output='screen',
+            emulate_tty=True,
+            sigterm_timeout='5',
+            sigkill_timeout='10',
+            respawn=True,
+            condition=IfCondition(LaunchConfiguration('use_ekf')),
         ),
 
         # Publish calibrated CameraInfo for the metric pipeline (warns until F1

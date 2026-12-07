@@ -60,7 +60,13 @@ class ImuBridge(Node):
             depth=1,
         )
 
-        self.pub = self.create_publisher(Imu, imu_topic, sensor_qos)
+        # Out RELIABLE: robot_localization subscribes RELIABLE, which never matches
+        # a BEST_EFFORT publisher (the EKF silently got no gyro); a reliable
+        # publisher also serves best-effort subscribers.
+        self.pub = self.create_publisher(
+            Imu, imu_topic,
+            QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
+                       history=HistoryPolicy.KEEP_LAST, depth=10))
         self.create_subscription(BackState, backstate_topic, self._on_backstate, sensor_qos)
 
         self._warned_empty = False

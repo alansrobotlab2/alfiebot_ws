@@ -51,6 +51,7 @@ setup(
             'imu_bridge = alfie_bringup.imu_bridge:main',
             'odom_tf_broadcaster = alfie_bringup.odom_tf_broadcaster:main',
             'odom_covariance_relay = alfie_bringup.odom_covariance_relay:main',
+            'odom_check = alfie_bringup.odom_check:main',
             'stereo_camera_info_pub = alfie_bringup.stereo_camera_info_pub:main',
             'robot_init = alfie_bringup.robot_init:main',
         ],

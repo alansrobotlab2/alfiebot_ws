@@ -25,6 +25,33 @@ source install/setup.bash
 ros2 launch alfie_bringup alfie_bringup.py
 ```
 
+## Odometry
+
+Either way the result is the `odom -> base_footprint` TF and `/alfie/odom`,
+which Nav2 reads (RTAB-Map takes the TF):
+
+- `use_ekf:=false` (default): `odom_tf_broadcaster` passes the wheel odometry
+  (`low/odom`) through.
+- `use_ekf:=true`: robot_localization's EKF (`config/ekf.yaml`) fuses the
+  wheels' vx and vy with the BNO085 gyro's yaw rate. `odom_covariance_relay`
+  stamps covariances onto `low/odom` and relabels its twist to
+  `base_footprint` (the firmware's +x is forward; the URDF's `base_link` is
+  turned 90 degrees), giving `low/odom_cov`.
+
+Yaw comes from the gyro. The demonstration bags show real turns at about 1.95x
+the commanded rate, and the gyro's integral matches the BNO085's own
+quaternion to within 1 %. The wheels' yaw rate is weighted at under 0.2 %, so
+it only holds yaw while the IMU is missing.
+
+`ros2 run alfie_bringup odom_check spin` measures the real turn (by the
+gyro) against the wheel odometry and the command. `odom_check drive` drives
+by the wheel odometry; check the distance with a tape. Both need room around
+the robot, and the joystick or VR can override them at any time.
+
+`imu_bridge` and the relay publish RELIABLE. robot_localization's RELIABLE
+subscriptions never match a BEST_EFFORT publisher, and before this change the
+EKF got no gyro at all.
+
 ## Automatic Startup on Boot
 
 For production use, you can configure Alfie to start automatically when the Jetson boots.

@@ -2,7 +2,8 @@
 # nav2_bringup/params/nav2_params.yaml; only what differs for Alfie is commented.
 #
 # Every node lives in /alfie/nav, so the keys are fully qualified.
-# Frames: map (RTAB-Map) -> odom (wheel odometry) -> base_footprint.
+# Frames: map (RTAB-Map) -> odom (wheel odometry, or the EKF with use_ekf) -> base_footprint.
+# Odometry topic: /alfie/odom (either way; bringup).
 # Obstacles come from nvblox (/alfie/depth), the static map from RTAB-Map
 # (/alfie/nav/map). Velocity goes out on /alfie/cmd/base/nav (command mux
 # source "nav", priority 40: VR, joystick and GR00T all override it).
@@ -15,7 +16,7 @@
   ros__parameters:
     global_frame: map
     robot_base_frame: base_footprint
-    odom_topic: /alfie/low/odom
+    odom_topic: /alfie/odom
     bt_loop_duration: 10
     default_server_timeout: 20
     wait_for_service_timeout: 1000
@@ -33,7 +34,7 @@
   ros__parameters:
     controller_frequency: 20.0
     costmap_update_timeout: 0.30
-    odom_topic: /alfie/low/odom
+    odom_topic: /alfie/odom
     min_x_velocity_threshold: 0.001
     min_y_velocity_threshold: 0.001   # holonomic: vy is real
     min_theta_velocity_threshold: 0.001
@@ -306,7 +307,7 @@
     min_velocity: [-0.10, -0.10, -0.8]
     max_accel: [1.0, 1.0, 2.0]
     max_decel: [-1.0, -1.0, -2.0]
-    odom_topic: /alfie/low/odom
+    odom_topic: /alfie/odom
     odom_duration: 0.1
     deadband_velocity: [0.0, 0.0, 0.0]
     velocity_timeout: 1.0

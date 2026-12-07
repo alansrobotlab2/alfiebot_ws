@@ -1,26 +1,34 @@
-# robot_localization EKF for Alfie's mecanum (holonomic) base.
+# robot_localization EKF for Alfie's mecanum (holonomic) base: bringup
+# `use_ekf:=true` (README "Odometry"). Owns odom -> base_footprint and
+# publishes the fused odometry on /alfie/odom (what Nav2 reads).
 #
-# Fuses wheel odometry velocities (/odom_cov, via odom_covariance_relay) with the
-# BNO085 gyro yaw-rate (/alfie/imu) to produce a smooth odom -> base_link transform.
+# Measured 2026-12-06 from the 11-12 demonstration bags (RobotLowState):
+#  - The BNO085 gyro z is the yaw rate (right sign, imu_link is base_link
+#    turned 180 deg about z), bias ~1e-5 rad/s and noise ~7e-4 rad/s at rest;
+#    its integral matches the chip's own fused quaternion within 1 %.
+#  - Real turns run ~1.95x the COMMANDED yaw rate (all 11 bags), so the
+#    mecanum yaw kinematics (or the encoder scale) are off. Whether the wheel
+#    odometry's yaw rate is off too needs one live spin: `ros2 run
+#    alfie_bringup odom_check spin`.
+# So yaw comes from the gyro: wheel vyaw is fused only at variance 0.25
+# (gyro 0.0004, i.e. >99.8 % gyro) so the wheels hold yaw if the IMU drops
+# out instead of the filter coasting on its last turn rate.
 #
 # Design choices for THIS robot:
 #  - two_d_mode: planar base; z/roll/pitch are pinned to 0.
-#  - Fuse odom TWIST (vx, vy, vyaw), not pose — the firmware pose drifts; let the
-#    filter integrate velocities. Mecanum is holonomic, so vy is real and fused.
-#  - Fuse only the IMU yaw RATE (gyro), NOT absolute yaw — the BNO085 yaw is
-#    magnetometer-referenced/absolute; feeding it here would fight odom continuity.
-#    (Absolute yaw belongs in a separate map-frame filter later, if ever.)
-#  - The IMU is torso/base-fixed (does not move with the head), so its yaw rate is a
-#    valid base-heading signal — provided the prismatic torso lift is held constant
-#    while driving.
-#
-# This node OWNS the odom -> base_link TF. Do not also run odom_tf_broadcaster.
-# Remap /tf and /tf_static to /alfie/tf(_static) in the launch to match this system.
+#  - Fuse odom TWIST (vx, vy, vyaw), not pose: the wheel pose integrates the
+#    wheel yaw. Mecanum is holonomic, so vy is real and fused.
+#  - Fuse only the IMU yaw RATE, NOT absolute yaw: the BNO085 rotation vector
+#    is magnetometer-referenced (motor currents bend it) and would fight odom
+#    continuity.
+#  - The IMU is rigid to the torso; the back lift is vertical, so it doesn't
+#    change the yaw rate.
 
-ekf_filter_node:
+/**/ekf_filter_node:
   ros__parameters:
     frequency: 30.0
     sensor_timeout: 0.2
+    print_diagnostics: true
     two_d_mode: true
     publish_tf: true
 
@@ -30,7 +38,7 @@ ekf_filter_node:
     world_frame: odom
 
     # --- Wheel odometry (velocities only) ---
-    odom0: /odom_cov
+    odom0: /alfie/low/odom_cov   # low/odom + covariances (odom_covariance_relay)
     # [ x,     y,     z,
     #   roll,  pitch, yaw,
     #   vx,    vy,    vz,
@@ -59,18 +67,18 @@ ekf_filter_node:
 
     # Modest process noise; tune on-hardware during the foundations gate.
     process_noise_covariance: [
-      0.05, 0,    0,    0,    0,    0,    0,    0,    0,    0,     0,     0,     0,    0,    0,
-      0,    0.05, 0,    0,    0,    0,    0,    0,    0,    0,     0,     0,     0,    0,    0,
-      0,    0,    0.06, 0,    0,    0,    0,    0,    0,    0,     0,     0,     0,    0,    0,
-      0,    0,    0,    0.03, 0,    0,    0,    0,    0,    0,     0,     0,     0,    0,    0,
-      0,    0,    0,    0,    0.03, 0,    0,    0,    0,    0,     0,     0,     0,    0,    0,
-      0,    0,    0,    0,    0,    0.06, 0,    0,    0,    0,     0,     0,     0,    0,    0,
-      0,    0,    0,    0,    0,    0,    0.025,0,    0,    0,     0,     0,     0,    0,    0,
-      0,    0,    0,    0,    0,    0,    0,    0.025,0,    0,     0,     0,     0,    0,    0,
-      0,    0,    0,    0,    0,    0,    0,    0,    0.04, 0,     0,     0,     0,    0,    0,
-      0,    0,    0,    0,    0,    0,    0,    0,    0,    0.01,  0,     0,     0,    0,    0,
-      0,    0,    0,    0,    0,    0,    0,    0,    0,    0,     0.01,  0,     0,    0,    0,
-      0,    0,    0,    0,    0,    0,    0,    0,    0,    0,     0,     0.02,  0,    0,    0,
-      0,    0,    0,    0,    0,    0,    0,    0,    0,    0,     0,     0,     0.01, 0,    0,
-      0,    0,    0,    0,    0,    0,    0,    0,    0,    0,     0,     0,     0,    0.01, 0,
-      0,    0,    0,    0,    0,    0,    0,    0,    0,    0,     0,     0,     0,    0,    0.015]
+      0.05, 0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,     0.0,     0.0,     0.0,    0.0,    0.0,
+      0.0,    0.05, 0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,     0.0,     0.0,     0.0,    0.0,    0.0,
+      0.0,    0.0,    0.06, 0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,     0.0,     0.0,     0.0,    0.0,    0.0,
+      0.0,    0.0,    0.0,    0.03, 0.0,    0.0,    0.0,    0.0,    0.0,    0.0,     0.0,     0.0,     0.0,    0.0,    0.0,
+      0.0,    0.0,    0.0,    0.0,    0.03, 0.0,    0.0,    0.0,    0.0,    0.0,     0.0,     0.0,     0.0,    0.0,    0.0,
+      0.0,    0.0,    0.0,    0.0,    0.0,    0.06, 0.0,    0.0,    0.0,    0.0,     0.0,     0.0,     0.0,    0.0,    0.0,
+      0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.025,0.0,    0.0,    0.0,     0.0,     0.0,     0.0,    0.0,    0.0,
+      0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.025,0.0,    0.0,     0.0,     0.0,     0.0,    0.0,    0.0,
+      0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.04, 0.0,     0.0,     0.0,     0.0,    0.0,    0.0,
+      0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.01,  0.0,     0.0,     0.0,    0.0,    0.0,
+      0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,     0.01,  0.0,     0.0,    0.0,    0.0,
+      0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,     0.0,     0.02,  0.0,    0.0,    0.0,
+      0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,     0.0,     0.0,     0.01, 0.0,    0.0,
+      0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,     0.0,     0.0,     0.0,    0.01, 0.0,
+      0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,     0.0,     0.0,     0.0,    0.0,    0.015]
