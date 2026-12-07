@@ -105,10 +105,10 @@ class Senses:
     ``notify(text)`` pushes a message (or only logs)."""
 
     def __init__(self, *, announce, idle, look, where, come, ask, notify, log,
-                 wave_action='come', clock=time.monotonic):
+                 wave_action='come', ack=None, clock=time.monotonic):
         self.announce, self.idle, self.look, self.where = announce, idle, look, where
         self.come, self.ask, self.notify, self.log = come, ask, notify, log
-        self.wave_action, self.clock = wave_action, clock
+        self.wave_action, self.ack, self.clock = wave_action, ack, clock
         self.events = deque(maxlen=50)       # (wall time, label, words, score)
         self.pending = []                    # (monotonic, text) to say when free
         self._waves = {}                     # track -> last handled
@@ -177,6 +177,8 @@ class Senses:
     def _wave(self, b):
         name = b.get('name') or ''
         self.log(f'wave from {name or "someone"} (track {b["track"]})')
+        if self.ack is not None:
+            self.ack()                       # seen: the eyes blink before he moves or speaks
         if self.wave_action == 'come':
             res = self.come({'name': name, 'bearing': b.get('bearing'), 'track': b['track']})
             if res and res.get('ok'):

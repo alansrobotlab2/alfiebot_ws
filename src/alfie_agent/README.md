@@ -88,7 +88,7 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 | out | `tts/stop` | `std_msgs/Empty` — stop and drop queued clauses |
 | out | `generating` | `std_msgs/Bool` |
 | out | `conversation/open` | `std_msgs/Bool` (latched, repeated every second) — speech is taken without the wake word; the ring shows it |
-| out | `wakeword/detection` | `std_msgs/String` — `closed` when a conversation ends on an end word or by leaving (red flash, eye blink) |
+| out | `wakeword/detection` | `std_msgs/String` — `closed` when a conversation ends on an end word or by leaving (red flash, eye blink); `listening` when one opens without the wake word: a wave, a greeting or announcement that leaves him listening, a question he asks, an attention or transcript wake (green flash, eye blink, as for the wake word) |
 | in | `low/headstate` | `alfie_msgs/HeadState` — head pose for `turn_head` / `gesture` |
 | in | `robotlowstate` | `alfie_msgs/RobotLowState` — servos and back, for `robot_status` |
 | in | `low/jetsonstate` | `alfie_msgs/JetsonState` — temperatures, power, wifi |
@@ -461,9 +461,10 @@ the models and limits):
   scream): announced at once, cutting off a reply in progress, and pushed to
   `notify_url`. Doorbell, knock, baby crying, phone: announced when idle (dropped
   after 30 s). Barking, a timer beep, running water: only noted.
-- **Waving** (raised hand held over 2 of 4 frames, while idle): with
-  `wave_action: come` Alfie drives to that person (`come_here`), else he turns
-  and says "Yes, Alan?" with the listening window open. 30 s cooldown per person.
+- **Waving** (raised hand held over 3 of 4 frames, while idle): the eyes blink
+  at once, then with `wave_action: come` Alfie drives to that person
+  (`come_here`), else he turns and says "Yes, Alan?" with the listening window
+  open. One answer per 20 s, and 30 s per person.
 - **Lying down** for 4 s: "Alan, are you OK?" (twice). "Fine / OK / yes" ends it
   for 10 min; "help / hurt / fell", a bare "no", or silence to both: "Alan may
   have fallen and needs help!" three times plus `notify_url`.

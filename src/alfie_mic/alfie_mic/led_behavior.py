@@ -4,8 +4,9 @@ led_behavior node — maps robot conversation state to the reSpeaker LED ring.
 Keeps respeaker_control a pure USB driver: this node only decides *what* the
 ring should show and publishes LedCommand; respeaker_control owns the USB writes.
 
-A wake/stop detection briefly flashes the whole ring (green for a wake word,
-red for "stop" and for a conversation the agent closed on an end word such as
+A wake/stop detection briefly flashes the whole ring (green for a wake word
+and for a conversation the agent opened another way: a wave, a greeting, a
+question of his own; red for "stop" and for a conversation the agent closed on an end word such as
 "thanks" or "goodbye"), overlaid on top of the current state.
 
 State priority (highest first):

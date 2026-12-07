@@ -122,6 +122,11 @@ OPEN_HEARTBEAT_S = 1.0
 # `wakeword/detection` key for a closed conversation (led_behavior: red flash;
 # idle_behavior: eye blink).
 CLOSED_DETECTION = 'closed'
+# ... and for a conversation opened without the wake word: a wave, a greeting
+# or announcement that leaves him listening, a question he asks, an attention
+# or transcript wake (led_behavior: green flash; idle_behavior: eye blink, the
+# same signs the wake word gets from wakeword_node).
+LISTENING_DETECTION = 'listening'
 
 
 class AgentNode(Node):
@@ -520,13 +525,25 @@ class AgentNode(Node):
 
     def on_wake(self, msg):
         phrase = (msg.data or '').strip().lower()
-        self._open_conversation(f"wake '{phrase}'")
+        # wakeword_node has already flashed the ring and blinked the eyes.
+        self._open_conversation(f"wake '{phrase}'", signal=False)
 
-    def _open_conversation(self, why):
+    def _signal_listening(self, why):
+        """Show that Alfie is listening now, as the wake word does: the ring
+        flashes green and the eyes blink (any thread)."""
+        d = String()
+        d.data = LISTENING_DETECTION
+        self.detection_pub.publish(d)
+        self.get_logger().info(f'Listening ({why}).')
+
+    def _open_conversation(self, why, signal=True):
         """Open (or extend) the listening window; a closed window starts a new
-        episode with the recent-memory window folded into its system prompt."""
+        episode with the recent-memory window folded into its system prompt.
+        ``signal``: show a newly opened window on the ring and the eyes."""
         now = time.monotonic()
         fresh = not self._window_open(now)
+        if fresh and signal:
+            self._signal_listening(why)
         self._listen_until = max(self._listen_until, now + self.followup_window_s)
         self._wake_time = now
         self._wake_fresh = fresh
@@ -1065,6 +1082,8 @@ class AgentNode(Node):
         now = time.monotonic()
         if not listen or now < self._quiet_until:
             return
+        if not self._window_open(now):
+            self._signal_listening('announcement')
         self._closed = False
         self._listen_until = max(self._listen_until, now + self.followup_window_s)
 
@@ -1381,7 +1400,8 @@ class AgentNode(Node):
         self.senses = senses_mod.Senses(
             announce=self._senses_say, idle=self._senses_idle, look=look, where=where,
             come=come, ask=self.body.ask_person, notify=self._notify,
-            log=lambda m: self.get_logger().info(m), wave_action=wave)
+            log=lambda m: self.get_logger().info(m), wave_action=wave,
+            ack=lambda: self._signal_listening('wave'))
         eyes.on_bodies = self.senses.on_bodies
         from alfie_msgs.msg import SoundEvent
         self.create_subscription(

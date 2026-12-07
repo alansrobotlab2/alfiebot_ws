@@ -311,7 +311,9 @@ class IdleBehaviorNode(Node):
         self.eye_ack_until = 0.0
         self.eye_ack_timer = None
         if self.eyes_enabled and self.eye_ack_sec > 0.0:
-            # wakeword/detection carries wake, cancel ("stop") and energy barge-in;
+            # wakeword/detection carries wake, cancel ("stop") and energy barge-in,
+            # and the agent's "closed" and "listening" (a conversation it opened
+            # without the wake word: a wave, a greeting, a question of its own);
             # barge_in[/soft] also catches interrupts raised by other nodes.
             self.create_subscription(
                 String, 'wakeword/detection', lambda _m: self._eye_ack(), 10)

@@ -9,6 +9,7 @@ from alfie_agent import senses as sn
 class World:
     def __init__(self, idle=True, answers=()):
         self.said, self.looks, self.came, self.pushed, self.asked = [], [], [], [], []
+        self.acks = []
         self._idle, self.answers = idle, list(answers)
         self.now = 0.0
         self.pose = (0.0, 0.0, 0.0)
@@ -23,6 +24,7 @@ class World:
             come=lambda c: (self.came.append(c), {'ok': True} if self.come_ok else {'error': 'x'})[1],
             ask=lambda q, s: (self.asked.append(q), self.answers.pop(0) if self.answers else '')[1],
             notify=self.pushed.append, log=lambda m: None, wave_action=wave_action,
+            ack=lambda: self.acks.append(self.now),
             clock=lambda: self.now)
 
 
@@ -78,6 +80,7 @@ def test_wave_comes_or_answers():
     s = w.make()
     s.on_bodies([{'track': 3, 'name': 'Alan', 'waving': True, 'bearing': 0.4}])
     assert w.came == [{'name': 'Alan', 'bearing': 0.4, 'track': 3}] and w.said == []
+    assert w.acks == [0.0]                           # acknowledged at once (eye blink)
     s.on_bodies([{'track': 3, 'name': 'Alan', 'waving': True, 'bearing': 0.4}])
     assert len(w.came) == 1                          # cooldown
     w.now = 5.0                                      # the same person under a new track id
@@ -92,7 +95,7 @@ def test_wave_comes_or_answers():
     assert w2.said == [('Yes?', True, False)] and w2.looks == [-0.2]
     w3 = World(idle=False)
     w3.make().on_bodies([{'track': 5, 'waving': True}])
-    assert w3.came == [] and w3.said == []
+    assert w3.came == [] and w3.said == [] and w3.acks == []
 
 
 @pytest.mark.parametrize('answers,alarm', [(["I'm fine, just stretching"], False),
