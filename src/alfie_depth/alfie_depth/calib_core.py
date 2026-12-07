@@ -325,8 +325,10 @@ class Coverage:
         self.near += dist < self.NEAR_M
         self.far += dist > self.FAR_M
 
-    def next_request(self):
-        """A spoken instruction for what is missing, or None when done."""
+    def goal(self):
+        """What is still missing, first things first, or None when done:
+        ('cell', (x, y)), ('tilt', side), ('near', None), ('far', None) or
+        ('any', None). calib_guide puts it into words."""
         cells = self.cells.min(axis=0)
         if (cells < self.CELL_MIN).any():
             # corners of the image last: they need the board close
@@ -334,19 +336,40 @@ class Coverage:
                             for x in range(self.GX) if cells[y, x] < self.CELL_MIN),
                            key=lambda c: (abs(c[1] - 2) + abs(c[2] - 1.5), c[0]))
             _, x, y = order[0]
-            col = ('far left', 'left', 'middle', 'right', 'far right')[x]
-            row = ('top', 'upper middle', 'lower middle', 'bottom')[y]
-            return f'Board to the {row}, {col}, of my view.'
+            return 'cell', (x, y)
         for side, count in self.tilt.items():
             if count < self.TILT_MIN:
-                return f'Tilt the board to face {side}.'
+                return 'tilt', side
         if self.near < self.DIST_MIN:
-            return 'Bring the board closer.'
+            return 'near', None
         if self.far < self.DIST_MIN:
-            return 'Move the board farther away.'
+            return 'far', None
         if len(self.views) < self.min_views:
-            return 'Keep going, any new position.'
+            return 'any', None
         return None
+
+    def remaining(self, goal):
+        """How much of ``goal`` is still missing (corner points for a cell,
+        views for the rest)."""
+        kind, key = goal
+        if kind == 'cell':
+            return max(0, self.CELL_MIN - int(self.cells.min(axis=0)[key[1], key[0]]))
+        if kind == 'tilt':
+            return max(0, self.TILT_MIN - int(self.tilt[key]))
+        if kind in ('near', 'far'):
+            return max(0, self.DIST_MIN - int(getattr(self, kind)))
+        return max(0, self.min_views - len(self.views))
+
+    def cell_of(self, x, y):
+        """Pixel bounds (x0, y0, x1, y1) of a coverage cell."""
+        w, h = self.size[0] / self.GX, self.size[1] / self.GY
+        return x * w, y * h, (x + 1) * w, (y + 1) * h
+
+    def hits(self, left, right, x, y):
+        """Corners of this board inside a cell, in the eye that has fewer."""
+        x0, y0, x1, y1 = self.cell_of(x, y)
+        return min(int(((p[:, 0] >= x0) & (p[:, 0] < x1) & (p[:, 1] >= y0) & (p[:, 1] < y1)).sum())
+                   for p in (left, right))
 
     def summary(self):
         done = int((self.cells.min(axis=0) >= self.CELL_MIN).sum())

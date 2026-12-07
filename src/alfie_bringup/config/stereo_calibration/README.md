@@ -26,8 +26,14 @@ Intrinsics/extrinsics for the ELP H120 `left_wide` / `right_wide` streams, as
      -p board_width_mm:=243.0 -p board_height_mm:=162.0 -p hold_head:=true
    ```
 
-   Alfie says where to put the board (from his point of view). Hold still; each
-   accepted view is counted aloud. The whole pattern must be visible to both eyes.
+   Alfie says where to put the board and how to get there from where it is
+   ("about 2 board widths up and to my left"; left and right are his). Hold
+   still; each accepted view is counted aloud, and one that did not count
+   towards the request is told why ("that was about 10 degrees, I need 20 or
+   more"). If nothing is being accepted he says the reason: the board is
+   leaving his view, tilted too far, moving, or a view he already has.
+   The order is: every part of his view, four tilts, close up, far back.
+   The whole pattern must be visible to both eyes.
    Live view: `/alfie/depth/stereo_calibrate/preview/compressed` in Foxglove.
    `~/undo` and `~/solve` (std_srvs/Trigger) drop the last view / solve early.
 4. It solves (about a minute), prints the checks and, if all pass, writes the YAMLs here (old

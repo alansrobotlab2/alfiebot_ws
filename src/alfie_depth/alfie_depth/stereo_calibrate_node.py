@@ -3,8 +3,12 @@
 Headless stereo calibration of the head cameras (bringup must be running).
 
 Hold the printed chessboard (config/stereo_calibration/chessboard_letter.pdf in
-alfie_bringup) in front of Alfie. He says where to move it; hold still and each
-accepted view is announced. When the view is covered it solves, prints the checks
+alfie_bringup) in front of Alfie. He says where to move it from where it is now
+("about 2 board widths up and to my left"; directions are his); hold still and
+each accepted view is counted aloud, with what it lacked if it did not count
+towards the request. When nothing is being accepted he says why (board leaving
+his view, tilted too far, moving, a view he already has) and what to change
+(calib_guide.py). When the view is covered it solves, prints the checks
 and, if they all pass, writes left_full.yaml / right_full.yaml (stream:=full, the
 800x582 eyes alfie_depth uses) or left.yaml / right.yaml (stream:=wide, 352x256).
 
@@ -50,12 +54,14 @@ from sensor_msgs.msg import CompressedImage
 from std_srvs.srv import Trigger
 
 from alfie_depth import calib_core as cc
+from alfie_depth.calib_guide import Guide
 from alfie_depth.urdf_geometry import stereo_baseline_m
-from alfie_msgs.msg import HeadCmd, ServoCmd, SpeechRequest
+from alfie_msgs.msg import HeadCmd, ServoCmd, Speaking, SpeechRequest
 
 PAIR_TOLERANCE_S = 0.010
 STILL_PX = 0.5              # default still_px: max corner motion between frames
-SAY_EVERY_S = 6.0
+QUIET_S = 3.5               # silence after he stops talking before the next prompt
+SAY_S_PER_CHAR = 0.07       # how long a sentence takes to say, when TTS does not report
 TALLY_EVERY_S = 3.0         # how often the rejection counts are logged
 CALIB_DIR = '~/alfiebot_ws/src/alfie_bringup/config/stereo_calibration'
 DATA_DIR = '~/alfiebot_ws/data/stereo_calibration'
@@ -147,12 +153,15 @@ class StereoCalibrateNode(Node):
         with open(os.path.join(self.session, 'board.json'), 'w') as f:
             json.dump({'pitch_x': self.pitch[0], 'pitch_y': self.pitch[1]}, f)
 
-        self.cov = None
+        self.cov = self.guide = None
         self.pairs = []             # (left pts, right pts)
         self.prev = None
         self.latest = {}
         self.busy = self.done = False
-        self.last_said = 0.0
+        self.talking = False        # TTS reports it is speaking
+        self.quiet_from = 0.0       # when the last thing said should be over
+        self.last_pair = time.monotonic()
+        self.greeted = False
         # Why frames are not accepted: the reason is logged when it changes,
         # and the counts every TALLY_EVERY_S (frames arrive too fast to log each).
         self.last_reason = None
@@ -160,6 +169,9 @@ class StereoCalibrateNode(Node):
         self.create_timer(TALLY_EVERY_S, self._log_tally)
         self.lock = threading.Lock()
         self.speech = self.create_publisher(SpeechRequest, '/alfie/speechrequest', 10)
+        self.create_subscription(
+            Speaking, '/alfie/speaking', self._on_speaking,
+            QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT))
         self.preview = self.create_publisher(CompressedImage, '~/preview/compressed',
                                              qos_profile_sensor_data)
         for side, topic in (('left', left), ('right', right)):
@@ -177,11 +189,21 @@ class StereoCalibrateNode(Node):
         self.get_logger().info(f'session {self.session}; pitch {self.pitch[0] * 1000:.3f} x '
                                f'{self.pitch[1] * 1000:.3f} mm; waiting for the board')
 
-    def say(self, text, force=False):
-        self.get_logger().info(text)
-        self.last_said = time.monotonic()
+    def say(self, text):
+        self.get_logger().info(f'SAY: {text}')
+        self.quiet_from = (max(self.quiet_from, time.monotonic())
+                           + SAY_S_PER_CHAR * len(text) + QUIET_S)
         if self.speak:
             self.speech.publish(SpeechRequest(text=text, volume=100))
+
+    def _on_speaking(self, msg):
+        if self.talking and not msg.is_speaking:
+            # TTS knows better than the estimate when he finished
+            self.quiet_from = time.monotonic() + QUIET_S
+        self.talking = bool(msg.is_speaking)
+
+    def _still_talking(self):
+        return self.talking or time.monotonic() < self.quiet_from - QUIET_S
 
     def _hold_head(self):
         if self.done:
@@ -203,6 +225,7 @@ class StereoCalibrateNode(Node):
                          f'(limit {PAIR_TOLERANCE_S * 1e3:.0f} ms)')
             return
         self.latest = {}
+        self.last_pair = time.monotonic()
         # Detect off the executor thread; frames arriving meanwhile are dropped.
         self.busy = True
         threading.Thread(target=self._process, args=(a, b), daemon=True).start()
@@ -224,11 +247,14 @@ class StereoCalibrateNode(Node):
                     return
                 if self.cov is None:
                     self.cov = cc.Coverage(grays[0].shape[::-1], *self.pitch, self.min_views)
+                    self.guide = Guide(self.cov)
                 if found:
+                    self.guide.seen(pts[0], pts[1], time.monotonic())
                     self._consider(grays, pts)
                 else:
                     self.prev = None
                     missing = [s for s, p in zip(('left', 'right'), pts) if p is None]
+                    self.guide.note('lost', missing=missing)
                     self._reject(f"board not found in {' and '.join(missing)} eye"
                                  f"{'s' if len(missing) == 2 else ''}",
                                  'the whole pattern and its white border must be visible, '
@@ -249,12 +275,14 @@ class StereoCalibrateNode(Node):
                     for n, o in zip(pts, prev))
         limit = self.still_px * cc.px_scale(self.cov.size)
         if moved > limit:
+            self.guide.note('moving', ratio=moved / limit)
             self._reject('board moving', f'a corner moved {moved:.2f} px since the last '
                          f'frame (limit {limit:.2f} px); {self.cov.describe(pts[0])}')
             return
         same = self.cov.similar(pts[0])
         if same is not None:
             i, shift, change, angle = same
+            self.guide.note('similar')
             self._reject('too close to an accepted view',
                          f'view {i + 1}: centre {shift:.0f} px away '
                          f'(need {25 * cc.px_scale(self.cov.size):.0f}), distance '
@@ -267,14 +295,17 @@ class StereoCalibrateNode(Node):
         self.pairs.append((pts[0], pts[1]))
         self.cov.add(*pts)
         self.last_reason = None
+        self.greeted = True
         self.get_logger().info(f'ACCEPTED view {n + 1}: {self.cov.describe(pts[0])}')
         self.get_logger().info(self.cov.summary())
-        request = self.cov.next_request()
-        if request is None or len(self.pairs) >= self.max_views:
+        # While he is still talking only the count is said, so prompts do not
+        # queue up behind each other; the request follows with the next prompt.
+        text = self.guide.accepted(pts[0], pts[1], brief=self._still_talking())
+        if text is None or len(self.pairs) >= self.max_views:
             self.done = True
             threading.Thread(target=self._solve_and_exit, daemon=True).start()
         else:
-            self.say(f'{n + 1}. {request}')
+            self.say(text)
 
     def _reject(self, reason, detail=''):
         """Count a frame that was not accepted; log the reason when it changes."""
@@ -294,13 +325,27 @@ class StereoCalibrateNode(Node):
                                    f'({len(self.pairs)} views so far):\n' + '\n'.join(lines))
 
     def _prompt(self):
-        if self.done or time.monotonic() - self.last_said < SAY_EVERY_S:
+        """After a silence: why nothing is being accepted, or the request again."""
+        now = time.monotonic()
+        if self.done or self.talking or now < self.quiet_from:
             return
-        if not self.latest and self.cov is None:
-            self.get_logger().warn('no camera pairs yet; is bringup running?',
-                                   throttle_duration_sec=5.0)
-        elif self.cov is not None:
-            self.say(self.cov.next_request() or 'Done.')
+        if self.cov is None:
+            if not self.latest:
+                self.get_logger().warn('no camera pairs yet; is bringup running?',
+                                       throttle_duration_sec=5.0)
+            return
+        if not self.greeted:
+            self.greeted = True
+            self.say('Calibration started. Hold the board still at each spot until I count it. '
+                     'Left and right are mine.')
+            return
+        if now - self.last_pair > 5.0:
+            self.say('I am not getting pictures from both eyes together. One moment.')
+            return
+        with self.lock:
+            text = self.guide.prompt(now)
+        if text:
+            self.say(text)
 
     def _solve(self):
         self.say(f'I have {len(self.pairs)} views. Solving now.')
@@ -347,6 +392,7 @@ class StereoCalibrateNode(Node):
             for p in self.pairs:
                 cov.add(*p)
             self.cov = cov
+            self.guide.reset(cov)
         res.success, res.message = True, f'{n} views left'
         return res
 
@@ -367,7 +413,7 @@ class StereoCalibrateNode(Node):
                 cv2.drawChessboardCorners(img, (cc.COLS, cc.ROWS), p.reshape(-1, 1, 2), True)
             out.append(img)
         img = cv2.resize(np.hstack(out), None, fx=2, fy=2)
-        cv2.putText(img, f'{len(self.pairs)} {self.cov.next_request() or "done"}', (8, 24),
+        cv2.putText(img, f'{len(self.pairs)} {self.guide.request()}', (8, 24),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
         msg = CompressedImage(format='jpeg')
         msg.header.stamp = self.get_clock().now().to_msg()

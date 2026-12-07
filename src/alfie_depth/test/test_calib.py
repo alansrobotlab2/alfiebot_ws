@@ -100,16 +100,17 @@ def test_yaml_loads_as_camera_info(views, tmp_path):
 
 def test_coverage_finishes_and_asks_for_what_is_missing(views):
     cov = cc.Coverage(sb.SIZE, sb.PITCH, sb.PITCH, min_views=10)
-    assert 'Board to the' in cov.next_request()
+    assert cov.goal() == ('cell', (2, 1))
     cov.add(views[0][0], views[1][0])
     assert not cov.is_new(views[0][0])
     cov.cells[:] = 99
-    assert 'Tilt' in cov.next_request()
+    assert cov.goal() == ('tilt', 'left') and cov.remaining(cov.goal()) == cov.TILT_MIN
     cov.tilt = dict.fromkeys(cov.tilt, 9)
+    assert cov.goal() == ('near', None)
     cov.near = cov.far = 9
-    assert 'Keep going' in cov.next_request()
+    assert cov.goal() == ('any', None) and cov.remaining(cov.goal()) == 9
     cov.views = cov.views * 10
-    assert cov.next_request() is None
+    assert cov.goal() is None
 
 
 def test_scale_yaml_round_trip_and_baseline():
