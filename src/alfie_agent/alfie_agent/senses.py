@@ -42,7 +42,8 @@ SAY = {
     'water_running': "I've heard water running for a while",
 }
 WHEN_FREE_STALE_S = 30.0
-WAVE_COOLDOWN_S = 30.0
+WAVE_COOLDOWN_S = 30.0       # the same track
+WAVE_ANY_COOLDOWN_S = 20.0   # anyone: track ids change, and one "Yes?" is enough
 LYING_CHECK_S = 4.0
 LYING_RECHECK_S = 600.0      # after "I'm fine", leave them be this long
 ANSWER_S = 10.0
@@ -111,6 +112,7 @@ class Senses:
         self.events = deque(maxlen=50)       # (wall time, label, words, score)
         self.pending = []                    # (monotonic, text) to say when free
         self._waves = {}                     # track -> last handled
+        self._last_wave = -math.inf          # any track
         self._lying = {}                     # track -> first seen lying (monotonic)
         self._checked = {}                   # track -> monotonic of last check
         self._checking = False
@@ -165,8 +167,8 @@ class Senses:
             else:
                 self._lying.pop(tr, None)
             if b.get('waving') and now - self._waves.get(tr, -math.inf) > WAVE_COOLDOWN_S \
-                    and self.idle():
-                self._waves[tr] = now
+                    and now - self._last_wave > WAVE_ANY_COOLDOWN_S and self.idle():
+                self._waves[tr] = self._last_wave = now
                 self._wave(b)
         for tr in list(self._lying):
             if tr not in live:

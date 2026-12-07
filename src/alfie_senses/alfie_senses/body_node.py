@@ -58,6 +58,12 @@ class BodyNode(Node):
         self.threshold = float(p('threshold', 0.15).value)
         self.min_box_px = float(p('min_box_px', 40.0).value)       # box height, full pixels
         self.max_people = int(p('max_people', 4).value)
+        # A box counts as a person once it has been matched this many frames
+        # (~1 s): one-off boxes on clutter never become a body anyone sees.
+        self.confirm = int(p('confirm_frames', 3).value)
+        # Gestures only on a box at least this tall (full pixels; a standing
+        # person within ~4.5 m): the pose of a small figure is guesswork.
+        self.gesture_min_px = float(p('gesture_min_box_px', 110.0).value)
         dino = p('reid_model', '~/alfiebot_ws/models/dinov2_vits14.onnx').value
         self.verbose = bool(p('verbose', False).value)
 
@@ -160,9 +166,20 @@ class BodyNode(Node):
         if img is not None:
             h, w = img.shape[:2]
             boxes = [b for b in boxes if (b[0][3] - b[0][1]) * h >= self.min_box_px]
-            boxes = sorted(boxes, key=lambda b: -b[1])[:self.max_people]
+            # Two spare candidates: some boxes turn out not to be people.
+            boxes = sorted(boxes, key=lambda b: -b[1])[:self.max_people + 2]
             kps = self._keypoints(img, [b for b, _ in boxes])
+            people = []
             for (box, score), kp in zip(boxes, kps):
+                if kp is not None:
+                    # The pose tells a person from clutter, and one person in
+                    # two boxes from two people.
+                    if not g.plausible(kp) or any(
+                            k is not None and g.same_person(kp, k, (b[3] - b[1]) * h)
+                            for b, _, k in people):
+                        continue
+                people.append((box, score, kp))
+            for box, score, kp in people[:self.max_people]:
                 emb = None
                 if self.reid is not None:
                     crop = square_crop(img, box)
@@ -177,6 +194,7 @@ class BodyNode(Node):
             ft, faces = self._faces
             if now - ft < 1.0:
                 self.tracker.name_from(faces)
+            seen = [t for t in seen if t.hits >= self.confirm]
             for t in seen:
                 self._measure(t, depth, img.shape[1::-1] if img is not None else None)
         if seen or self._had:
@@ -211,7 +229,8 @@ class BodyNode(Node):
             if kp is not None and size is not None:
                 hip_h = self._hip_height(kp, depth, size)
         raised = point = lie = False
-        if kp is not None and size is not None:
+        if (kp is not None and size is not None
+                and (t.box[3] - t.box[1]) * size[1] >= self.gesture_min_px):
             arm = g.pointing_arm(kp)
             point = arm is not None
             if point and depth is not None:

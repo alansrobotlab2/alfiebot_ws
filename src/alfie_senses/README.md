@@ -63,6 +63,8 @@ These live in alfie_agent, in `senses.py` and `errand.py`.
 
 - Depth comes from the stereo pair: about 0.3–8 m, and worst on plain walls. Pointing rays only count when they meet the floor within 6 m.
 - "Lying" means the torso is more than 55° from vertical and the hips are below 0.45 m, or the box is wider than it is tall. Someone on a sofa can trigger it. The recheck waits 10 minutes after "I'm fine".
+- A "person" box only becomes a body once ViTPose finds a person in it (9 of 17 confident points with a shoulder) and it has been matched for 3 frames; two boxes whose poses coincide are one person. Photos and screens showing people still pass.
+- A raised hand means the wrist a quarter of a torso above the shoulder for about 1.5 s, on a box at least 110 px tall (`gesture_min_box_px`, about 4.5 m for someone standing). The agent answers one wave per 20 s, whoever it is.
 - OWL-ViT confuses small things: a phone and a remote, keys and jewellery. The object store keeps the 4 newest spots of each kind.
 - The reSpeaker holds its last direction between sounds, so a sound only gets a bearing if the direction moved during it.
 - The smoke-alarm classes rarely fire on a real T3 pattern, so the tone detector carries it. Test with your own alarm (README "Testing").

@@ -9,8 +9,10 @@ smooths them over a track's recent frames, since body_node sees each person
   pointing  an arm held straight (elbow > 150 deg), out from the body (the
             wrist at least 0.7 torso lengths from the shoulder) and not hanging
             down (> 35 deg from straight down).
-  waving    a wrist above its shoulder (a raised or waving hand: at ~3 Hz the
-            side-to-side motion itself aliases, so a raised hand held ~1 s counts).
+  waving    a wrist clearly above its shoulder (by a quarter of the torso, or
+            0.4 shoulder widths when the hips are out of view), both seen with
+            confidence, in 3 of the last 4 frames (~1.5 s). At ~3 Hz the
+            side-to-side motion itself aliases, so a raised hand counts.
   lying     the torso (mid-shoulder to mid-hip) more than 55 deg from
             vertical, and either the box wider than tall or the hips under
             LYING_HIP_M above the floor when depth knows.
@@ -27,6 +29,14 @@ MIN_CONF = 0.3
 STRAIGHT_DEG = 150.0
 REACH = 0.7          # wrist-shoulder distance, in torso lengths
 DOWN_DEG = 35.0      # an arm within this of straight down is just hanging
+RAISED_CONF = 0.5    # shoulder and wrist, for a raised hand
+RAISED_TORSO = 0.25  # the wrist this far above the shoulder, in torso lengths
+RAISED_SHOULDERS = 0.4   # ... or in shoulder widths, with the hips out of view
+PERSON_CONF = 0.5    # a keypoint this confident is really there
+# A real person shows a shoulder and at least this many confident points
+# (measured live: 15 of 17 on a person, 7-8 on clutter).
+PERSON_POINTS = 9
+SAME_PERSON = 0.12   # two poses this close (of the box height) are one person
 LYING_DEG = 55.0
 LYING_HIP_M = 0.45
 
@@ -81,10 +91,36 @@ def pointing_arm(kp):
 
 
 def hand_raised(kp):
+    torso = torso_length(kp)
+    if torso:
+        margin = RAISED_TORSO * torso
+    elif _ok(kp, L_SHOULDER, R_SHOULDER):
+        margin = RAISED_SHOULDERS * float(np.linalg.norm(kp[L_SHOULDER, :2] - kp[R_SHOULDER, :2]))
+    else:
+        return False
     for s, _, w in ARMS:
-        if _ok(kp, s, w) and kp[w, 1] < kp[s, 1] - 0.1 * (torso_length(kp) or 50.0):
+        if (kp[s, 2] >= RAISED_CONF and kp[w, 2] >= RAISED_CONF
+                and kp[w, 1] < kp[s, 1] - max(margin, 4.0)):
             return True
     return False
+
+
+def plausible(kp):
+    """Is this pose a person? The detector's "a person" boxes at a low
+    threshold include furniture and clutter, where ViTPose finds no confident
+    points. A real one, from any side, shows a shoulder and several more."""
+    sure = kp[:, 2] >= PERSON_CONF
+    return bool(sure[[L_SHOULDER, R_SHOULDER]].any() and int(sure.sum()) >= PERSON_POINTS)
+
+
+def same_person(a, b, box_height):
+    """Two poses from overlapping boxes that put the same joints in the same
+    places are one person detected twice."""
+    both = (a[:, 2] >= PERSON_CONF) & (b[:, 2] >= PERSON_CONF)
+    if int(both.sum()) < 4:
+        return False
+    d = np.linalg.norm(a[both, :2] - b[both, :2], axis=1)
+    return float(d.mean()) < SAME_PERSON * box_height
 
 
 def lying(kp, box_wh=None, hip_height_m=None):
@@ -103,11 +139,13 @@ def lying(kp, box_wh=None, hip_height_m=None):
 
 
 class GestureState:
-    """Per-track smoothing: a gesture counts when seen in ``need`` of the last
-    ``window`` frames (lying: ``lying_need`` frames in a row)."""
+    """Per-track smoothing: pointing counts when seen in ``need`` of the last
+    ``window`` frames, a raised hand in ``raised_need`` of them (lying:
+    ``lying_need`` frames in a row)."""
 
-    def __init__(self, window=4, need=2, lying_need=3):
+    def __init__(self, window=4, need=2, lying_need=3, raised_need=3):
         self.window, self.need, self.lying_need = window, need, lying_need
+        self.raised_need = raised_need
         self.point = deque(maxlen=window)
         self.raised = deque(maxlen=window)
         self.lie = deque(maxlen=lying_need)
@@ -117,7 +155,7 @@ class GestureState:
         self.raised.append(bool(raised))
         self.lie.append(bool(lie))
         return (sum(self.point) >= self.need,
-                sum(self.raised) >= self.need,
+                sum(self.raised) >= self.raised_need,
                 len(self.lie) == self.lying_need and all(self.lie))
 
 

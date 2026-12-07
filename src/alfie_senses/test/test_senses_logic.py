@@ -39,10 +39,44 @@ def test_pointing_raised_and_lying():
 
 
 def test_gesture_state_needs_repeats():
-    st = g.GestureState(window=4, need=2, lying_need=3)
+    st = g.GestureState(window=4, need=2, lying_need=3, raised_need=3)
     assert st.update(True, False, True) == (False, False, False)
     assert st.update(True, True, True) == (True, False, False)
-    assert st.update(False, True, True) == (True, True, True)
+    assert st.update(False, True, True) == (True, False, True)
+    assert st.update(False, True, True) == (True, True, True)      # raised: 3 of 4
+
+
+def test_raised_hand_needs_a_clear_confident_lift():
+    chin = standing()
+    chin[g.R_ELBOW, :2], chin[g.R_WRIST, :2] = (160, 130), (185, 85)   # hand at the chin
+    assert not g.hand_raised(chin)                  # 15 px above the shoulder, 25 needed
+    unsure = standing('raise')
+    unsure[g.R_WRIST, 2] = 0.4
+    assert not g.hand_raised(unsure)
+    desk = standing('raise')                        # hips hidden: shoulder width is the scale
+    desk[[g.L_HIP, g.R_HIP], 2] = 0.1
+    assert g.hand_raised(desk)
+    desk[g.R_WRIST, 1] = 85                         # 15 px up, 24 needed
+    assert not g.hand_raised(desk)
+    desk[g.L_SHOULDER, 2] = 0.1                     # no scale at all
+    assert not g.hand_raised(desk)
+
+
+def test_clutter_and_double_boxes_are_not_people():
+    assert g.plausible(standing())
+    clutter = standing()
+    clutter[:, 2] = 0.25
+    clutter[:8, 2] = 0.6                            # some lucky points (8 of 17)
+    assert not g.plausible(clutter)
+    back = standing()                               # from behind: no face, still a person
+    back[:5, 2] = 0.1
+    assert g.plausible(back)
+    again = standing()
+    again[:, :2] += 6                               # same joints from a second box
+    assert g.same_person(standing(), again, box_height=200)
+    other = standing()
+    other[:, 0] += 60                               # someone standing beside them
+    assert not g.same_person(standing(), other, box_height=200)
 
 
 def test_ray_to_floor():

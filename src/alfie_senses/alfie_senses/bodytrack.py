@@ -39,6 +39,7 @@ class BodyTrack:
     score: float
     last_t: float
     first_t: float
+    hits: int = 0                 # frames matched; body_node publishes from 3 on
     name: str = ''
     embs: list = field(default_factory=list)
     keypoints: object = None
@@ -135,6 +136,7 @@ class BodyTracker:
     @staticmethod
     def _absorb(t, d, now):
         t.box, t.score, t.last_t, t.keypoints = d.box, d.score, now, d.keypoints
+        t.hits += 1
         if d.emb is not None:
             t.embs.append(np.asarray(d.emb, float))
             del t.embs[:-EMB_KEEP]

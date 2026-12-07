@@ -80,6 +80,12 @@ def test_wave_comes_or_answers():
     assert w.came == [{'name': 'Alan', 'bearing': 0.4, 'track': 3}] and w.said == []
     s.on_bodies([{'track': 3, 'name': 'Alan', 'waving': True, 'bearing': 0.4}])
     assert len(w.came) == 1                          # cooldown
+    w.now = 5.0                                      # the same person under a new track id
+    s.on_bodies([{'track': 9, 'name': '', 'waving': True, 'bearing': 0.4}])
+    assert len(w.came) == 1
+    w.now = 26.0
+    s.on_bodies([{'track': 9, 'name': '', 'waving': True, 'bearing': 0.4}])
+    assert len(w.came) == 2
     w2 = World()
     s2 = w2.make(come_ok=False)
     s2.on_bodies([{'track': 4, 'name': '', 'waving': True, 'bearing': -0.2}])
