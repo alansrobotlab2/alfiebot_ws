@@ -47,7 +47,7 @@ def _tf_matrix(tf):
 
 
 class Guard(Node):
-    def __init__(self):
+    def __init__(self, buffer=None):
         super().__init__('guard')
         p = self.declare_parameter
         self.map_name = p('map', 'home').value
@@ -58,8 +58,13 @@ class Guard(Node):
         self.memory_s = float(p('drop_memory_s', 10.0).value)
         rate = float(p('drop_rate_hz', 5.0).value)
 
-        self.buffer = Buffer(cache_time=Duration(seconds=10.0))
-        self.listener = TransformListener(self.buffer, self)
+        # nav_helpers passes one TF buffer for all three nodes: in Python each
+        # listener costs ~10 % of a core deserializing /alfie/tf.
+        if buffer is None:
+            self.buffer = Buffer(cache_time=Duration(seconds=10.0))
+            self.listener = TransformListener(self.buffer, self)
+        else:
+            self.buffer, self.listener = buffer, None
         self._lock = threading.Lock()
 
         # --- keepout ---

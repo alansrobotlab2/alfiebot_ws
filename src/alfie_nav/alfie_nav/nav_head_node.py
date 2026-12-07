@@ -55,7 +55,7 @@ def path_bearing(points, x, y, yaw, lookahead):
 
 
 class NavHead(Node):
-    def __init__(self):
+    def __init__(self, buffer=None):
         super().__init__('nav_head')
         p = self.declare_parameter
         self.look_down = float(p('look_down_rad', 0.4).value)
@@ -66,8 +66,13 @@ class NavHead(Node):
         self.base = p('base_frame', 'base_footprint').value
         rate = float(p('rate_hz', 20.0).value)
 
-        self.buffer = Buffer()
-        self.listener = TransformListener(self.buffer, self)
+        # nav_helpers passes one TF buffer for all three nodes: in Python each
+        # listener costs ~10 % of a core deserializing /alfie/tf.
+        if buffer is None:
+            self.buffer = Buffer()
+            self.listener = TransformListener(self.buffer, self)
+        else:
+            self.buffer, self.listener = buffer, None
         self.goals = {}             # action name -> any goal active
         self.path = None            # (frame, [(x, y)])
         self.yaw_cmd = 0.0

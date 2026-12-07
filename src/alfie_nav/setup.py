@@ -25,6 +25,7 @@ setup(
         'view_frame = alfie_nav.view_frame_node:main',
         'nav_head = alfie_nav.nav_head_node:main',
         'explore = alfie_nav.explore_node:main',
-            'guard = alfie_nav.guard_node:main',
+        'guard = alfie_nav.guard_node:main',
+        'nav_helpers = alfie_nav.nav_helpers:main',
     ]},
 )

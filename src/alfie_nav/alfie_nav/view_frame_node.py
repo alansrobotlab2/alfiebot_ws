@@ -43,15 +43,20 @@ def view_yaw(q, last_yaw):
 
 
 class ViewFrame(Node):
-    def __init__(self):
+    def __init__(self, buffer=None):
         super().__init__('view_frame')
         self.base = self.declare_parameter('base_frame', 'base_footprint').value
         self.camera = self.declare_parameter('camera_frame', 'left_camera_optical_frame').value
         self.child = self.declare_parameter('view_frame', 'view_footprint').value
         rate = float(self.declare_parameter('rate_hz', 30.0).value)
 
-        self.buffer = Buffer()
-        self.listener = TransformListener(self.buffer, self)
+        # nav_helpers passes one TF buffer for all three nodes: in Python each
+        # listener costs ~10 % of a core deserializing /alfie/tf.
+        if buffer is None:
+            self.buffer = Buffer()
+            self.listener = TransformListener(self.buffer, self)
+        else:
+            self.buffer, self.listener = buffer, None
         self.broadcaster = TransformBroadcaster(self)
         self.yaw = 0.0
         self.last_stamp = None

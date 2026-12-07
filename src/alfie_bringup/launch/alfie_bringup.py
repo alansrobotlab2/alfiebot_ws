@@ -122,12 +122,13 @@ def generate_launch_description():
             description='Body pose, sound events and object memory (alfie_senses '
                         'senses_node; needs `ros2 run alfie_senses fetch_models` once)'),
         # Mapping/localization + Nav2 (alfie_nav), in LOCALIZATION mode on
-        # ~/alfie_maps/<nav_map>.db: never changes the map; starts nothing if the
-        # map does not exist yet. Needs launch_depth. Off until the first map is
-        # built and Nav2 has been tested on the floor; build maps by hand:
+        # ~/alfie_maps/<nav_map>.db: never changes the map, and starts nothing
+        # (one log line) while the map does not exist, so it comes up by itself
+        # once the first map is built. Needs launch_depth. Build or extend a
+        # map with this off (launch_nav:=false), by hand:
         #   ros2 launch alfie_nav nav.launch.py map:=home use_nav2:=false
         DeclareLaunchArgument(
-            'launch_nav', default_value='false',
+            'launch_nav', default_value='true',
             description='Start RTAB-Map localization + Nav2 (alfie_nav)'),
         DeclareLaunchArgument(
             'nav_map', default_value='home',

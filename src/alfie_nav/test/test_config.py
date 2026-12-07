@@ -20,9 +20,16 @@ def _launch():
     return mod
 
 
+def _servers():
+    """(name, remaps) of every Nav2 server: the composed ones and the controller."""
+    mod = _launch()
+    _, _, name, remaps = mod.CONTROLLER
+    return [(name, remaps)] + [(n, r) for _, n, r in mod.NAV2_NODES]
+
+
 def test_every_nav2_node_has_parameters():
     nav2 = _yaml('nav2.yaml')
-    for _, _, name, _ in _launch().NAV2_NODES:
+    for name, _ in _servers():
         assert f'/alfie/nav/{name}' in nav2, name
 
 
@@ -62,7 +69,7 @@ def test_rtabmap_params_are_strings():
 
 
 def test_velocity_goes_to_the_mux():
-    remaps = {name: dict(r) for _, _, name, r in _launch().NAV2_NODES}
+    remaps = {name: dict(r) for name, r in _servers()}
     # The smoothed velocity goes through the guard (drop-offs), which publishes
     # to the mux; the guard is not one of the lifecycle-managed servers.
     assert 'cmd_vel_smoothed' not in remaps['velocity_smoother']

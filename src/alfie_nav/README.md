@@ -28,6 +28,22 @@ Maps are stored as RTAB-Map databases in `~/alfie_maps/<map>.db`. Each database 
 
 - **`mapping`** (the default) adds to the database and localizes in what is already there. A restart in a known room re-localizes as soon as a view matches.
 - **`localization`** never changes the database. Use it once a map is good.
+
+The bringup starts this in `localization` mode by default (`launch_nav:=true`,
+map `nav_map`, default `home`). Without `~/alfie_maps/<map>.db` it logs one line
+and starts nothing, so it comes up by itself once the first map exists. To
+build or extend a map, run the bringup with `launch_nav:=false` and start the
+mapping launch by hand.
+
+**Processes.** Nav2's servers share one `component_container_isolated`
+(`nav2_container`), except `controller_server`: loaded into the shared
+container, MPPI segfaults while it creates its critics, so it runs alone.
+`guard`, `nav_head` and `view_frame` share one Python process (`nav_helpers`)
+with one TF buffer; with `use_nav2:=false` only `view_frame` runs. Measured
+idle on the Orin, that's 0.81 GB and ~1 core over 5 processes, down from
+1.24 GB and ~1.35 cores over 13. Respawn now works per process: a crash in the
+container restarts all the servers inside it, and its lifecycle manager brings
+them back up.
 - **`fresh:=true`** deletes the map first.
 
 ## Building a map
