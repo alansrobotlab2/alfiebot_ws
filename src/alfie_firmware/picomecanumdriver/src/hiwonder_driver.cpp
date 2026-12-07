@@ -102,10 +102,10 @@ void Hiwonder::setSpeeds(const int8_t speed_pulses[4]) {
     writeRegister(HIWONDER_REG_FIXED_SPEED, (const uint8_t *)out, 4);
 }
 
-void Hiwonder::readEncoders(int32_t counts[4]) {
+bool Hiwonder::readEncoders(int32_t counts[4]) {
     uint8_t buf[16];
     if (!readRegister(HIWONDER_REG_ENCODER_TOTAL, buf, 16)) {
-        return; // leave previous values on failure
+        return false; // counts untouched
     }
     for (uint8_t logical = 0; logical < 4; logical++) {
         uint8_t ch = MOTOR_CHANNEL_MAP[logical];
@@ -116,6 +116,7 @@ void Hiwonder::readEncoders(int32_t counts[4]) {
                                 ((uint32_t)p[3] << 24));
         counts[logical] = raw * MOTOR_DIR_SIGN[logical];
     }
+    return true;
 }
 
 void Hiwonder::stop(void) {

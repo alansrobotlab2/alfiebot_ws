@@ -6,16 +6,29 @@
  * board runs its own per-channel closed-loop velocity PID, so this module only
  * converts body/wheel velocities to the controller's speed units (pulses per
  * 10 ms), pushes them over I2C, reads back accumulated encoder counts, and
- * integrates odometry. No GPIO PWM or encoder interrupts are used.
+ * keeps the odometry (wheel_odometry.h: pose straight from the counts,
+ * velocity over a short window). No GPIO PWM or encoder interrupts are used.
  *
  * @author Alfie Bot Project
  */
 
 #include "motor_control.h"
 #include "driverboard.h"
+#include "wheel_odometry.h"
 
 // Wheel contact circumference in meters (distance travelled per wheel revolution)
 static const float WHEEL_CIRCUMFERENCE_M = PI * (WHEEL_DIAMETER_MM / 1000.0f);
+
+// Odometry from the accumulated counts, at the calibrated distance per count
+// (config.h ODOM_DISTANCE_SCALE; the command path does not use that scale).
+static WheelOdometry wheel_odom(
+    WHEEL_CIRCUMFERENCE_M / COUNTS_PER_WHEEL_REV * ODOM_DISTANCE_SCALE,
+    (ROBOT_CENTER_TO_WHEEL_X + ROBOT_CENTER_TO_WHEEL_Y) / 1000.0f,
+    ODOM_MAX_COUNTS_PER_S);
+
+// Set by readEncoders() when it got a fresh reading for updateOdometry().
+static bool counts_fresh = false;
+static uint32_t counts_us = 0;
 
 // =============================================================================
 // DRIVERBOARD CLASS IMPLEMENTATION
@@ -148,14 +161,18 @@ void DriverBoard::updateMotorControl(void) {
  * Updates each wheel's velocity/acceleration from the accumulated count deltas.
  */
 void DriverBoard::readEncoders(void) {
-    static uint32_t last_encoder_time = 0;
+    static uint32_t last_us = 0;
     static int32_t last_counts[4] = {0, 0, 0, 0};
     static bool initialized = false;
 
     int32_t counts[4];
-    hw.readEncoders(counts);
-
-    uint32_t current_time = millis();
+    counts_fresh = false;
+    if (!hw.readEncoders(counts)) {
+        return;     // I2C read failed: keep the last values, try again next tick
+    }
+    uint32_t now_us = micros();
+    counts_fresh = true;
+    counts_us = now_us;
 
     // First pass just captures a baseline so the first delta isn't a huge jump
     if (!initialized) {
@@ -163,18 +180,21 @@ void DriverBoard::readEncoders(void) {
             last_counts[i] = counts[i];
             motors[i].encoder_count = counts[i];
         }
-        last_encoder_time = current_time;
+        last_us = now_us;
         initialized = true;
         return;
     }
 
-    float dt = (current_time - last_encoder_time) / 1000.0f; // seconds
+    // Per-wheel speed for diagnostics only (is_moving); the odometry does not
+    // use it. In the command path's units, i.e. without ODOM_DISTANCE_SCALE,
+    // so it compares with target_velocity.
+    float dt = (float)(now_us - last_us) * 1e-6f; // seconds
     if (dt <= 0.0f) {
         return;
     }
 
     for (int i = 0; i < 4; i++) {
-        int32_t count_diff = counts[i] - last_counts[i];
+        int32_t count_diff = (int32_t)((uint32_t)counts[i] - (uint32_t)last_counts[i]);
         last_counts[i] = counts[i];
 
         float previous_velocity = motors[i].current_velocity;
@@ -190,49 +210,42 @@ void DriverBoard::readEncoders(void) {
         motors[i].encoder_count = counts[i];
     }
 
-    last_encoder_time = current_time;
+    last_us = now_us;
 }
 
 /**
- * @brief Calculate odometry from wheel velocities
- * Updates robot position and velocity estimates via forward kinematics + Euler integration.
+ * @brief Update the odometry from the encoder counts read this tick
+ *
+ * The pose is accumulated from the counts themselves (every count is a fixed
+ * distance), and the velocity is the distance over the last ~65 ms divided by
+ * the microseconds it took (wheel_odometry.h). Both are real distances: the
+ * calibrated ODOM_DISTANCE_SCALE is applied. Nothing happens on a tick whose
+ * I2C read failed, so the published state simply holds.
  */
 void DriverBoard::updateOdometry(void) {
-    // Get wheel velocities
-    float wheel_velocities[4] = {
-        motors[0].current_velocity, // FL
-        motors[1].current_velocity, // FR
-        motors[2].current_velocity, // RL
-        motors[3].current_velocity  // RR
-    };
-
-    // Forward kinematics -> body velocities
-    float linear_x, linear_y, angular_z;
-    mecanumDriveOdometry(wheel_velocities, &linear_x, &linear_y, &angular_z);
-
-    static uint32_t last_odom_time = 0;
-    uint32_t current_time = millis();
-    float dt = (current_time - last_odom_time) / 1000.0f;
-
-    if (dt >= (CONTROL_LOOP_PERIOD_MS / 1000.0f)) {
-        // Update velocities
-        odometry.linear_velocity_x = linear_x;
-        odometry.linear_velocity_y = linear_y;
-        odometry.angular_velocity = angular_z;
-
-        // Integrate to get pose (simple Euler integration in the world frame)
-        float cos_theta = cos(odometry.orientation);
-        float sin_theta = sin(odometry.orientation);
-
-        odometry.position_x += dt * (linear_x * cos_theta - linear_y * sin_theta);
-        odometry.position_y += dt * (linear_x * sin_theta + linear_y * cos_theta);
-        odometry.orientation += dt * angular_z;
-
-        odometry.timestamp = current_time;
-        new_odometry_data = true;
-
-        last_odom_time = current_time;
+    if (!counts_fresh) {
+        return;
     }
+    counts_fresh = false;
+
+    int32_t counts[4] = {
+        motors[0].encoder_count, // FL
+        motors[1].encoder_count, // FR
+        motors[2].encoder_count, // RL
+        motors[3].encoder_count  // RR
+    };
+    if (!wheel_odom.update(counts, counts_us)) {
+        return;     // implausible reading (corrupt read or controller restart)
+    }
+
+    odometry.linear_velocity_x = wheel_odom.vx;
+    odometry.linear_velocity_y = wheel_odom.vy;
+    odometry.angular_velocity = wheel_odom.wz;
+    odometry.position_x = (float)wheel_odom.x;
+    odometry.position_y = (float)wheel_odom.y;
+    odometry.orientation = (float)wheel_odom.yaw;
+    odometry.timestamp = millis();
+    new_odometry_data = true;
 }
 
 /**
@@ -279,7 +292,9 @@ void DriverBoard::emergencyStop(void) {
  */
 void DriverBoard::resetEncoders(void) {
     int32_t counts[4];
-    hw.readEncoders(counts);
+    if (!hw.readEncoders(counts)) {
+        return;     // controller not answering yet; the first good read sets the baseline
+    }
     for (int i = 0; i < 4; i++) {
         motors[i].encoder_count = counts[i];
     }

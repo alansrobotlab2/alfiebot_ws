@@ -134,6 +134,30 @@
 #define ENCODER_COUNTS_PER_REV  (ENCODER_PPR * 4)  ///< Quadrature encoding (4x) per motor rev
 #define COUNTS_PER_WHEEL_REV    ((float)ENCODER_COUNTS_PER_REV * GEAR_RATIO)  ///< Counts per wheel revolution (CALIBRATE)
 
+/**
+ * @brief Odometry distance scale (calibrated on the robot, 2026-12-06)
+ *
+ * The base moves 1.95x further per encoder count than WHEEL_DIAMETER_MM and
+ * COUNTS_PER_WHEEL_REV say. Measured with alfie_bringup's odom_check, as real
+ * motion against the closed-loop speed target the controller was given:
+ *   forward 0.910 m by tape  -> 1.947      back 0.785 m by tape -> 1.955
+ *   360 deg turns by the gyro (ending on a floor mark) -> 1.954 CCW, 1.938 CW
+ * The turns agreeing with the straight runs also says the rotation lever arm
+ * (wheelbase/2 + track/2) is right; it is the count-to-distance scale that is
+ * off (the real gearbox or encoder is not 169:1 x 44).
+ *
+ * ONLY THE ODOMETRY uses this. The command path keeps the uncorrected
+ * constants on purpose: a commanded 0.1 m/s is a real ~0.2 m/s, and the GR00T
+ * demonstrations and teleoperation were recorded that way. Correcting commands
+ * here would halve what the trained policy does. Nav2's commands are scaled
+ * in ROS instead (alfie_nav guard, cmd_scale_*).
+ */
+#define ODOM_DISTANCE_SCALE     1.95f
+
+/// A wheel cannot count faster than the controller's speed limit allows
+/// (HIWONDER_MAX_SPEED pulses per window); 3x that is taken as a corrupt read.
+#define ODOM_MAX_COUNTS_PER_S   (3.0f * HIWONDER_MAX_SPEED * 1000.0f / HIWONDER_CONTROL_PERIOD_MS)
+
 
 
 // =============================================================================
