@@ -17,15 +17,10 @@ firmware's +x is the robot's forward, which is ``base_footprint`` in the URDF
 (``base_link`` is the CAD frame, turned +90 deg). Left as ``base_link`` the EKF
 would rotate the velocities a quarter turn: driving forward would read as strafing.
 
-The twist yaw-rate variance is large (0.25) on purpose: the gyro owns yaw (the
-base turns ~2x the commanded rate, see config/ekf.yaml); the wheels only hold
-it if the IMU drops out. ``twist_scale`` (vx, vy, yaw rate) multiplies the
-wheel twist before the EKF sees it: the residual that odom_check found on the
-drive board's count-based firmware (2026-12-06, ODOM_DISTANCE_SCALE 1.95):
-straight runs read 6 % long (tape 0.520 and 0.525 m against 0.557 and 0.554 m),
-turns 2.5 % long (against the gyro, both directions). Strafing was not
-measured and takes the forward figure. Fold these into the firmware's
-constants if it is flashed again, and set this back to 1.0.
+The twist yaw-rate variance is large (0.25) on purpose: the gyro owns yaw
+(config/ekf.yaml); the wheels only hold it if the IMU drops out. The twist
+itself passes unchanged: the drive board reports real distances, and its scale
+is calibrated in its firmware (picomecanumdriver config.h), not here.
 """
 
 import rclpy
@@ -48,10 +43,6 @@ class OdomCovarianceRelay(Node):
         # Diagonal covariances for [vx, vy, vz, vroll, vpitch, vyaw].
         self.declare_parameter('twist_covariance_diagonal',
                                [0.001, 0.001, 1e6, 1e6, 1e6, 0.25])
-        self.declare_parameter('twist_scale', [0.94, 0.94, 0.975])
-        scale = list(
-            self.get_parameter('twist_scale').get_parameter_value().double_array_value)
-        self._scale = scale if len(scale) == 3 else [1.0, 1.0, 1.0]
 
         in_topic = self.get_parameter('in_topic').get_parameter_value().string_value
         out_topic = self.get_parameter('out_topic').get_parameter_value().string_value
@@ -88,9 +79,6 @@ class OdomCovarianceRelay(Node):
     def _on_odom(self, msg: Odometry):
         msg.pose.covariance = list(self._pose_cov)
         msg.twist.covariance = list(self._twist_cov)
-        msg.twist.twist.linear.x *= self._scale[0]
-        msg.twist.twist.linear.y *= self._scale[1]
-        msg.twist.twist.angular.z *= self._scale[2]
         if self.child_frame:
             msg.child_frame_id = self.child_frame
         self.pub.publish(msg)

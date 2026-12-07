@@ -17,8 +17,6 @@ guard: keeps Nav2 out of no-go zones and away from drop-offs.
     translation toward a drop seen in the last ``drop_memory_s`` within 0.8 m
     is zeroed, turning in place still passes. If this node dies, Nav2 cannot
     drive: it fails safe.
-    The gate also corrects the scale of Nav2's commands (``cmd_scale_angular``,
-    ``cmd_scale_linear``): the base moves further than it is told.
 """
 import threading
 import time
@@ -59,13 +57,6 @@ class Guard(Node):
         self.stride = int(p('depth_stride', 4).value)
         self.memory_s = float(p('drop_memory_s', 10.0).value)
         rate = float(p('drop_rate_hz', 5.0).value)
-        # The base moves 1.98x what it is told (odom_check, 2026-12-06: turns
-        # 1.98 by the gyro, which the tape mark confirmed; 1.97 forward and 1.98
-        # back by tape). GR00T and teleoperation were recorded at that scale, so
-        # the firmware stays as it is and only Nav2's commands are corrected,
-        # here. Strafing was not measured; it gets the linear factor.
-        self.scale_lin = float(p('cmd_scale_linear', 0.505).value)
-        self.scale_ang = float(p('cmd_scale_angular', 0.505).value)
 
         # nav_helpers passes one TF buffer for all three nodes: in Python each
         # listener costs ~10 % of a core deserializing /alfie/tf.
@@ -227,8 +218,7 @@ class Guard(Node):
             (self.get_logger().warn if blocked else self.get_logger().info)(
                 'drop-off ahead: holding Nav2 back' if blocked else 'way clear again')
         out = Twist()
-        out.linear.x, out.linear.y = float(vx) * self.scale_lin, float(vy) * self.scale_lin
-        out.angular.z = float(wz) * self.scale_ang
+        out.linear.x, out.linear.y, out.angular.z = float(vx), float(vy), float(wz)
         self.cmd_pub.publish(out)
 
 

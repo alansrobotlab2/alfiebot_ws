@@ -38,35 +38,38 @@ which Nav2 reads (RTAB-Map takes the TF):
   `base_footprint` (the firmware's +x is forward; the URDF's `base_link` is
   turned 90 degrees), giving `low/odom_cov`.
 
-Yaw comes from the gyro. The demonstration bags show real turns at about 1.95x
-the commanded rate, and the gyro's integral matches the BNO085's own
-quaternion to within 1 %. The wheels' yaw rate is weighted at under 0.2 %, so
-it only holds yaw while the IMU is missing.
+Yaw comes from the gyro: its integral matches the BNO085's own quaternion to
+within 1 %, and a 360 degree turn by it ends on a floor mark. The wheels' yaw
+rate is weighted at under 0.2 %, so it only holds yaw while the IMU is missing.
 
-Measured on the robot (2026-12-06). `odom_check spin`, 360 degrees each way,
-ending on the tape mark: the gyro is right, real turns are 1.98x the command,
-and the wheel odometry reports 60 % of a real turn. `odom_check drive` over
-0.5 m with a tape: real distance is 1.97x (forward) and 1.98x (back) the
-command, and 1.65x and 1.50x the wheel odometry.
+Commands (`low/mecanumdrive`) and odometry (`low/odom`) are real metres and
+radians, and nothing in ROS rescales either. The scale is calibrated in the
+drive board's firmware (picomecanumdriver `config.h`: wheel diameter, rotation
+lever arm, the controller's speed gain) with `odom_check`:
 
-So the base moves 1.98x what it is told, in every direction measured. The
-firmware is left as it is, because GR00T and teleoperation were recorded at
-that scale (their base velocities are commands: the real speed is double).
-Instead:
+    ros2 run alfie_bringup odom_check spin      # wheels against the gyro
+    ros2 run alfie_bringup odom_check drive     # wheels against a tape
+    ros2 run alfie_bringup odom_check steady    # settled speed against the command
 
-- the nav guard multiplies Nav2's commands by 0.505 (`cmd_scale_linear`,
-  `cmd_scale_angular`), so Nav2's speeds are real speeds;
-- the drive board's firmware reports odometry in real distances
-  (`ODOM_DISTANCE_SCALE` 1.95 in picomecanumdriver's `config.h`, applied to
-  the odometry only). The relay's `twist_scale` (0.94, 0.94, 0.975) trims the
-  residual measured afterwards, without flashing again.
+Every ratio they print should be near 1.00, and each says which constant to
+change when it is not. As calibrated 2026-12-06: wheel odometry against the
+gyro 1.006 (360 degrees each way), against a tape 0.991 and 1.015 (0.55 m
+each way), and settled speed against the command 0.99 to 1.03 between 0.1
+and 0.3 m/s and 1.00 to 1.01 at 0.3 and 0.6 rad/s. The board's speed targets
+are whole encoder counts per 10 ms, which is steps of 6.6 mm/s per wheel:
+that is the 3 % at 0.1 m/s, and it is a larger share of slower commands.
 
-That firmware also replaced how the odometry is computed: the old one read
-8 % to 26 % fast, differently on every run. With the new one the two turn
-directions agree to 0.5 % (wheel/gyro 1.022 and 1.027) and the two straight
-legs to 1.5 % (real/wheel 0.934 and 0.948 over 0.5 m). The trim applies on
-the EKF path only: with `use_ekf:=false` the board's own pose is used, which
-reads 6 % long. Strafing has not been measured.
+Before 2026-12-06 the firmware had the wrong gearing (169:1 for a 90:1
+gearbox): the base moved 1.98x what it was told, in every direction measured,
+and its odometry reported 60 % of a real turn and 61 % to 67 % of a real
+distance, reading 8 % to 26 % fast besides, differently on every run. Anything
+recorded before that date (the GR00T demonstrations, bags) has base velocity
+commands at 1/1.98 of the real motion. Speed settings tuned on the old
+firmware were doubled so the motion stays the same: the command mux's base
+limits, VR teleop's and the joystick's stick scaling, the GR00T client's base
+limits. Nav2's limits were already real.
+
+Strafing has not been measured against a tape.
 
 `ros2 run alfie_bringup odom_check spin` measures the real turn (by the
 gyro) against the wheel odometry and the command. `odom_check drive` drives
