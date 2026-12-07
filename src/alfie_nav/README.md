@@ -108,6 +108,12 @@ person or dog was last seen. The agent fills them in: teaching a room
 "Errands") then drive there: "go to the kitchen", "go tell Dani dinner is
 ready", "go see if Gracie is in the kitchen".
 
+Things (keys, phone, remote, ...) are kept the same way in
+`~/alfie_maps/<map>.objects.json` (`alfie_nav/objects.py`): up to 4 recent
+spots per kind with height and nearest place, written by alfie_senses'
+objects_node and read by the agent's `where_is` and `find_object`. Spoken
+names map onto the stored ones ("car keys" -> keys, "the tv remote" -> remote).
+
 ## Visualizing (Foxglove)
 
 | What | Topic | Frame |

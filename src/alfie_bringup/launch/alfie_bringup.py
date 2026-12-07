@@ -112,6 +112,10 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'launch_depth', default_value='true',
             description='Start stereo depth + nvblox (alfie_depth, supervised)'),
+        DeclareLaunchArgument(
+            'launch_senses', default_value='true',
+            description='Body pose, sound events and object memory (alfie_senses '
+                        'senses_node; needs `ros2 run alfie_senses fetch_models` once)'),
         # Mapping/localization + Nav2 (alfie_nav), in LOCALIZATION mode on
         # ~/alfie_maps/<nav_map>.db: never changes the map; starts nothing if the
         # map does not exist yet. Needs launch_depth. Off until the first map is
@@ -545,6 +549,27 @@ def generate_launch_description():
             sigterm_timeout='5',
             sigkill_timeout='10',
             respawn=True
+        ),
+
+        # alfie_senses (README): whole bodies with pose (pointing, waving,
+        # lying down) on the same eye as nanoowl, household sounds with a
+        # direction, and where everyday things were last seen on the map. One
+        # process so the models share one CUDA context; all pause while GR00T
+        # runs.
+        Node(
+            package='alfie_senses',
+            namespace='alfie',
+            executable='senses_node',      # no name=: it would rename all three nodes
+            parameters=[{'image_topic': PET_IMAGE_TOPIC,
+                         'map': LaunchConfiguration('nav_map')}],
+            remappings=[('/tf', '/alfie/tf'), ('/tf_static', '/alfie/tf_static')],
+            output='screen',
+            emulate_tty=True,
+            sigterm_timeout='5',
+            sigkill_timeout='10',
+            respawn=True,
+            respawn_delay=10.0,
+            condition=IfCondition(LaunchConfiguration('launch_senses')),
         ),
 
         # Stereo depth (see launch_depth above). Not a package dependency:
