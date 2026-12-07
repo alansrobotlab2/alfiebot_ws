@@ -22,6 +22,7 @@ import yaml
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+from alfie_bringup.spin import spin
 
 from sensor_msgs.msg import CompressedImage, CameraInfo
 
@@ -107,7 +108,7 @@ def main(args=None):
     rclpy.init(args=args)
     node = StereoCameraInfoPub()
     try:
-        rclpy.spin(node)
+        spin(node)
     except KeyboardInterrupt:
         pass
     finally:

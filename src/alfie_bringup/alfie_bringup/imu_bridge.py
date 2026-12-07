@@ -23,6 +23,7 @@ signal "no absolute orientation" to consumers that honor that convention.
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+from alfie_bringup.spin import spin
 
 from alfie_msgs.msg import BackState
 from sensor_msgs.msg import Imu
@@ -134,7 +135,7 @@ def main(args=None):
     rclpy.init(args=args)
     node = ImuBridge()
     try:
-        rclpy.spin(node)
+        spin(node)
     except KeyboardInterrupt:
         pass
     finally:

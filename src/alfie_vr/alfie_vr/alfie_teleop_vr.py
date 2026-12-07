@@ -816,7 +816,14 @@ def main():
 
     ok = rclpy.ok() and node.initialize_controllers()
 
-    executor = MultiThreadedExecutor(num_threads=3)
+    # The events executor (see alfie_bringup/spin.py). No callback here blocks
+    # (the VR server has its own thread), so nothing needed the three threads,
+    # and the MultiThreadedExecutor cost ~30% of a core with no headset on.
+    try:
+        from rclpy.experimental import EventsExecutor
+        executor = EventsExecutor()
+    except ImportError:
+        executor = MultiThreadedExecutor(num_threads=3)
     executor.add_node(node)
     try:
         if ok:

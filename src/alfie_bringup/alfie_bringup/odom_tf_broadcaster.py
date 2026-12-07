@@ -24,6 +24,7 @@ of this node or the EKF is running.
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+from alfie_bringup.spin import spin
 
 from nav_msgs.msg import Odometry
 from geometry_msgs.msg import TransformStamped
@@ -79,7 +80,7 @@ def main(args=None):
     rclpy.init(args=args)
     node = OdomTfBroadcaster()
     try:
-        rclpy.spin(node)
+        spin(node)
     except KeyboardInterrupt:
         pass
     finally:

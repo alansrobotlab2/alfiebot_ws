@@ -1798,8 +1798,19 @@ class AgentNode(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = AgentNode()
+    # The events executor (see alfie_bringup/spin.py): with ~60 subscriptions,
+    # clients and timers, rclpy's default executor spent ~45% of a core
+    # rebuilding its wait set on every state message. Still one thread: tool
+    # workers keep using call_async and wait on the future.
     try:
-        rclpy.spin(node)
+        from rclpy.experimental import EventsExecutor
+        executor = EventsExecutor()
+    except ImportError:
+        from rclpy.executors import SingleThreadedExecutor
+        executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    try:
+        executor.spin()
     except KeyboardInterrupt:
         pass
     finally:

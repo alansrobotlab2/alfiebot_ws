@@ -248,8 +248,17 @@ class WakeWordNode(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = WakeWordNode()
+    # The events executor (see alfie_bringup/spin.py): no wait set rebuilt for
+    # each of the ~30 audio frames a second.
     try:
-        rclpy.spin(node)
+        from rclpy.experimental import EventsExecutor
+        executor = EventsExecutor()
+    except ImportError:
+        from rclpy.executors import SingleThreadedExecutor
+        executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    try:
+        executor.spin()
     except KeyboardInterrupt:
         pass
     finally:

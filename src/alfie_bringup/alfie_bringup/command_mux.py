@@ -41,6 +41,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import (QoSProfile, ReliabilityPolicy, DurabilityPolicy,
                        HistoryPolicy)
+from alfie_bringup.spin import spin
 
 from alfie_msgs.msg import ArmCmd, HeadCmd, BackCmd, EyeCmd, ServoCmd, RobotLowState
 from geometry_msgs.msg import Twist
@@ -524,7 +525,7 @@ def main(args=None):
     rclpy.init(args=args)
     node = CommandMuxNode()
     try:
-        rclpy.spin(node)
+        spin(node)
     except KeyboardInterrupt:
         pass
     finally:

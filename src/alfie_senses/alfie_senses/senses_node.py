@@ -39,7 +39,11 @@ def main(args=None):
     if want['sound']:
         from alfie_senses.sound_node import SoundNode
         nodes.append(SoundNode())
-    ex = SingleThreadedExecutor()
+    try:        # the events executor (alfie_bringup/spin.py): cheaper per wakeup
+        from rclpy.experimental import EventsExecutor
+        ex = EventsExecutor()
+    except ImportError:
+        ex = SingleThreadedExecutor()
     for n in nodes:
         ex.add_node(n)
     side = None

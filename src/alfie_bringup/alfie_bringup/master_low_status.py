@@ -12,6 +12,7 @@ from geometry_msgs.msg import Twist
 from std_msgs.msg import Bool, Empty
 from rclpy.qos import (QoSProfile, ReliabilityPolicy, DurabilityPolicy,
                        HistoryPolicy)
+from alfie_bringup.spin import spin
 from .watchdog_checks import (create_health_checks, HealthCheck,
                               SERVO_STATUS_OVERLOAD, SERVO_STATUS_TEMPERATURE)
 
@@ -734,7 +735,7 @@ def main(args=None):
     rclpy.init(args=args)
     node = MasterLowStatusNode()
     try:
-        rclpy.spin(node)
+        spin(node)
     except KeyboardInterrupt:
         pass
     finally:

@@ -1850,8 +1850,19 @@ def main(args=None):
 
     node = GrootClientNode()
 
+    # The events executor (see alfie_bringup/spin.py): the 100 Hz command timer
+    # and ~170 messages a second no longer rebuild a wait set each. (The node's
+    # own spin_once calls in _initialize_back run before this, on rclpy's
+    # default executor, and release the node again.)
     try:
-        rclpy.spin(node)
+        from rclpy.experimental import EventsExecutor
+        executor = EventsExecutor()
+    except ImportError:
+        from rclpy.executors import SingleThreadedExecutor
+        executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    try:
+        executor.spin()
     except KeyboardInterrupt:
         pass
     finally:
