@@ -46,6 +46,16 @@ the yaw rate by `yaw_rate_scale` (1.0048) to correct it. A single turn against
 a floor mark cannot show an error this size (1.7 degrees); over a mapping
 drive with 34 net turns it was 52 degrees.
 
+`odom_check turns` is the check for that scale: it turns him 5 times on the
+spot by the gyro and measures with the camera and the stereo depth where he
+really ended up (`camera_turn.py`). It needs the depth pipeline running and
+something with detail 0.3 to 4 m in front of him. With the correction he ends
+within 1.6 degrees of where he started (0.1 %), and it prints the factor to
+multiply `yaw_rate_scale` by when he does not. In those runs he also ended 5
+to 7 cm to one side after 5 turns, the same side whichever way he turned, and
+the wheels reported under 1 cm of it (a floor that is not level is suspected,
+not confirmed).
+
 Commands (`low/mecanumdrive`) and odometry (`low/odom`) are real metres and
 radians, and nothing in ROS rescales either. The scale is calibrated in the
 drive board's firmware (picomecanumdriver `config.h`: wheel diameter, rotation
@@ -54,6 +64,7 @@ lever arm, the controller's speed gain) with `odom_check`:
     ros2 run alfie_bringup odom_check spin      # wheels against the gyro
     ros2 run alfie_bringup odom_check drive     # wheels against a tape
     ros2 run alfie_bringup odom_check steady    # settled speed against the command
+    ros2 run alfie_bringup odom_check turns     # gyro, wheels and EKF against the camera
 
 Every ratio they print should be near 1.00, and each says which constant to
 change when it is not. As calibrated 2026-12-06: wheel odometry against the
