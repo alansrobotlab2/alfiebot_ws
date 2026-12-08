@@ -13,9 +13,17 @@ import math
 
 import numpy as np
 
-# m below the floor. Two stair steps: the floor itself reads up to ~0.3 m low
-# at 1.2-2 m and wobbles a few degrees frame to frame (measured 2026-12-06 on
-# the interim calibration); lower it once the recalibrated floor is flat.
+# m below the floor. Two stair steps, so one step (0.15-0.18 m) is NOT caught:
+# keep Alfie away from a single step with a no-go zone (keepout.py).
+# Why it cannot simply be lowered (measured 2026-12-07 on the full-resolution
+# calibration, dark glossy floor in evening light, base still, head level and
+# pitched 0.4 rad down all round): the floor reads about 6 cm low with the head
+# down, a 10 cm patch of it moves 2-4 cm from one frame to the next and 5 % of
+# the points are 13-17 cm low. False drop cells confirmed on that flat floor in
+# 74 s: 0 at 0.35, 14 at 0.20, 69 at 0.15. Fitting a floor plane to each frame
+# and counting cells 9 cm under it still confirmed 18 false cells in 37 s (the
+# plane itself swings 6 deg between frames). Retry with a recording at a real
+# step in daylight before changing this.
 DROP_Z = 0.35
 MIN_RANGE, MAX_RANGE = 0.3, 1.6   # m, horizontal; the floor shows from 0.4 m with the head down
 CELL = 0.10           # m

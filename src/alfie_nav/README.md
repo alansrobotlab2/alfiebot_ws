@@ -169,11 +169,14 @@ A goal that fails (a closed door, a blocked hallway) is reported by the agent
 as "the way was blocked, maybe a closed door, or I got stuck", and errands try
 the place's other spots.
 
-The 0.35 m drop threshold is high because the interim stereo calibration puts
-the floor up to 0.3 m low at 1.2-2 m and tilts it a few degrees frame to frame
-(measured 2026-12-06). One step (~0.18 m) is not caught yet: lower `DROP_Z`
-after the full-resolution recalibration. Until then, keep-out zones are the
-real protection at stairs.
+One step (0.15-0.18 m) is not caught: the 0.35 m threshold is two stair steps.
+It cannot simply be lowered. Re-measured 2026-12-07 on the full-resolution
+calibration (dark glossy floor, evening light): the floor reads about 6 cm low
+with the head down and a patch of it moves 2-4 cm between frames, so at 0.15 m
+flat floor produced 69 false drop cells in 74 s, at 0.20 m 14, at 0.35 m none
+(details at `DROP_Z` in `drops.py`). No-go zones are the real protection at a
+step or at stairs, and they only bind Nav2: VR, joystick and GR00T driving
+ignore them.
 
 ## Parameters
 
