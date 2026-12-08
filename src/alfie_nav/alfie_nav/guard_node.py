@@ -6,7 +6,7 @@ guard: keeps Nav2 out of no-go zones and away from drop-offs.
     ``~/alfie_maps/<map>.keepout.json``) as a mask for Nav2's KeepoutFilter
     (``keepout_mask`` + ``costmap_filter_info``, latched), re-drawn whenever
     the file changes. Draw a zone in Foxglove with "Publish point" (corners in
-    order, on ``/clicked_point``), then ``ros2 service call
+    order, on ``/alfie/clicked_point`` or ``/clicked_point``), then ``ros2 service call
     /alfie/nav/keepout/save std_srvs/srv/Trigger`` (``keepout/undo`` drops the
     corners so far).
   * Drop-offs — looks for floor that falls away in the depth image (drops.py)
@@ -82,7 +82,10 @@ class Guard(Node):
         self._publish_mask()
         self.create_timer(1.0, self._check_zones)
         self.draft = []
-        self.create_subscription(PointStamped, '/clicked_point', self._on_click, 10)
+        # Foxglove's "Publish point". The bringup's foxglove_bridge remaps
+        # /clicked_point to /alfie/clicked_point; RViz and others use the bare name.
+        for topic in ('/clicked_point', '/alfie/clicked_point'):
+            self.create_subscription(PointStamped, topic, self._on_click, 10)
         self.create_service(Trigger, 'keepout/save', self._save_draft)
         self.create_service(Trigger, 'keepout/undo', self._undo_draft)
 
