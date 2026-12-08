@@ -61,3 +61,77 @@ def test_boards_independent(w):
     w.heard('right_arm', 4)
     assert w.check('back', 6, True)[0] == 'reset'
     assert w.check('right_arm', 6, True)[0] is None
+
+
+# ---- hub level --------------------------------------------------------------
+from alfie_bringup.pico_link_monitor import HubWatch, split_port  # noqa: E402
+
+
+def _run(h, port, states, t0=0):
+    """Feed one state per second; return the time after the last sample."""
+    t = t0
+    for st in states:
+        h.sample(port, st, t)
+        t += 1
+    return t
+
+
+def test_split_port():
+    assert split_port('1-4.1.3') == ('1-4.1', 3)
+    assert split_port('1-4') is None
+
+
+def test_hub_stuck_port_resets_hub():
+    h = HubWatch(stuck_sec=30, retry_sec=60, max_resets=2)
+    t = _run(h, '1-4.1.3', ['configured'] + ['default'] * 31)
+    assert h.check('1-4.1', ['1-4.1.2', '1-4.1.3'], t)[0] == 'reset'
+
+
+def test_hub_not_yet_stuck():
+    h = HubWatch(stuck_sec=30)
+    t = _run(h, '1-4.1.3', ['configured'] + ['default'] * 20)
+    assert h.check('1-4.1', ['1-4.1.3'], t)[0] is None
+
+
+def test_unplugged_board_leaves_hub_alone():
+    h = HubWatch(stuck_sec=30)
+    t = _run(h, '1-4.2.4', ['configured'] + ['not attached'] * 60)
+    assert h.check('1-4.2', ['1-4.2.4'], t)[0] is None
+
+
+def test_kernel_retry_cycle_still_counts_as_stuck():
+    h = HubWatch(stuck_sec=30)
+    t = _run(h, '1-4.1.2', ['configured'] + ['default', 'default', 'not attached'] * 12)
+    assert h.check('1-4.1', ['1-4.1.2'], t)[0] == 'reset'
+
+
+def test_stuck_at_startup_counts_from_first_sample():
+    h = HubWatch(stuck_sec=30)
+    t = _run(h, '1-4.1.3', ['default'] * 31)
+    assert h.check('1-4.1', ['1-4.1.3'], t)[0] == 'reset'
+
+
+def test_hub_backoff_give_up_and_recover():
+    h = HubWatch(stuck_sec=30, retry_sec=60, max_retry_sec=600, max_resets=2)
+    t = _run(h, '1-4.1.3', ['default'] * 31)
+    assert h.check('1-4.1', ['1-4.1.3'], t)[0] == 'reset'
+    t = _run(h, '1-4.1.3', ['default'] * 59, t)
+    assert h.check('1-4.1', ['1-4.1.3'], t)[0] is None          # waiting 60 s
+    t = _run(h, '1-4.1.3', ['default'] * 2, t)
+    assert h.check('1-4.1', ['1-4.1.3'], t)[0] == 'reset'
+    t = _run(h, '1-4.1.3', ['default'] * 121, t)
+    assert h.check('1-4.1', ['1-4.1.3'], t)[0] == 'gave_up'
+    t = _run(h, '1-4.1.3', ['configured'], t)
+    action, detail = h.check('1-4.1', ['1-4.1.3'], t)
+    assert action == 'recovered' and '2 hub reset(s)' in detail
+    t = _run(h, '1-4.1.3', ['default'] * 31, t)
+    assert h.check('1-4.1', ['1-4.1.3'], t)[0] == 'reset'       # fresh start
+
+
+def test_back_gets_longer_silence_for_calibration():
+    w = LinkWatch(silent_sec=5, silent_sec_by_board={'back': 25})
+    w.heard('back', 0)
+    w.heard('head', 0)
+    assert w.check('back', 20, True)[0] is None        # homing: up to 20 s
+    assert w.check('head', 20, True)[0] == 'reset'
+    assert w.check('back', 25, True)[0] == 'reset'

@@ -226,7 +226,8 @@ sudo systemctl restart alfiebot.service
 
 `pico_link_monitor` watches the state topic of all five Picos (drive, back,
 head, left arm, right arm). If a board has published since the node started,
-then goes quiet for 5 s while its `/dev/ttyAlfie<X>` is still present, the
+then goes quiet for 5 s (the back: 25 s, since it publishes nothing while
+robot_init homes it, up to 20 s) while its `/dev/ttyAlfie<X>` is still present, the
 node USB-resets that one device (`USBDEVFS_RESET`, no sudo: the Pico udev rule
 opens `/dev/bus/usb` to vendor 2e8a). The firmware keeps running, so the
 board keeps its calibration and reconnects within a second or two. Retries
@@ -243,6 +244,32 @@ but can't reach the agent (a link problem, which the reset fixes); orange =
 agent session just dropped; frozen green or off = firmware hang (needs a
 power cycle). To only log and never reset:
 `ros2 param set /alfie/pico_link_monitor enabled false`.
+
+**Hub level.** On 2026-12-08 tilting the robot by hand rebooted the back and
+head boards, and afterwards neither would enumerate even after a power cycle
+(`device descriptor read/64, error -110`, `not accepting address`; their hub
+ports sat at `default`). The ReSpeaker and stereo camera on the same hub
+(1-4.1) kept working: they are high-speed, the Picos are full-speed, and a
+USB 2.0 hub carries full-speed traffic through its Transaction Translator, so
+a wedged TT strands only the Picos. Resetting the hub fixed both at once. The
+monitor learns each board's hub port and, when a port stays attached but not
+configured for 30 s, USB-resets that hub (retry after 60 s, doubling to
+600 s, at most 3 in a row; `hub_reset_enabled:=false` to log only). Empty
+ports (`not attached`) never trigger it. Resetting hub 1-4.1 drops the
+ReSpeaker and stereo camera for about a second. The hub reset needs the
+214b:7250 line of `alfie_firmware/99-alfie-pico.rules` installed:
+
+```bash
+sudo cp ~/alfiebot_ws/src/alfie_firmware/99-alfie-pico.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules && sudo udevadm trigger
+```
+
+**Firmware side.** Every Pico runs `shared_lib/usb_guard`: if its USB link is
+not configured by the host (or stops seeing start-of-frame while not
+suspended) for 10 s, it reboots itself (backing off 10 s -> 300 s across
+consecutive guard reboots). That covers a board that reboots and then fails
+to enumerate on its own. It never reboots for a missing agent. A guard reboot
+costs the back board its calibration, like any reboot.
 
 ## Support
 

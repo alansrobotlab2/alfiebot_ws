@@ -20,8 +20,25 @@ does not get reset. Resets back off from `retry_sec` up to `max_retry_sec`
 and stop after `max_resets` in a row, so a board that a reset does not fix is
 not reset forever. Any message from the board clears all of that.
 
-The reset needs write access to /dev/bus/usb/BBB/DDD, which
-99-alfie-pico.rules grants for the Pico vendor id (2e8a), so no sudo.
+Second failure, hub level. On 2026-12-08 tilting the robot by hand rebooted
+the back and head boards, and afterwards neither would enumerate, even after
+their power was cycled: their hub ports sat at `default` (attached, never
+addressed) with "device descriptor read/64, error -110" and "not accepting
+address". The ReSpeaker and stereo camera on the same hub (1-4.1) kept
+working. They are high-speed devices; the Picos are full-speed, and a USB 2.0
+hub carries full-speed traffic through its Transaction Translator, so a wedged
+TT strands exactly the Picos. A USB reset of the hub brought both boards back
+at once. So this node also learns each board's hub port while the board is
+present, and when such a port stays attached but not configured for
+`hub_stuck_sec`, it resets that hub (retries from `hub_retry_sec`, doubling
+up to `hub_max_retry_sec`, at most `hub_max_resets` in a row). A port that
+reads `not attached` (unplugged, unpowered) is left alone, and so is a board
+in BOOTSEL, which enumerates normally. Resetting hub 1-4.1 also drops the
+ReSpeaker and the stereo camera for about a second.
+
+The device reset needs write access to /dev/bus/usb/BBB/DDD, which
+99-alfie-pico.rules grants for the Pico vendor id (2e8a), so no sudo; the hub
+reset needs the rule's 214b:7250 hub entry.
 """
 import fcntl
 import os
@@ -68,6 +85,50 @@ def usb_node_for_tty(tty_path: str) -> Optional[str]:
     return f'/dev/bus/usb/{bus:03d}/{num:03d}'
 
 
+def usb_port_for_tty(tty_path: str) -> Optional[str]:
+    """/dev/ttyAlfieB -> '1-4.1.3' (its hub port path), or None if gone."""
+    if not os.path.exists(tty_path):
+        return None
+    tty = os.path.basename(os.path.realpath(tty_path))
+    dev = os.path.dirname(os.path.realpath(f'/sys/class/tty/{tty}/device'))
+    name = os.path.basename(dev)
+    return name if '-' in name and ':' not in name else None
+
+
+def split_port(port: str):
+    """'1-4.1.3' -> ('1-4.1', 3); None for a root-hub port such as '1-4'."""
+    if '.' not in port:
+        return None
+    hub, _, n = port.rpartition('.')
+    return hub, int(n)
+
+
+def port_state(port: str) -> Optional[str]:
+    """Kernel state of a hub port: configured, suspended, default, not attached..."""
+    hp = split_port(port)
+    if hp is None:
+        return None
+    hub, n = hp
+    try:
+        with open(f'/sys/bus/usb/devices/{hub}/{hub}:1.0/{hub}-port{n}/state') as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def usb_node_for_device(dev: str) -> Optional[str]:
+    """'1-4.1' -> /dev/bus/usb/001/004."""
+    d = f'/sys/bus/usb/devices/{dev}'
+    try:
+        with open(f'{d}/busnum') as f:
+            bus = int(f.read())
+        with open(f'{d}/devnum') as f:
+            num = int(f.read())
+    except (OSError, ValueError):
+        return None
+    return f'/dev/bus/usb/{bus:03d}/{num:03d}'
+
+
 def usb_reset(node_path: str) -> None:
     fd = os.open(node_path, os.O_WRONLY)
     try:
@@ -89,8 +150,9 @@ class LinkWatch:
     """The reset policy, without ROS or USB, so it can be tested."""
 
     def __init__(self, silent_sec=5.0, retry_sec=10.0, max_retry_sec=300.0,
-                 max_resets=6):
+                 max_resets=6, silent_sec_by_board=None):
         self.silent_sec = silent_sec
+        self.silent_sec_by_board = dict(silent_sec_by_board or {})
         self.retry_sec = retry_sec
         self.max_retry_sec = max_retry_sec
         self.max_resets = max_resets
@@ -112,7 +174,7 @@ class LinkWatch:
         s = self.links.get(name)
         if s is None or s.last_msg is None:
             return None, ''
-        if now - s.last_msg < self.silent_sec:
+        if now - s.last_msg < self.silent_sec_by_board.get(name, self.silent_sec):
             return None, ''
         first = s.silent_since is None
         if first:
@@ -132,6 +194,72 @@ class LinkWatch:
         return 'reset', f'silent {now - s.silent_since:.1f} s, reset {s.resets}'
 
 
+GOOD_PORT_STATES = ('configured', 'suspended')
+
+
+@dataclass
+class HubState:
+    resets: int = 0
+    next_reset: float = 0.0
+    gave_up: bool = False
+
+
+class HubWatch:
+    """Hub-reset policy for ports stuck attached-but-unconfigured (no ROS/USB)."""
+
+    def __init__(self, stuck_sec=30.0, retry_sec=60.0, max_retry_sec=600.0,
+                 max_resets=3):
+        self.stuck_sec = stuck_sec
+        self.retry_sec = retry_sec
+        self.max_retry_sec = max_retry_sec
+        self.max_resets = max_resets
+        self.last_good: Dict[str, float] = {}
+        self.last_attached: Dict[str, float] = {}
+        self.hubs: Dict[str, HubState] = {}
+
+    def sample(self, port: str, state: Optional[str], now: float) -> None:
+        self.last_good.setdefault(port, now)
+        if state in GOOD_PORT_STATES:
+            self.last_good[port] = now
+        elif state is not None and state != 'not attached':
+            self.last_attached[port] = now
+
+    def stuck(self, port: str, now: float) -> bool:
+        if now - self.last_good.get(port, now) < self.stuck_sec:
+            return False
+        # Something has been on the port recently, not just an empty socket.
+        return now - self.last_attached.get(port, -1e18) < self.stuck_sec
+
+    def check(self, hub: str, ports, now: float):
+        """Return ('reset'|'gave_up'|'recovered'|None, detail) for one hub."""
+        h = self.hubs.setdefault(hub, HubState())
+        stuck = [p for p in ports if self.stuck(p, now)]
+        if not stuck:
+            if h.resets and all(now - self.last_good.get(p, 0) < 2 for p in ports):
+                n = h.resets
+                self.hubs[hub] = HubState()
+                return 'recovered', f'hub {hub}: all ports configured after {n} hub reset(s)'
+            return None, ''
+        if h.gave_up or now < h.next_reset:
+            return None, ''
+        if h.resets >= self.max_resets:
+            h.gave_up = True
+            return 'gave_up', f'hub {hub}: {h.resets} hub resets did not bring back {", ".join(stuck)}'
+        h.resets += 1
+        h.next_reset = now + min(self.retry_sec * 2 ** (h.resets - 1), self.max_retry_sec)
+        worst = max(now - self.last_good[p] for p in stuck)
+        return 'reset', (f'hub {hub}: port(s) {", ".join(stuck)} attached but not '
+                         f'enumerating for {worst:.0f} s, hub reset {h.resets}')
+
+
+# Where the boards sat on 2026-12-08, used until a board is seen and its port
+# learned, so a board already stuck when this node starts is still covered.
+DEFAULT_PORTS = {
+    'drive': '1-4.2.1', 'back': '1-4.1.3', 'head': '1-4.1.2',
+    'left_arm': '1-4.2.4', 'right_arm': '1-4.2.3',
+}
+
+
 class PicoLinkMonitor(Node):
     def __init__(self):
         super().__init__('pico_link_monitor')
@@ -140,16 +268,31 @@ class PicoLinkMonitor(Node):
         self.declare_parameter('retry_sec', 10.0)
         self.declare_parameter('max_retry_sec', 300.0)
         self.declare_parameter('max_resets', 6)
+        # The back board publishes nothing while it homes: its calibrate_back
+        # service runs synchronously in the ROS loop for up to 20 s
+        # (CALIBRATION_TIMEOUT_MS). On 2026-12-08 a 5 s limit reset its USB in
+        # the middle of robot_init's calibration.
+        self.declare_parameter('back_silent_sec', 25.0)
+        self.declare_parameter('hub_reset_enabled', True)
+        self.declare_parameter('hub_stuck_sec', 30.0)
+        self.declare_parameter('hub_retry_sec', 60.0)
+        self.declare_parameter('hub_max_retry_sec', 600.0)
+        self.declare_parameter('hub_max_resets', 3)
         p = lambda n: self.get_parameter(n).value  # noqa: E731
         self.watch = LinkWatch(p('silent_sec'), p('retry_sec'),
-                               p('max_retry_sec'), p('max_resets'))
+                               p('max_retry_sec'), p('max_resets'),
+                               {'back': p('back_silent_sec')})
+        self.hub_watch = HubWatch(p('hub_stuck_sec'), p('hub_retry_sec'),
+                                  p('hub_max_retry_sec'), p('hub_max_resets'))
+        self.ports: Dict[str, str] = dict(DEFAULT_PORTS)
         for name, (_, topic, msg_type) in PICOS.items():
             self.create_subscription(msg_type, topic, self._on_state(name),
                                      qos_profile_sensor_data)
         self.create_timer(1.0, self._tick)
         self.get_logger().info(
             f'watching {", ".join(PICOS)}; USB reset after '
-            f'{p("silent_sec"):.0f} s silent'
+            f'{p("silent_sec"):.0f} s silent (back {p("back_silent_sec"):.0f} s), hub reset after '
+            f'{p("hub_stuck_sec"):.0f} s stuck'
             + ('' if p('enabled') else ' (DISABLED: log only)'))
 
     def _on_state(self, name: str) -> Callable:
@@ -180,6 +323,41 @@ class PicoLinkMonitor(Node):
                     self.get_logger().warn(f'{name}: {detail}: reset {usb} ({tty})')
                 except OSError as e:
                     self.get_logger().error(f'{name}: {detail}: reset {usb} failed: {e}')
+        self._tick_hubs(now, enabled)
+
+    def _tick_hubs(self, now: float, enabled: bool):
+        for name, (tty, _, _) in PICOS.items():
+            port = usb_port_for_tty(tty)
+            if port and split_port(port) and port != self.ports.get(name):
+                self.get_logger().info(f'{name}: on USB port {port}')
+                self.ports[name] = port
+        by_hub: Dict[str, list] = {}
+        for port in set(self.ports.values()):
+            hp = split_port(port)
+            if hp is None:
+                continue
+            self.hub_watch.sample(port, port_state(port), now)
+            by_hub.setdefault(hp[0], []).append(port)
+        for hub, ports in sorted(by_hub.items()):
+            action, detail = self.hub_watch.check(hub, sorted(ports), now)
+            if action == 'recovered':
+                self.get_logger().info(detail)
+            elif action == 'gave_up':
+                self.get_logger().error(f'{detail}; giving up (power-cycle the hub)')
+            elif action == 'reset':
+                if not (enabled and self.get_parameter('hub_reset_enabled').value):
+                    self.get_logger().warn(f'{detail} (disabled, not resetting)')
+                    continue
+                node = usb_node_for_device(hub)
+                try:
+                    if node is None:
+                        raise OSError(f'hub {hub} not found')
+                    usb_reset(node)
+                    self.get_logger().warn(f'{detail}: reset {node}')
+                except OSError as e:
+                    self.get_logger().error(
+                        f'{detail}: reset {node} failed: {e} (hub access: '
+                        '99-alfie-pico.rules, 214b:7250)')
 
 
 def main(args=None):
