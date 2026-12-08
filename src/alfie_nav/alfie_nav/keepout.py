@@ -134,6 +134,20 @@ def inside(points, xs, ys):
     return result
 
 
+def mask_on(zones, origin, resolution, shape):
+    """Bool (H, W): the cells of a grid (corner ``origin``, row-major as
+    nav_msgs/OccupancyGrid) whose centres are inside any zone."""
+    h, w = shape
+    mask = np.zeros((h, w), bool)
+    if not zones:
+        return mask
+    gx, gy = np.meshgrid(origin[0] + (np.arange(w) + 0.5) * resolution,
+                         origin[1] + (np.arange(h) + 0.5) * resolution)
+    for poly in zones.values():
+        mask |= inside(poly, gx, gy)
+    return mask
+
+
 def render(zones, resolution=0.05, margin=MARGIN_M):
     """The keepout mask for ``zones``: (data int8 HxW, 100 = keep out, 0 =
     free; origin (x, y); width; height). A single free cell when there are none."""

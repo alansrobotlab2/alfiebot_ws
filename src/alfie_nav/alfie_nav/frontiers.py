@@ -83,7 +83,8 @@ def path_distances(free, start, clear_radius_cells=0):
 
 
 def find_frontiers(grid, robot_xy, clearance_m=0.25, min_size_m=0.4, min_goal_m=0.5,
-                   robot_clear_m=0.5, distance_weight=0.5, avoid=(), avoid_m=0.5):
+                   robot_clear_m=0.5, distance_weight=0.5, avoid=(), avoid_m=0.5,
+                   blocked=None):
     """Reachable frontiers, best first.
 
     clearance_m      goals and the paths to them stay this far from obstacles
@@ -92,11 +93,19 @@ def find_frontiers(grid, robot_xy, clearance_m=0.25, min_size_m=0.4, min_goal_m=
     robot_clear_m    the unseen floor around the robot counts as free
     distance_weight  score = size_m - distance_weight * path distance
     avoid            (x, y) points (failed or already visited goals) to skip
+    blocked          bool (H, W): cells Alfie must stay out of (no-go zones,
+                     keepout.mask_on). They count as walls: no goal in them or
+                     within clearance_m, no path through them, and what is
+                     unknown inside them is not something to go and look at.
     """
     g, res = grid.data, grid.resolution
     free = _free(g)
     unknown = g < 0
     occupied = g >= OCCUPIED
+    if blocked is not None:
+        free = free & ~blocked
+        unknown = unknown & ~blocked
+        occupied = occupied | blocked
 
     # Room to pass: far enough from every obstacle (unknown is not an obstacle).
     clear = ndimage.distance_transform_edt(~occupied) * res >= clearance_m

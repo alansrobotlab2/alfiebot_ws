@@ -89,3 +89,42 @@ def test_look_around_plan_covers_both_sides_and_ends_level_ahead():
     assert plan[0] == (0.0, 0.0) and plan[-1] == (0.0, 0.0)
     for (y0, _), (y1, _) in zip(plan, plan[1:]):
         assert abs(y1 - y0) <= math.radians(45) + 1e-9   # no long swings mid-plan
+
+
+def _zone_mask(grid, x0, y0, x1, y1):
+    from alfie_nav import keepout as ko
+    zone = {'step': [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]}
+    return ko.mask_on(zone, grid.origin, grid.resolution, grid.data.shape)
+
+
+def test_no_go_zone_across_the_doorway_leaves_nothing_to_explore():
+    grid = room()
+    blocked = _zone_mask(grid, 3.5, 0.9, 4.6, 2.1)      # the doorway and beyond
+    assert blocked.any() and not blocked.all()
+    assert find_frontiers(grid, robot_xy=(1.0, 1.5), blocked=blocked) == []
+
+
+def test_no_go_zone_is_not_driven_through():
+    """A sunken area seen from above is free floor on the map: with a no-go
+    zone on it, the frontier behind it is only reachable the other way."""
+    grid = room()
+    grid.v[0, 10:40] = 0                # a second opening, in the north wall
+    blocked = _zone_mask(grid, 2.0, 0.05, 3.0, 2.95)    # a strip across the room
+    f = find_frontiers(grid, robot_xy=(1.0, 1.5), blocked=blocked)
+    assert len(f) == 1 and f[0].goal[1] < 0.1           # north opening only
+    # and a goal keeps its clearance from the zone, as from a wall
+    near = _zone_mask(grid, 0.5, -0.3, 1.2, 0.2)        # over part of the north opening
+    for fr in find_frontiers(grid, robot_xy=(1.0, 1.5), blocked=near):
+        r, c = grid.cell(*fr.goal)
+        rr, cc = np.nonzero(near)
+        assert np.hypot(rr - r, cc - c).min() * RES >= 0.25
+
+
+def test_mask_on_matches_the_grid():
+    from alfie_nav import keepout as ko
+    grid = room()
+    m = ko.mask_on({'z': [(0.0, 0.0), (1.0, 0.0), (1.0, 0.5), (0.0, 0.5)]},
+                   grid.origin, grid.resolution, grid.data.shape)
+    assert m.sum() == 20 * 10                           # 1.0 x 0.5 m of 5 cm cells
+    assert m[grid.cell(0.5, 0.25)] and not m[grid.cell(0.5, 0.75)]
+    assert not ko.mask_on({}, grid.origin, grid.resolution, grid.data.shape).any()

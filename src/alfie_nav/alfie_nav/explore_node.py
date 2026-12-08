@@ -50,6 +50,7 @@ from rclpy.time import Time
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformException, TransformListener
 
+from alfie_nav import keepout as ko
 from alfie_nav.frontiers import Grid, find_frontiers, look_around_plan
 from alfie_nav.places import PlaceStore, map_path as places_path
 
@@ -94,7 +95,11 @@ class Explore(Node):
         # alfie_room, and a confident match becomes a place on the map.
         self.label_rooms = bool(p('label_rooms', True).value)
         self.room_url = str(p('room_url', 'http://localhost:8182').value).rstrip('/')
-        self.places = PlaceStore(places_path(str(p('map', 'home').value)))
+        map_name = str(p('map', 'home').value)
+        self.places = PlaceStore(places_path(map_name))
+        # The map's no-go zones (the guard's file, re-read when it changes):
+        # Nav2 refuses goals in them, so explore does not pick any there.
+        self.zones = ko.ZoneStore(ko.map_path(map_name))
         if self.mode not in ('explore', 'look_around'):
             raise SystemExit(f"mode must be 'explore' or 'look_around', not {self.mode!r}")
 
@@ -282,6 +287,8 @@ class Explore(Node):
 
     def explore(self):
         start = self.robot_pose()
+        zones = self.zones.zones()
+        self.say(f'no-go zones on this map: {", ".join(zones) or "none"}')
         deadline = time.monotonic() + self.max_minutes * 60.0
         self.look_around()
         avoid, reached, failures = [], 0, 0
@@ -298,16 +305,18 @@ class Explore(Node):
             if pose is None:
                 self._sleep(1.0)
                 continue
-            frontiers = find_frontiers(self.grid(), pose[:2], clearance_m=self.clearance,
-                                       min_size_m=self.min_frontier,
-                                       distance_weight=self.distance_weight, avoid=avoid)
+            grid, zones = self.grid(), self.zones.zones()
+            frontiers = find_frontiers(
+                grid, pose[:2], clearance_m=self.clearance, min_size_m=self.min_frontier,
+                distance_weight=self.distance_weight, avoid=avoid,
+                blocked=ko.mask_on(zones, grid.origin, grid.resolution, grid.data.shape))
             if not frontiers:
                 self.say('no frontiers left: the reachable space is mapped')
                 break
             f = frontiers[0]
             self.get_logger().info(
-                f'{len(frontiers)} frontiers; best {f.size_m:.1f} m wide, '
-                f'{f.distance_m:.1f} m away (score {f.score:+.2f})')
+                f'{len(frontiers)} frontiers outside the {len(zones)} no-go zone(s); '
+                f'best {f.size_m:.1f} m wide, {f.distance_m:.1f} m away (score {f.score:+.2f})')
             ok = self.navigate(f.goal[0], f.goal[1], f.yaw, f'frontier {n}')
             avoid.append(f.goal)        # visited or failed: either way, not again
             if ok:

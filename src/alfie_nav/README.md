@@ -78,7 +78,7 @@ ros2 run alfie_nav explore                                        # explore
 
   It has 17 stops and takes about 40 s. Each stop adds a view, because RTAB-Map tracks `view_footprint`.
 - **`explore`** looks around, then repeats a cycle:
-  1. Pick the best reachable frontier in `/alfie/nav/map`. A frontier is free space bordering unknown space. Frontiers are scored by size against path length, must have 0.25 m clearance from obstacles, and must be at least 0.4 m wide.
+  1. Pick the best reachable frontier in `/alfie/nav/map`. A frontier is free space bordering unknown space. Frontiers are scored by size against path length, must have 0.25 m clearance from obstacles, and must be at least 0.4 m wide. The map's no-go zones (`-p map:=<name>`, default `home`) count as walls: no goal in or within 0.25 m of one, no path through one, and a zone drawn while it runs is picked up at the next goal.
   2. Drive there with Nav2, with the head down along the path.
   3. Look around.
 
@@ -93,7 +93,7 @@ ros2 run alfie_nav explore                                        # explore
 Supervise the first runs:
 - VR, the joystick and GR00T outrank Nav2 in the mux. Taking the controls stalls the goal, which then fails and is skipped.
 - Ctrl+C (or SIGTERM) cancels the goal and stops.
-- Drop-offs are only partly covered (see "Safety"): block stairs off with a no-go zone.
+- Drop-offs are only partly covered (see "Safety"): block stairs or a step off with a no-go zone before he gets there. A zone can only be drawn on floor that is already on the map, so drive past the step by hand first.
 
 Progress is published on `/alfie/nav/explore/status`, and the current target on `/alfie/nav/explore/goal`.
 
