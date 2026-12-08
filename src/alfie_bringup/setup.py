@@ -54,6 +54,7 @@ setup(
             'odom_check = alfie_bringup.odom_check:main',
             'stereo_camera_info_pub = alfie_bringup.stereo_camera_info_pub:main',
             'robot_init = alfie_bringup.robot_init:main',
+            'pico_link_monitor = alfie_bringup.pico_link_monitor:main',
         ],
     },
 )

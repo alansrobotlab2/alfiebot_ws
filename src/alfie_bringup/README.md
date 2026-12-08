@@ -207,6 +207,28 @@ sudo systemctl daemon-reload
 sudo systemctl restart alfiebot.service
 ```
 
+### A Pico goes silent (link wedge)
+
+`pico_link_monitor` watches the state topic of all five Picos (drive, back,
+head, left arm, right arm). If a board has published since the node started,
+then goes quiet for 5 s while its `/dev/ttyAlfie<X>` is still present, the
+node USB-resets that one device (`USBDEVFS_RESET`, no sudo: the Pico udev rule
+opens `/dev/bus/usb` to vendor 2e8a). The firmware keeps running, so the
+board keeps its calibration and reconnects within a second or two. Retries
+back off from 10 s up to 300 s, and the node gives up after 6 resets in a row.
+Its log says when it reset a board and when the board came back.
+
+Why: on 2026-12-07 the back Pico's link wedged for 13 h. The board stayed
+enumerated, its LED showed dim blue (waiting for the agent, so its firmware
+was alive), and the kernel logged `tegra-xusb: WARN Event TRB ... no TDs
+queued?`. Restarting the agent did not help; a USB reset did.
+
+Reading the board LED when one is silent: dim blue = the firmware is running
+but can't reach the agent (a link problem, which the reset fixes); orange =
+agent session just dropped; frozen green or off = firmware hang (needs a
+power cycle). To only log and never reset:
+`ros2 param set /alfie/pico_link_monitor enabled false`.
+
 ## Support
 
 For issues or questions, check:

@@ -173,6 +173,19 @@ def generate_launch_description():
             respawn=True
         ),
 
+        # USB-resets a Pico that stops publishing while its device is still
+        # present (the back board's link wedged for 13 h on 2026-12-07 with the
+        # firmware still running). Log only: -p enabled:=false.
+        Node(
+            package='alfie_bringup',
+            namespace='alfie',
+            executable='pico_link_monitor',
+            name='pico_link_monitor',
+            output='screen',
+            emulate_tty=True,
+            respawn=True
+        ),
+
         # Command arbitration mux: per-subsystem priority mux + latched e-stop gate.
         # Fans cmd/<subsystem>/<source> inputs out to the low/*cmd firmware topics.
         # Command sources publish cmd/<subsystem>/<source> directly (VR, joydrive,
