@@ -49,7 +49,7 @@ them back up.
 ## Building a map
 
 1. Launch with `use_nav2:=false`. Drive slowly (under 0.2 m/s, turn gently) with VR or the joystick, head level and looking forward.
-2. Cover each room from a few positions. Come back through places you have already mapped, so RTAB-Map can close loops.
+2. Cover each room from a few positions. Come back through places you have already mapped, so RTAB-Map can close loops. End the drive where it started, facing the same way: a far end that is never driven back from stays tied to the start only by odometry, and nothing corrects it.
 3. Watch `/alfie/nav/info` in Foxglove, or the `rtabmap` log for "loop closure". Each closure snaps the accumulated drift out.
 4. Stop the launch. The database is saved when it exits.
 

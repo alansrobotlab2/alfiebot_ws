@@ -40,14 +40,26 @@
     Rtabmap/DetectionRate: "1"          # loop-closure checks per second
     RGBD/LinearUpdate: "0.10"           # new node every 10 cm ...
     RGBD/AngularUpdate: "0.10"          # ... or 6 deg of base or head turn
-    RGBD/NeighborLinkRefining: "true"   # correct wheel odometry between nodes visually
+    # The step between two views comes from wheel + gyro odometry as it is.
+    # Refining it against the stereo depth ("true") bent the first house map:
+    # against 76 loop closures the refined steps were off by 2.85 m and 30 deg
+    # rms, odometry by 0.84 m and 24 deg (2026-12-07). Odometry's heading error
+    # was the gyro reading 0.5 % low, corrected in imu_bridge since 2026-12-08.
+    RGBD/NeighborLinkRefining: "false"
     RGBD/ProximityBySpace: "true"
+    # Match against any view near in space, not only ones recent in the graph
+    # (default 50 steps): odometry is good to ~1 m over a whole drive, and with
+    # the default the office was never matched on the way back (2026-12-07).
+    RGBD/ProximityMaxGraphDepth: "0"
     RGBD/OptimizeMaxError: "3.0"
     RGBD/CreateOccupancyGrid: "true"
     Reg/Strategy: "0"                   # visual
     Reg/Force3DoF: "true"               # planar base
     Optimizer/GravitySigma: "0"         # no IMU orientation in the graph
     Mem/STMSize: "30"
+    # Views taken while standing still are not kept: with "true" the map file
+    # grew 0.5 MB/s with the robot parked in mapping mode (1.2 -> 2.1 GB).
+    Mem/NotLinkedNodesKept: "false"
     Mem/SaveDepth16Format: "true"       # mm uint16 in the database (rvl compression needs it)
 
     # Features: 480x288 wide-angle stereo, depth trusted to ~4 m.
@@ -62,7 +74,11 @@
     Grid/3D: "true"                     # also an OctoMap / 3D cloud_map
     Grid/RayTracing: "true"             # clear free space along each ray
     Grid/CellSize: "0.05"
-    Grid/RangeMax: "3.0"                # stereo error grows with z^2; nvblox uses 3 m too
+    # Stereo error grows with z^2. At 3.0 the walls of the house map came out
+    # 0.5-1 m thick and closed the doorways to the planner; replayed at 2.0 the
+    # same views gave 40 % less wall and one connected floor (2026-12-07).
+    # nvblox, which only has to see obstacles, keeps 3 m.
+    Grid/RangeMax: "2.0"
     Grid/RangeMin: "0.3"                # nothing real is this close to the eyes
     # Alfie's own body (base, tucked arms) out of the grid: a sideways look
     # (explore's look-around) can catch the arms at the edge of the view.
