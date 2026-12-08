@@ -6,6 +6,7 @@ Much lower latency than usb_cam
 """
 
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from sensor_msgs.msg import CompressedImage, CameraInfo
 from std_msgs.msg import Int32
@@ -24,8 +25,26 @@ import os
 import cv2
 
 
+def buffer_bytes(buf):
+    """Copy a Gst.Buffer's contents out as bytes, or None if it is empty.
+
+    Not buf.map()/unmap(): under the full bringup (five appsinks starting at
+    once on a loaded machine) every unmap failed with "TypeError: argument
+    info: Expected Gst.MapInfo, but got gi.repository.Gst.MapInfo" (2026-12-08),
+    which left each frame's buffer mapped while the node grew past 1.2 GB.
+    It never reproduced in isolation; PyGObject appears to have cached two
+    different MapInfo classes for map() and unmap(). extract_dup() copies the
+    bytes with no MapInfo at all, and the callbacks copied them anyway.
+    """
+    size = buf.get_size()
+    if size <= 0:
+        return None
+    return buf.extract_dup(0, size)
+
+
 # V4L2 control ioctls (linux/videodev2.h). Controls can be read/written while
 # another handle is streaming, so the node keeps its own fd for them.
+
 class _V4L2Control(ctypes.Structure):
     _fields_ = [('id', ctypes.c_uint32), ('value', ctypes.c_int32)]
 
@@ -168,6 +187,7 @@ class GStreamerCameraNode(Node):
         
         # Initialize GStreamer
         Gst.init(None)
+        self._stopping = False   # set by destroy_node; else a pipeline stop is a failure
         
         # Pre-allocate JPEG encode params (avoid list creation every frame)
         self._jpeg_params = [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality]
@@ -614,70 +634,67 @@ class GStreamerCameraNode(Node):
         buf = sample.get_buffer()
         receive_time = self.get_clock().now()
 
-        success, map_info = buf.map(Gst.MapFlags.READ)
-        if not success:
+        data = buffer_bytes(buf)
+        if data is None:
             return Gst.FlowReturn.OK
 
-        try:
-            # Decode JPEG once - use frombuffer directly
-            img = cv2.imdecode(np.frombuffer(map_info.data, np.uint8), cv2.IMREAD_COLOR)
-            if img is None:
-                return Gst.FlowReturn.OK
+        # Decode JPEG once - use frombuffer directly
+        img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            return Gst.FlowReturn.OK
 
-            if self.flip_vertical:
-                img = cv2.flip(img, 0)
+        if self.flip_vertical:
+            img = cv2.flip(img, 0)
 
-            stamp = receive_time.to_msg()
+        stamp = receive_time.to_msg()
 
-            # Extract left and right halves
-            half_width = img.shape[1] // 2
-            left_half = img[:, half_width:]   # Left eye is in right half
-            right_half = img[:, :half_width]  # Right eye is in left half
+        # Extract left and right halves
+        half_width = img.shape[1] // 2
+        left_half = img[:, half_width:]   # Left eye is in right half
+        right_half = img[:, :half_width]  # Right eye is in left half
 
-            # Wide angle: trim halves to output aspect, then downsample to output size
-            wide_x, wide_y, wide_w, wide_h = self._wide_crop(half_width, img.shape[0])
-            left_wide = cv2.resize(left_half[wide_y:wide_y+wide_h, wide_x:wide_x+wide_w],
-                                   (self.output_width, self.output_height), interpolation=cv2.INTER_AREA)
-            right_wide = cv2.resize(right_half[wide_y:wide_y+wide_h, wide_x:wide_x+wide_w],
-                                    (self.output_width, self.output_height), interpolation=cv2.INTER_AREA)
+        # Wide angle: trim halves to output aspect, then downsample to output size
+        wide_x, wide_y, wide_w, wide_h = self._wide_crop(half_width, img.shape[0])
+        left_wide = cv2.resize(left_half[wide_y:wide_y+wide_h, wide_x:wide_x+wide_w],
+                               (self.output_width, self.output_height), interpolation=cv2.INTER_AREA)
+        right_wide = cv2.resize(right_half[wide_y:wide_y+wide_h, wide_x:wide_x+wide_w],
+                                (self.output_width, self.output_height), interpolation=cv2.INTER_AREA)
 
-            # Center crop: extract center region from each half (dynamically calculated)
-            # Center horizontally within each half: (half_width - output_width) / 2
-            # Center vertically: (source_height - output_height) / 2
-            h_offset = (half_width - self.output_width) // 2
-            v_offset = (img.shape[0] - self.output_height) // 2
+        # Center crop: extract center region from each half (dynamically calculated)
+        # Center horizontally within each half: (half_width - output_width) / 2
+        # Center vertically: (source_height - output_height) / 2
+        h_offset = (half_width - self.output_width) // 2
+        v_offset = (img.shape[0] - self.output_height) // 2
 
-            left_center = left_half[v_offset:v_offset+self.output_height, h_offset:h_offset+self.output_width]
-            right_center = right_half[v_offset:v_offset+self.output_height, h_offset:h_offset+self.output_width]
+        left_center = left_half[v_offset:v_offset+self.output_height, h_offset:h_offset+self.output_width]
+        right_center = right_half[v_offset:v_offset+self.output_height, h_offset:h_offset+self.output_width]
 
-            # Publish all 4 streams
-            self._publish_compressed_image(left_wide, self.left_wide_image_pub,
-                                          'left_wide_camera_link', stamp)
-            self._publish_compressed_image(right_wide, self.right_wide_image_pub,
-                                          'right_wide_camera_link', stamp)
-            self._publish_compressed_image(left_center, self.left_center_image_pub,
-                                          'left_center_camera_link', stamp)
-            self._publish_compressed_image(right_center, self.right_center_image_pub,
-                                          'right_center_camera_link', stamp)
+        # Publish all 4 streams
+        self._publish_compressed_image(left_wide, self.left_wide_image_pub,
+                                      'left_wide_camera_link', stamp)
+        self._publish_compressed_image(right_wide, self.right_wide_image_pub,
+                                      'right_wide_camera_link', stamp)
+        self._publish_compressed_image(left_center, self.left_center_image_pub,
+                                      'left_center_camera_link', stamp)
+        self._publish_compressed_image(right_center, self.right_center_image_pub,
+                                      'right_center_camera_link', stamp)
 
-            if self.publish_full:
-                self._publish_compressed_image(left_half[wide_y:wide_y+wide_h, wide_x:wide_x+wide_w],
-                                               self.left_full_image_pub, 'left_full_camera_link', stamp)
-                self._publish_compressed_image(right_half[wide_y:wide_y+wide_h, wide_x:wide_x+wide_w],
-                                               self.right_full_image_pub, 'right_full_camera_link', stamp)
+        if self.publish_full:
+            self._publish_compressed_image(left_half[wide_y:wide_y+wide_h, wide_x:wide_x+wide_w],
+                                           self.left_full_image_pub, 'left_full_camera_link', stamp)
+            self._publish_compressed_image(right_half[wide_y:wide_y+wide_h, wide_x:wide_x+wide_w],
+                                           self.right_full_image_pub, 'right_full_camera_link', stamp)
 
-            # Publish camera info
-            self._publish_camera_info(self.left_wide_info_pub,
-                                     self._left_wide_camera_info_template, stamp)
-            self._publish_camera_info(self.right_wide_info_pub,
-                                     self._right_wide_camera_info_template, stamp)
-            self._publish_camera_info(self.left_center_info_pub,
-                                     self._left_center_camera_info_template, stamp)
-            self._publish_camera_info(self.right_center_info_pub,
-                                     self._right_center_camera_info_template, stamp)
+        # Publish camera info
+        self._publish_camera_info(self.left_wide_info_pub,
+                                 self._left_wide_camera_info_template, stamp)
+        self._publish_camera_info(self.right_wide_info_pub,
+                                 self._right_wide_camera_info_template, stamp)
+        self._publish_camera_info(self.left_center_info_pub,
+                                 self._left_center_camera_info_template, stamp)
+        self._publish_camera_info(self.right_center_info_pub,
+                                 self._right_center_camera_info_template, stamp)
 
-        finally:
-            buf.unmap(map_info)
 
         return Gst.FlowReturn.OK
 
@@ -700,18 +717,15 @@ class GStreamerCameraNode(Node):
             return Gst.FlowReturn.OK
         buf = sample.get_buffer()
         stamp = self.get_clock().now().to_msg()
-        success, map_info = buf.map(Gst.MapFlags.READ)
-        if not success:
+        data = buffer_bytes(buf)
+        if data is None:
             return Gst.FlowReturn.OK
-        try:
-            msg = CompressedImage()
-            msg.header.stamp = stamp
-            msg.header.frame_id = frame_id
-            msg.format = 'jpeg'
-            msg.data = bytes(map_info.data)
-            publisher.publish(msg)
-        finally:
-            buf.unmap(map_info)
+        msg = CompressedImage()
+        msg.header.stamp = stamp
+        msg.header.frame_id = frame_id
+        msg.format = 'jpeg'
+        msg.data = data
+        publisher.publish(msg)
         return Gst.FlowReturn.OK
 
     def _on_new_sample_hardware_left_wide(self, sink):
@@ -723,24 +737,21 @@ class GStreamerCameraNode(Node):
         buf = sample.get_buffer()
         receive_time = self.get_clock().now()
 
-        success, map_info = buf.map(Gst.MapFlags.READ)
-        if not success:
+        data = buffer_bytes(buf)
+        if data is None:
             return Gst.FlowReturn.OK
 
-        try:
-            stamp = receive_time.to_msg()
+        stamp = receive_time.to_msg()
 
-            msg = CompressedImage()
-            msg.header.stamp = stamp
-            msg.header.frame_id = 'left_wide_camera_link'
-            msg.format = 'jpeg'
-            msg.data = bytes(map_info.data)
-            self.left_wide_image_pub.publish(msg)
-            self._auto_gain_update(msg.data)
+        msg = CompressedImage()
+        msg.header.stamp = stamp
+        msg.header.frame_id = 'left_wide_camera_link'
+        msg.format = 'jpeg'
+        msg.data = data
+        self.left_wide_image_pub.publish(msg)
+        self._auto_gain_update(msg.data)
 
-            self._publish_camera_info(self.left_wide_info_pub, self._left_wide_camera_info_template, stamp)
-        finally:
-            buf.unmap(map_info)
+        self._publish_camera_info(self.left_wide_info_pub, self._left_wide_camera_info_template, stamp)
 
         return Gst.FlowReturn.OK
 
@@ -753,23 +764,20 @@ class GStreamerCameraNode(Node):
         buf = sample.get_buffer()
         receive_time = self.get_clock().now()
 
-        success, map_info = buf.map(Gst.MapFlags.READ)
-        if not success:
+        data = buffer_bytes(buf)
+        if data is None:
             return Gst.FlowReturn.OK
 
-        try:
-            stamp = receive_time.to_msg()
+        stamp = receive_time.to_msg()
 
-            msg = CompressedImage()
-            msg.header.stamp = stamp
-            msg.header.frame_id = 'right_wide_camera_link'
-            msg.format = 'jpeg'
-            msg.data = bytes(map_info.data)
-            self.right_wide_image_pub.publish(msg)
+        msg = CompressedImage()
+        msg.header.stamp = stamp
+        msg.header.frame_id = 'right_wide_camera_link'
+        msg.format = 'jpeg'
+        msg.data = data
+        self.right_wide_image_pub.publish(msg)
 
-            self._publish_camera_info(self.right_wide_info_pub, self._right_wide_camera_info_template, stamp)
-        finally:
-            buf.unmap(map_info)
+        self._publish_camera_info(self.right_wide_info_pub, self._right_wide_camera_info_template, stamp)
 
         return Gst.FlowReturn.OK
 
@@ -782,23 +790,20 @@ class GStreamerCameraNode(Node):
         buf = sample.get_buffer()
         receive_time = self.get_clock().now()
 
-        success, map_info = buf.map(Gst.MapFlags.READ)
-        if not success:
+        data = buffer_bytes(buf)
+        if data is None:
             return Gst.FlowReturn.OK
 
-        try:
-            stamp = receive_time.to_msg()
+        stamp = receive_time.to_msg()
 
-            msg = CompressedImage()
-            msg.header.stamp = stamp
-            msg.header.frame_id = 'left_center_camera_link'
-            msg.format = 'jpeg'
-            msg.data = bytes(map_info.data)
-            self.left_center_image_pub.publish(msg)
+        msg = CompressedImage()
+        msg.header.stamp = stamp
+        msg.header.frame_id = 'left_center_camera_link'
+        msg.format = 'jpeg'
+        msg.data = data
+        self.left_center_image_pub.publish(msg)
 
-            self._publish_camera_info(self.left_center_info_pub, self._left_center_camera_info_template, stamp)
-        finally:
-            buf.unmap(map_info)
+        self._publish_camera_info(self.left_center_info_pub, self._left_center_camera_info_template, stamp)
 
         return Gst.FlowReturn.OK
 
@@ -811,23 +816,20 @@ class GStreamerCameraNode(Node):
         buf = sample.get_buffer()
         receive_time = self.get_clock().now()
 
-        success, map_info = buf.map(Gst.MapFlags.READ)
-        if not success:
+        data = buffer_bytes(buf)
+        if data is None:
             return Gst.FlowReturn.OK
 
-        try:
-            stamp = receive_time.to_msg()
+        stamp = receive_time.to_msg()
 
-            msg = CompressedImage()
-            msg.header.stamp = stamp
-            msg.header.frame_id = 'right_center_camera_link'
-            msg.format = 'jpeg'
-            msg.data = bytes(map_info.data)
-            self.right_center_image_pub.publish(msg)
+        msg = CompressedImage()
+        msg.header.stamp = stamp
+        msg.header.frame_id = 'right_center_camera_link'
+        msg.format = 'jpeg'
+        msg.data = data
+        self.right_center_image_pub.publish(msg)
 
-            self._publish_camera_info(self.right_center_info_pub, self._right_center_camera_info_template, stamp)
-        finally:
-            buf.unmap(map_info)
+        self._publish_camera_info(self.right_center_info_pub, self._right_center_camera_info_template, stamp)
 
         return Gst.FlowReturn.OK
     
@@ -855,7 +857,15 @@ class GStreamerCameraNode(Node):
                 self.bus.remove_signal_watch()
             # Set pipeline to NULL
             self.pipeline.set_state(Gst.State.NULL)
-    
+            if not self._stopping:
+                # The pipeline died under us (camera unplugged or re-enumerated:
+                # on 2026-12-08 a USB hub reset gave it a new /dev/video number
+                # and the node sat there publishing nothing). Shut the node
+                # down so launch respawns it and it reopens the camera.
+                self.get_logger().error(
+                    'camera pipeline stopped; shutting down so launch restarts the node')
+                rclpy.try_shutdown()
+
     def _on_bus_message(self, bus, message, loop):
         """Handle GStreamer bus messages"""
         t = message.type
@@ -874,6 +884,7 @@ class GStreamerCameraNode(Node):
     
     def destroy_node(self):
         """Cleanup on shutdown"""
+        self._stopping = True
         # Quit main loop first to stop the pipeline thread
         if self.main_loop and self.main_loop.is_running():
             self.main_loop.quit()
@@ -903,11 +914,11 @@ def main(args=None):
     
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':

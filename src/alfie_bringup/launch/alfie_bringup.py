@@ -440,7 +440,9 @@ def generate_launch_description():
             executable='gstreamer_camera_node',
             name='stereo_camera',
             parameters=[{
-                'device': '/dev/video0',
+                # By id, not /dev/video0: after a USB re-enumeration the camera
+                # can come back as video1 (2026-12-08, hub reset).
+                'device': '/dev/v4l/by-id/usb-3D_USB_Camera_3D_USB_Camera_01.00.00-video-index0',
                 # Dual-resolution mode: capture at max resolution, output 4 streams
                 # 'source_width': 3200,  # Max resolution for ELP H120
                 # 'source_height': 1200,  # Max resolution for ELP H120
@@ -473,7 +475,8 @@ def generate_launch_description():
             emulate_tty=True,
             sigterm_timeout='5',
             sigkill_timeout='10',
-            respawn=True
+            respawn=True,
+            respawn_delay=3.0
         ),
 
         # On-demand visual room recognition service (teachable place recognition).
