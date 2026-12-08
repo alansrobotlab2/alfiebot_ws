@@ -138,6 +138,12 @@ def nav2_nodes(context):
             name='nav2_container', namespace=NS, package='rclcpp_components',
             executable='component_container_isolated', output='screen', emulate_tty=True,
             respawn=True, respawn_delay=2.0, remappings=TF_REMAPS,
+            # The params file on the container process itself: the planner's
+            # global costmap is a node the planner creates inside, and it reads
+            # its parameters from the process arguments, not from the planner
+            # component's. Without this it ran on Nav2's defaults (an empty
+            # 5 m square: no map, no nvblox, no no-go zones; found 2026-12-07).
+            parameters=[nav2_params],
             composable_node_descriptions=servers + [manager]),
         # No-go zones, drop-offs and the velocity gate to the mux (guard); the
         # head along the path while a goal runs (nav_head, mux source "nav");
