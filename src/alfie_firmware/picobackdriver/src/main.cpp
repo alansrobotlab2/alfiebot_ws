@@ -12,6 +12,7 @@
 
 #include <Arduino.h>
 #include "config.h"
+#include "usb_guard.h"
 #include "ros_interface.h"
 #include "motor_control.h"
 #include "driverboard.h"
@@ -47,6 +48,9 @@ void setup() {
  * Runs motor control, encoder reading, odometry, safety monitoring, and LED status
  */
 void loop() {
+    // Reboot if the USB link to the Orin is gone (shared_lib/usb_guard).
+    usbGuardUpdate();
+
     static uint32_t last_control_time = 0;
     uint32_t current_time = millis();
     
