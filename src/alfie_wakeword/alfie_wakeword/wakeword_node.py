@@ -51,7 +51,8 @@ EMBEDDING_MODEL = 'embedding_model.onnx'
 DEFAULT_WAKE_MODELS = ['hey_alfie.onnx', 'alfie.onnx', 'stop.onnx']
 DEFAULT_CANCEL_KEYS = ['stop']
 # Per-model detection thresholds (live-tunable via thr_<key> params).
-DEFAULT_THRESHOLDS = {'hey_alfie': 0.10, 'alfie': 0.20, 'stop': 0.10}
+# v2 models (2026-12-07) score ~0.6-0.9 on real wakes; v1 needed 0.10-0.20.
+DEFAULT_THRESHOLDS = {'hey_alfie': 0.6, 'alfie': 0.5, 'stop': 0.6}
 
 # Energy-gate barge-in: wake-word matching fails during double-talk, but the AEC
 # keeps the mic quiet (~250 RMS residual) while Alfie speaks, so a sustained loud

@@ -46,10 +46,17 @@ Bundled in [`models/`](models/) and loaded **by path** (never downloaded at runt
 
 | File | Role | Default threshold |
 |---|---|---|
-| `hey_alfie.onnx` | wake word | 0.10 |
-| `alfie.onnx` | wake word (short → noisier) | 0.20 |
-| `stop.onnx` | cancel word | 0.10 |
+| `hey_alfie.onnx` | wake word ("hey alfie", "hey, alfie", "hey alfy"…) | 0.6 |
+| `alfie.onnx` | wake word ("alfie", "alfy", "al fee"; short → noisier) | 0.5 |
+| `stop.onnx` | cancel phrase **"alfie stop"** (not bare "stop") | 0.6 |
 | `melspectrogram.onnx`, `embedding_model.onnx` | oww base models | — |
+
+v2 models (2026-12-07), retrained on the PC (goliath, `~/alfie-wakeword`) on ~900 piper
+speakers + Kokoro/VCTK, phrase variants with short pauses, RIR + noise augmentation and
+sound-alike negatives. On held-out voices: hey_alfie 93% recall @0.6 (v1: 58% @0.10),
+alfie 59% @0.5 / 75% @0.3 (v1: 48% @0.20), "alfie stop" 97% @0.5 (v1: 0%). Known false
+fires: alfie on short "yeah"/"well"; hey_alfie on "hey elsie"/"hey albie". v1 models are
+kept in `~/wakeword_v1/`. Next round (v3) adds real Alfie-mic clips from `wakeword_recorder`.
 
 Custom models are the openWakeWord classifier format: input `x [1,16,96]` → `sigmoid [1,1]`.
 Single-file `.onnx` preferred; if a model ships as `.onnx` + external `.onnx.data`, both
@@ -168,9 +175,9 @@ Desktop training work.
 
 ```bash
 # per-model detection thresholds
-ros2 param set /alfie/wakeword_node thr_hey_alfie 0.45
-ros2 param set /alfie/wakeword_node thr_alfie 0.45
-ros2 param set /alfie/wakeword_node thr_stop 0.25
+ros2 param set /alfie/wakeword_node thr_hey_alfie 0.6
+ros2 param set /alfie/wakeword_node thr_alfie 0.5
+ros2 param set /alfie/wakeword_node thr_stop 0.6
 # energy-gate barge-in (threshold MUST be a float, e.g. 1200.0)
 ros2 param set /alfie/wakeword_node barge_energy_threshold 2800.0
 ros2 param set /alfie/wakeword_node barge_hold_hops 2
@@ -196,15 +203,36 @@ mic-RMS readings ≥ 250, throttled. Set false to quiet the logs in production.
 
 ## Known limitations / TODO
 
-- **`stop` model is too short** — it only scores ~0.10–0.18 on the target word (vs 0.45–0.72
-  for `hey alfie`/`alfie`) and ~0 during TTS. Retrain as **"alfie stop"** (a 2-word phrase
-  is far more separable); save as `stop.onnx` for a drop-in swap.
-- **`alfie` is noisier** than `hey alfie` (short word) — kept at a slightly looser threshold.
+- **`alfie` is noisier** than `hey alfie` (short word): v2 fires on some short "yeah"/"well"
+  utterances; raise `thr_alfie` toward 0.7 if that shows up.
 - **The energy gate is environment-sensitive** (see above); the pause-then-decide
   agent logic limits what a false trigger costs. Retrain with TTS-mixed positives for
   robust wake-word barge-in.
 - Wake-word barge-in currently relies on the energy gate; the `stop`/`alfie` models firing
   *during* TTS is not reliable and shouldn't be depended on until retrained.
+
+## Real-speech clips and model A/B (`wakeword_recorder`)
+
+The models are trained on synthetic piper speech only. `wakeword_recorder` records
+real clips through Alfie's own mic chain (`audio_frames`, after AEC) to add to the
+next training run, and scores any set of models on them:
+
+```bash
+# prompted takes (phrasing + where to stand); 16 kHz mono int16 WAVs
+ros2 run alfie_wakeword wakeword_recorder record --label hey_alfie --count 60
+ros2 run alfie_wakeword wakeword_recorder record --label alfie --count 60
+ros2 run alfie_wakeword wakeword_recorder record --label alfie_stop --count 30
+ros2 run alfie_wakeword wakeword_recorder record --label near_miss --count 40
+# room audio without wake words (TV, talk): negatives + false-accept test
+ros2 run alfie_wakeword wakeword_recorder background --minutes 20
+# per-label peak scores, recall at thresholds, false fires/hour on background
+ros2 run alfie_wakeword wakeword_recorder score                      # installed models
+ros2 run alfie_wakeword wakeword_recorder score --models ~/wakeword_v2 --models <old dir>
+```
+
+Clips land in `~/alfie_ww_real/` in the trainer's layout: `hey_alfie/pos`, `alfie/pos`,
+`stop/pos` (2.0 s, word end-aligned with 0.2 s tail, since oww scores the last ~1.3 s),
+`neg_clips` (sound-alikes) and `neg_stream` (long room audio, including Alfie's own TTS).
 
 ## Dependencies
 
