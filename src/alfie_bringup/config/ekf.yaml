@@ -6,14 +6,16 @@
 #  - The BNO085 gyro z is the yaw rate (right sign, imu_link is base_link
 #    turned 180 deg about z), bias ~1e-5 rad/s and noise ~7e-4 rad/s at rest;
 #    its integral matches the chip's own fused quaternion within 1 %.
-# Measured 2026-12-06 with `odom_check spin` (360 deg each way, ending on the
-# tape mark): the gyro's scale is right.
+# The gyro reads 0.48 % low about z (measured 2026-12-08 against the camera
+# over 5 turns each way; one turn against a tape mark could not show it).
+# imu_bridge corrects it (yaw_rate_scale), so /alfie/imu is the real rate.
 # The wheel odometry (low/odom) is in real metres and radians: the drive
 # board's firmware takes the pose from the encoder counts and the velocity
 # from a 65 ms window, at a distance per count and a rotation lever arm
 # measured with odom_check (picomecanumdriver config.h; README "Odometry").
-# Against the gyro it reads 1.006 over 360 deg turns, against a tape 0.991
-# and 1.015 over 0.55 m.
+# Against the uncorrected gyro it reads 1.006 over 360 deg turns, against the
+# real turn 1.004 to 1.007 (2026-12-08), against a tape 0.991 and 1.015 over
+# 0.55 m.
 # So yaw comes from the gyro: wheel vyaw is fused only at variance 0.25
 # (gyro 0.0004, i.e. >99.8 % gyro) so the wheels hold yaw if the IMU drops
 # out instead of the filter coasting on its last turn rate.

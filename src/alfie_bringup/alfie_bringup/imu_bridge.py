@@ -42,6 +42,13 @@ class ImuBridge(Node):
         self.declare_parameter('orientation_covariance', [0.0025, 0.0025, 0.0025])
         self.declare_parameter('angular_velocity_covariance', [0.0004, 0.0004, 0.0004])
         self.declare_parameter('linear_acceleration_covariance', [0.04, 0.04, 0.04])
+        # This BNO085's gyro reads low about z: measured 2026-12-08 against the
+        # camera over 5 turns in place (0.3 and 0.6 rad/s, both directions), the
+        # chip's fused heading came out 0.46 to 0.51 % short of the real turn,
+        # the same at both speeds. Uncorrected, the first house map's heading
+        # was 52 deg off after 34 net turns. Only z was measured; x and y pass
+        # through as they are.
+        self.declare_parameter('yaw_rate_scale', 1.0048)
 
         self.frame_id = self.get_parameter('frame_id').get_parameter_value().string_value
         backstate_topic = self.get_parameter('backstate_topic').get_parameter_value().string_value
@@ -70,9 +77,12 @@ class ImuBridge(Node):
                        history=HistoryPolicy.KEEP_LAST, depth=10))
         self.create_subscription(BackState, backstate_topic, self._on_backstate, sensor_qos)
 
+        self._yaw_rate_scale = float(self.get_parameter('yaw_rate_scale').value)
+
         self._warned_empty = False
         self.get_logger().info(
-            f'imu_bridge up: "{backstate_topic}".imu -> "{imu_topic}" (frame_id={self.frame_id})')
+            f'imu_bridge up: "{backstate_topic}".imu -> "{imu_topic}" (frame_id={self.frame_id}, '
+            f'yaw rate x {self._yaw_rate_scale})')
 
     @staticmethod
     def _diag(vals):
@@ -99,7 +109,7 @@ class ImuBridge(Node):
 
         imu.angular_velocity.x = g.angular_velocity_x
         imu.angular_velocity.y = g.angular_velocity_y
-        imu.angular_velocity.z = g.angular_velocity_z
+        imu.angular_velocity.z = g.angular_velocity_z * self._yaw_rate_scale
 
         imu.linear_acceleration.x = g.linear_acceleration_x
         imu.linear_acceleration.y = g.linear_acceleration_y

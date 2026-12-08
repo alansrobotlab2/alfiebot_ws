@@ -38,9 +38,13 @@ which Nav2 reads (RTAB-Map takes the TF):
   `base_footprint` (the firmware's +x is forward; the URDF's `base_link` is
   turned 90 degrees), giving `low/odom_cov`.
 
-Yaw comes from the gyro: its integral matches the BNO085's own quaternion to
-within 1 %, and a 360 degree turn by it ends on a floor mark. The wheels' yaw
-rate is weighted at under 0.2 %, so it only holds yaw while the IMU is missing.
+Yaw comes from the gyro. The wheels' yaw rate is weighted at under 0.2 %, so
+it only holds yaw while the IMU is missing. The BNO085 reads 0.48 % low about
+z (its own fused heading too): measured 2026-12-08 against the camera over 5
+turns in place at 0.3 and 0.6 rad/s, both directions. `imu_bridge` multiplies
+the yaw rate by `yaw_rate_scale` (1.0048) to correct it. A single turn against
+a floor mark cannot show an error this size (1.7 degrees); over a mapping
+drive with 34 net turns it was 52 degrees.
 
 Commands (`low/mecanumdrive`) and odometry (`low/odom`) are real metres and
 radians, and nothing in ROS rescales either. The scale is calibrated in the
