@@ -42,6 +42,7 @@ reset needs the rule's 214b:7250 hub entry.
 """
 import fcntl
 import os
+import threading
 import time
 from dataclasses import dataclass
 from typing import Callable, Dict, Optional
@@ -135,6 +136,51 @@ def usb_reset(node_path: str) -> None:
         fcntl.ioctl(fd, USBDEVFS_RESET, 0)
     finally:
         os.close(fd)
+
+
+class ResetRunner:
+    """Runs each USB reset in its own thread.
+
+    A reset can block in the kernel for a long time: on 2026-12-08 a device
+    reset of the back queued behind the kernel's failing enumeration of the
+    head on the same hub, and the monitor sat in uninterruptible sleep, unable
+    to do the hub reset that would have fixed the head. With resets off the
+    timer thread, the monitor keeps watching and a hub reset can go ahead
+    while a device reset hangs. A target is never reset twice at once.
+    """
+
+    def __init__(self, reset_fn=None):
+        self._reset = reset_fn or usb_reset
+        self._lock = threading.Lock()
+        self._busy: Dict[str, float] = {}   # node path -> start (monotonic)
+
+    def busy_since(self, node_path: str) -> Optional[float]:
+        with self._lock:
+            return self._busy.get(node_path)
+
+    def start(self, node_path: str, done: Callable[[Optional[str], float], None]) -> bool:
+        """Reset node_path in the background; done(error or None, seconds).
+
+        Returns False, starting nothing, if that node is already being reset."""
+        with self._lock:
+            if node_path in self._busy:
+                return False
+            self._busy[node_path] = time.monotonic()
+
+        def run():
+            t0 = time.monotonic()
+            err = None
+            try:
+                self._reset(node_path)
+            except OSError as e:
+                err = str(e)
+            finally:
+                with self._lock:
+                    self._busy.pop(node_path, None)
+            done(err, time.monotonic() - t0)
+
+        threading.Thread(target=run, name=f'usb_reset {node_path}', daemon=True).start()
+        return True
 
 
 @dataclass
@@ -285,6 +331,7 @@ class PicoLinkMonitor(Node):
         self.hub_watch = HubWatch(p('hub_stuck_sec'), p('hub_retry_sec'),
                                   p('hub_max_retry_sec'), p('hub_max_resets'))
         self.ports: Dict[str, str] = dict(DEFAULT_PORTS)
+        self.resets = ResetRunner()
         for name, (_, topic, msg_type) in PICOS.items():
             self.create_subscription(msg_type, topic, self._on_state(name),
                                      qos_profile_sensor_data)
@@ -318,12 +365,25 @@ class PicoLinkMonitor(Node):
                 if not enabled:
                     self.get_logger().warn(f'{name}: {detail} (disabled, not resetting)')
                     continue
-                try:
-                    usb_reset(usb)
-                    self.get_logger().warn(f'{name}: {detail}: reset {usb} ({tty})')
-                except OSError as e:
-                    self.get_logger().error(f'{name}: {detail}: reset {usb} failed: {e}')
+                self._start_reset(usb, f'{name}: {detail}: reset {usb} ({tty})')
         self._tick_hubs(now, enabled)
+
+    def _start_reset(self, node: str, what: str, hint: str = ''):
+        log = self.get_logger()
+
+        def done(err, sec):
+            took = f' (took {sec:.1f} s)' if sec >= 2.0 else ''
+            if err:
+                log.error(f'{what} failed{took}: {err}{hint}')
+            else:
+                log.info(f'{what}: done{took}')
+
+        since = self.resets.busy_since(node)
+        if since is not None:
+            log.warn(f'{what}: skipped, a reset of {node} has been stuck in the '
+                     f'kernel for {time.monotonic() - since:.0f} s')
+        elif self.resets.start(node, done):
+            log.warn(what)
 
     def _tick_hubs(self, now: float, enabled: bool):
         for name, (tty, _, _) in PICOS.items():
@@ -349,15 +409,11 @@ class PicoLinkMonitor(Node):
                     self.get_logger().warn(f'{detail} (disabled, not resetting)')
                     continue
                 node = usb_node_for_device(hub)
-                try:
-                    if node is None:
-                        raise OSError(f'hub {hub} not found')
-                    usb_reset(node)
-                    self.get_logger().warn(f'{detail}: reset {node}')
-                except OSError as e:
-                    self.get_logger().error(
-                        f'{detail}: reset {node} failed: {e} (hub access: '
-                        '99-alfie-pico.rules, 214b:7250)')
+                if node is None:
+                    self.get_logger().error(f'{detail}: hub {hub} not found')
+                    continue
+                self._start_reset(node, f'{detail}: reset {node}',
+                                  ' (hub access: 99-alfie-pico.rules, 214b:7250)')
 
 
 def main(args=None):

@@ -135,3 +135,34 @@ def test_back_gets_longer_silence_for_calibration():
     assert w.check('back', 20, True)[0] is None        # homing: up to 20 s
     assert w.check('head', 20, True)[0] == 'reset'
     assert w.check('back', 25, True)[0] == 'reset'
+
+
+def test_reset_runner_does_not_block_and_skips_busy_target():
+    import threading
+    from alfie_bringup.pico_link_monitor import ResetRunner
+    release = threading.Event()
+    calls, results = [], []
+
+    def fake_reset(node):
+        calls.append(node)
+        if node == 'stuck':
+            release.wait(5)
+        elif node == 'bad':
+            raise OSError('gone')
+
+    r = ResetRunner(fake_reset)
+    done = threading.Event()
+    assert r.start('stuck', lambda e, s: (results.append(('stuck', e)), done.set()))
+    assert r.busy_since('stuck') is not None
+    assert not r.start('stuck', lambda e, s: None)       # never twice at once
+    ok = threading.Event()
+    assert r.start('hub', lambda e, s: (results.append(('hub', e)), ok.set()))
+    assert ok.wait(2)                                    # hub reset not held up
+    bad = threading.Event()
+    assert r.start('bad', lambda e, s: (results.append(('bad', e)), bad.set()))
+    assert bad.wait(2)
+    release.set()
+    assert done.wait(2)
+    assert r.busy_since('stuck') is None
+    assert ('hub', None) in results and ('bad', 'gone') in results
+    assert calls.count('stuck') == 1
