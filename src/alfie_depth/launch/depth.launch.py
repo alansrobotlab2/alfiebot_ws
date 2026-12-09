@@ -14,13 +14,16 @@ Stereo depth + occupancy mapping (Isaac ROS 4.6 ESS + nvblox).
 Everything lives under /alfie/depth. Layers on top of the running bringup, which
 provides the camera streams, odom -> base_footprint and the robot TF (/alfie/tf).
 
-    ros2 run alfie_depth depth                 # supervised: restarts after a crash
+    ros2 run alfie_depth depth                 # supervised: restarts after a crash or a stall
     ros2 launch alfie_depth depth.launch.py    # one run; ends if the container dies
     ros2 launch alfie_depth depth.launch.py stream:=wide      # the 352x256 GR00T stream
     ros2 launch alfie_depth depth.launch.py allow_uncalibrated:=true   # smoke test
 
-A container crash dumps core (apport, /var/crash) and ends the launch; the
-`depth` supervisor starts it again (~20 s to depth, the nvblox map restarts).
+A container crash dumps core (apport: every core in /var/lib/apport/coredump,
+a report in /var/crash only while no earlier one of the same program is
+there) and ends the launch; the `depth` supervisor starts it again (~20 s to depth, the nvblox map restarts). It also
+restarts a launch that is up without producing depth while camera frames
+arrive (supervise.py).
 
 Why full: depth error grows as z^2 / (f * baseline) per pixel of disparity error.
 On the 352-wide stream (f ~ 130 px, 6 cm baseline) 2 m is only ~4 px of disparity,
