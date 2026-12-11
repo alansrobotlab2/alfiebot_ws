@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-Stereo depth + occupancy mapping (Isaac ROS 4.6 ESS + nvblox).
+Stereo depth + occupancy mapping (C-Fast-FoundationStereo or Isaac ROS 4.6 ESS + nvblox).
 
     stereo_camera/{left,right}_full (JPEG, 800x582 @ 30 fps)      stream:=full (default)
     stereo_camera/{left,right}_wide (JPEG, 352x256 @ 30 fps)      stream:=wide
-      -> stereo_decode   (pair, throttle to rate_hz, decode, calibrated CameraInfo)
+      -> stereo_decode   (pair, throttle to rate_hz, or groot_rate_hz during a GR00T
+                          run; decode; calibrated CameraInfo)
       -> RectifyNode x2  (GPU)
-      -> ESS             (format -> resize -> normalize -> TensorRT -> decoder)
-                         full: ESS at 960x576; wide: light ESS at 480x288
-                         model:=fast_foundationstereo: C-Fast-FoundationStereo at
-                         960x576 instead, full stream only, no confidence output
+      -> stereo network  (format -> resize -> normalize -> TensorRT -> decoder)
+                         model:=fast_foundationstereo (default): C-Fast-FoundationStereo
+                         at 480x288, full stream only, no confidence output;
+                         model:=ess: ESS at 960x576 (full) or light ESS at 480x288 (wide)
       -> DisparityToDepth (depth_raw)
       -> depth_filter    (edge filter -> depth; + motion gate -> depth_mapped)
       -> nvblox          (depth_mapped; TSDF in odom -> floor-plan grid on /alfie/depth/occupancy_grid)
@@ -21,11 +22,11 @@ provides the camera streams, odom -> base_footprint and the robot TF (/alfie/tf)
     ros2 launch alfie_depth depth.launch.py    # one run; ends if the container dies
     ros2 launch alfie_depth depth.launch.py stream:=wide      # the 352x256 GR00T stream
     ros2 launch alfie_depth depth.launch.py allow_uncalibrated:=true   # smoke test
-    ros2 launch alfie_depth depth.launch.py model:=fast_foundationstereo   # see MODELS
+    ros2 launch alfie_depth depth.launch.py model:=ess    # the old network; see MODELS
 
 A container crash dumps core (apport: every core in /var/lib/apport/coredump,
 a report in /var/crash only while no earlier one of the same program is
-there) and ends the launch; the `depth` supervisor starts it again (~20 s to depth, the nvblox map restarts). It also
+there) and ends the launch; the `depth` supervisor starts it again (~10-20 s to depth, the nvblox map restarts). It also
 restarts a launch that is up without producing depth while camera frames
 arrive (supervise.py).
 
@@ -37,7 +38,8 @@ left.yaml in alfie_bringup/config/stereo_calibration).
 
 The resize to the model size does not keep the image aspect; ResizeNode scales fx and
 fy separately so the depth stays metric, the network just sees a slightly stretched
-image. The GR00T server shares the GPU: keep rate_hz modest and check its RTT.
+image. The GR00T server shares the GPU: keep rate_hz modest and check its RTT
+(groot_busy.py has the measurements).
 """
 
 import os
@@ -69,10 +71,15 @@ STREAMS = {
 # The stereo network. ESS: its file depends on the stream (STREAMS 'model'),
 # emits disparity + confidence and needs NVIDIA's plugin library.
 # C-Fast-FoundationStereo (setup/install_fast_foundationstereo.sh; NVIDIA Open
-# Model Agreement): one 960x576 engine built from the dynamic-size ONNX, ImageNet
-# normalisation done by ImageNormalizeNode (not in the graph), disparity only, so
-# there is no confidence threshold. Heavier than ESS; its rate_hz default is what
-# it keeps up with on the Orin.
+# Model Agreement): engines built from the dynamic-size ONNX at a fixed size
+# ('model_size' overrides the stream's), ImageNet normalisation done by
+# ImageNormalizeNode (not in the graph), disparity only, so there is no
+# confidence threshold. Its rate_hz default is what it keeps up with on the Orin.
+# Measured on the same 30 recorded pairs (2026-12-11; per-pixel std over 30
+# frames at 1-1.5 / 1.5-2 / 2-3 m): ESS 960x576 2.9 / 6.6 / 11.3 cm, floor RMS
+# 1.5 cm; Fast-FS 480x288 1.4 / 2.1 / 6.4 cm, floor RMS 0.3 cm, 61 ms a pair
+# with the GPU to itself; Fast-FS 960x576 0.7 / 1.3 / 6.7 cm but 225 ms a pair,
+# and it failed on a far hallway at this source resolution.
 MODELS = {
     'ess': {
         'dir': ESS_DIR, 'plugin': 'plugins/aarch64/ess_plugins.so',
@@ -80,19 +87,29 @@ MODELS = {
         'inputs': ['input_left', 'input_right'],
         'outputs': ['output_left', 'output_conf'],
         'rate_hz': 10.0,
+        # Unchanged during GR00T runs; it adds ~40 ms to a GR00T round trip
+        # (131 -> 170 ms median). groot_rate_hz:=0.1 would take that back.
+        'groot_rate_hz': 0.0,
     },
     'fast_foundationstereo': {
-        'dir': FFS_DIR, 'plugin': None, 'file': 'fast_foundationstereo_576x960',
-        # The engine is prebuilt at 960x576 from the dynamic-size ONNX; the
+        'dir': FFS_DIR, 'plugin': None, 'file': 'fast_foundationstereo_288x480',
+        'model_size': (480, 288),
+        # The engine is prebuilt from the dynamic-size ONNX at this size; the
         # TensorRT node only reads the ONNX if the engine is missing.
         'onnx': 'c_fast_foundationstereo_bp2_dynhw.onnx',
         'mean': [123.675, 116.28, 103.53], 'stddev': [58.395, 57.12, 57.375],
         'inputs': ['left_image', 'right_image'],
         'outputs': ['disparity'],
-        'rate_hz': 2.0,
+        'rate_hz': 8.0,
+        # A frame every 10 s while GR00T drives: at even 1 Hz one GR00T request
+        # in five overlapped a frame and came back ~100 ms late (groot_busy.py).
+        'groot_rate_hz': 0.1,
         'streams': ('full',),
     },
 }
+MODELS['fast_foundationstereo_960'] = {
+    **MODELS['fast_foundationstereo'],
+    'file': 'fast_foundationstereo_576x960', 'model_size': (960, 576), 'rate_hz': 2.0}
 
 # Isaac ROS 4.x nodes each preallocate an output pool, by default 40 blocks of
 # 9.2 MB (a 1920x1200 RGBA frame): 369 MB per node, ~3 GB for this pipeline
@@ -173,7 +190,7 @@ def build(context):
     if stream not in net.get('streams', STREAMS):
         raise RuntimeError(f'{model} runs on the {"/".join(net["streams"])} stream only')
     model_file = os.path.join(net['dir'], net.get('file', cfg['model']))
-    image, model_size = cfg['image'], cfg['model_size']
+    image, model_size = cfg['image'], net.get('model_size', cfg['model_size'])
     b = frame_bytes(model_size)
 
     calib_dir = os.path.join(
@@ -182,6 +199,8 @@ def build(context):
         get_package_share_directory('alfie_depth'), 'config', 'nvblox.yaml')
 
     rate_hz = LaunchConfiguration('rate_hz').perform(context) or str(net['rate_hz'])
+    groot_rate_hz = (LaunchConfiguration('groot_rate_hz').perform(context)
+                     or str(net['groot_rate_hz']))
     allow_uncalibrated = LaunchConfiguration('allow_uncalibrated')
     threshold = LaunchConfiguration('threshold')
     use_nvblox = LaunchConfiguration('use_nvblox')
@@ -197,6 +216,7 @@ def build(context):
             'left_yaml': os.path.join(calib_dir, f"left{cfg['yaml']}.yaml"),
             'right_yaml': os.path.join(calib_dir, f"right{cfg['yaml']}.yaml"),
             'rate_hz': float(rate_hz),
+            'groot_rate_hz': float(groot_rate_hz),
             'allow_uncalibrated': allow_uncalibrated,
             'stamp_offset_s': ParameterValue(LaunchConfiguration('stamp_offset_s'),
                                              value_type=float),
@@ -328,6 +348,14 @@ def build(context):
         # ("malloc_consolidate(): unaligned fastbin chunk detected"); a 30 min
         # replay of recorded frames did not reproduce it.
         prefix='prlimit --core=unlimited choom -n 1000 --',
+        # nvblox_ros ships its CUDA kernels for sm_75 only, so the driver
+        # compiles them for the Orin's sm_87 at load and caches the result.
+        # The shared cache (~/.nv/ComputeCache) was full (1.1 GB: torch,
+        # TensorRT, MLC), the kernels kept being evicted, and every start spent
+        # 59-86 s compiling with the whole container blocked behind it
+        # (2026-12-11; 0.3 s when cached). Its own cache keeps them.
+        additional_env={'CUDA_CACHE_PATH': os.path.expanduser('~/.nv/ComputeCache_depth'),
+                        'CUDA_CACHE_MAXSIZE': str(2 * 1024 ** 3)},
         composable_node_descriptions=rectify + ess,
     )
 
@@ -359,7 +387,9 @@ def build(context):
 
     return [LogInfo(msg=f"depth: {stream} stream {image[0]}x{image[1]} -> "
                         f"{os.path.basename(model_file)} {model_size[0]}x{model_size[1]} "
-                        f"at {rate_hz} Hz"),
+                        f"at {rate_hz} Hz"
+                        + (f", {groot_rate_hz} Hz during GR00T runs"
+                           if float(groot_rate_hz) > 0 else "")),
             stereo_decode, depth_filter, container, points, nvblox, on_container_exit]
 
 
@@ -368,12 +398,20 @@ def generate_launch_description():
         DeclareLaunchArgument('stream', default_value='full',
                               description='full: 800x582 eyes + ESS 960x576 (default); '
                                           'wide: 352x256 GR00T stream + light ESS 480x288'),
-        DeclareLaunchArgument('model', default_value='ess',
-                              description='Stereo network: ess (default) or '
-                                          'fast_foundationstereo (full stream only).'),
+        # Fast-FS by default (2026-12-11): 2-3x less depth noise than ESS, and
+        # with ESS the floor came out rolled 5-6 deg and 2-5 cm high in TF; with
+        # Fast-FS within ~1.3 deg and 2 cm. ~6 Hz live against ESS's ~10.
+        DeclareLaunchArgument('model', default_value='fast_foundationstereo',
+                              description='Stereo network: fast_foundationstereo (480x288, '
+                                          'default), fast_foundationstereo_960, or ess '
+                                          '(Fast-FS: full stream only).'),
         DeclareLaunchArgument('rate_hz', default_value='',
                               description='Stereo pairs per second into the network/nvblox '
-                                          '(default: the model\'s, ESS 10, Fast-FoundationStereo 2).'),
+                                          '(default: the model\'s: ESS 10, Fast-FS 8, Fast-FS 960 2).'),
+        DeclareLaunchArgument('groot_rate_hz', default_value='',
+                              description='Stereo pairs per second while a GR00T run is '
+                                          'in progress; 0 = rate_hz (default: the '
+                                          'model\'s: ESS 0, Fast-FS 0.1).'),
         DeclareLaunchArgument('allow_uncalibrated', default_value='false',
                               description='Fabricate CameraInfo when the calibration '
                                           'YAMLs are missing (NOT metric).'),
@@ -389,7 +427,9 @@ def generate_launch_description():
                                           'pixel, as a fraction of the depth.'),
         DeclareLaunchArgument('motion_gate', default_value='true',
                               description='Keep frames taken while turning out of nvblox.'),
-        DeclareLaunchArgument('max_map_rate', default_value='0.6',
+        # 1.0: frames taken at up to 1 rad/s land as close to the still map as
+        # slower ones (head pans, 2026-12-11), so only faster turns are dropped.
+        DeclareLaunchArgument('max_map_rate', default_value='1.0',
                               description='Motion gate: camera rotation rate (rad/s) above '
                                           'which a frame is not mapped.'),
         DeclareLaunchArgument('use_nvblox', default_value='true'),

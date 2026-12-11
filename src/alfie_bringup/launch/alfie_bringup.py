@@ -112,8 +112,9 @@ def generate_launch_description():
             'launch_episode_manager', default_value='true',
             description='Start the GR00T episode manager (alfie_gr00t episode_manager)'),
 
-        # Stereo depth + nvblox (alfie_depth): ESS on the full-resolution eyes,
-        # ~4 GB, first in line for the OOM killer. Run through its supervisor,
+        # Stereo depth + nvblox (alfie_depth): Fast-FoundationStereo on the
+        # full-resolution eyes (one frame every 10 s while GR00T drives, as the
+        # two share the GPU), ~3 GB, first in line for the OOM killer. Run through its supervisor,
         # which restarts the whole pipeline after a container crash (launch
         # respawn would bring the container back without its components).
         DeclareLaunchArgument(

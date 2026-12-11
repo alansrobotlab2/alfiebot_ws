@@ -26,11 +26,13 @@ import cv2
 import numpy as np
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, CompressedImage, Image
+from std_msgs.msg import Bool, String
 
 from alfie_bringup.stereo_camera_info_pub import load_camera_info
+from alfie_depth.groot_busy import GrootBusy
 from alfie_depth.urdf_geometry import stereo_baseline_m
 
 PAIR_TOLERANCE_S = 0.010  # eyes are ~1 ms apart; frame period is 33 ms
@@ -76,6 +78,11 @@ class StereoDecodeNode(Node):
         # stamp_offset_s earlier than the camera's stamp (measured: see
         # scripts/camera_lag.py).
         self.declare_parameter('stamp_offset_s', 0.0)
+        # Rate while a GR00T run is in progress (GPU shared with the policy, see
+        # groot_busy.py); 0 = rate_hz throughout. Keep it above 1/45 Hz: the
+        # depth supervisor restarts a pipeline that is silent for 45 s.
+        self.declare_parameter('groot_rate_hz', 0.0)
+        self.declare_parameter('groot_client', '/alfie/groot_client')
 
         gp = lambda n: self.get_parameter(n).value  # noqa: E731
         self._offset_ns = int(round(gp('stamp_offset_s') * 1e9))
@@ -84,6 +91,11 @@ class StereoDecodeNode(Node):
         # Half a camera frame of slack so 10 Hz on a 30 fps stream is every 3rd
         # frame (99.9 ms), not every 4th.
         self._period_ns = int(1e9 / gp('rate_hz')) - int(0.015 * 1e9)
+        groot_rate = gp('groot_rate_hz')
+        self._groot_period_ns = (int(1e9 / groot_rate) - int(0.015 * 1e9)
+                                 if groot_rate > 0 else self._period_ns)
+        self._groot = GrootBusy()
+        self._was_busy = False
         self._allow_uncalibrated = gp('allow_uncalibrated')
         self._hfov = gp('uncalibrated_hfov_deg')
         self._baseline = gp('uncalibrated_baseline_m')
@@ -118,7 +130,18 @@ class StereoDecodeNode(Node):
                                  self._on_left, qos_profile_sensor_data)
         self.create_subscription(CompressedImage, gp('right_topic'),
                                  self._on_right, qos_profile_sensor_data)
-        self.get_logger().info(f'stereo_decode up at {gp("rate_hz")} Hz')
+        if groot_rate > 0:
+            ctl = QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE)
+            client = gp('groot_client')
+            self.create_subscription(
+                Bool, f'{client}/activate',
+                lambda m: self._groot.on_activate(m.data, self._now_s()), ctl)
+            self.create_subscription(
+                String, f'{client}/status',
+                lambda m: self._groot.on_status(m.data, self._now_s()), ctl)
+        self.get_logger().info(
+            f'stereo_decode up at {gp("rate_hz")} Hz'
+            + (f', {groot_rate} Hz during GR00T runs' if groot_rate > 0 else ''))
 
     def _load(self, path, frame_id, side):
         if not path or not os.path.isfile(path):
@@ -127,6 +150,9 @@ class StereoDecodeNode(Node):
         info = load_camera_info(path, frame_id)
         self.get_logger().info(f'loaded {side} calibration: {path} ({info.width}x{info.height})')
         return info
+
+    def _now_s(self):
+        return self.get_clock().now().nanoseconds * 1e-9
 
     def _on_left(self, msg):
         self._last_left = msg
@@ -145,7 +171,12 @@ class StereoDecodeNode(Node):
         if abs(t_left - t_right) > PAIR_TOLERANCE_S * 1e9:
             return
         self._last_left = self._last_right = None
-        if t_left - self._last_pub_ns < self._period_ns:
+        busy = self._groot.busy(self._now_s())
+        if busy != self._was_busy:
+            self._was_busy = busy
+            self.get_logger().info('GR00T run started: depth slowed down' if busy
+                                   else 'GR00T run over: depth back to full rate')
+        if t_left - self._last_pub_ns < (self._groot_period_ns if busy else self._period_ns):
             return
         self._last_pub_ns = t_left
 

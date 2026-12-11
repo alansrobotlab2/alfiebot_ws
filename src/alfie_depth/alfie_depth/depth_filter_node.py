@@ -76,7 +76,7 @@ class DepthFilterNode(Node):
         self.declare_parameter('edge_rel', 0.05)
         self.declare_parameter('edge_dilate_px', 1)
         self.declare_parameter('motion_gate', True)
-        self.declare_parameter('max_map_rate', 0.6)       # rad/s
+        self.declare_parameter('max_map_rate', 1.0)       # rad/s
         self.declare_parameter('gate_window_s', 0.1)
         self.declare_parameter('fixed_frame', 'odom')
         self.declare_parameter('stats_period_s', 30.0)

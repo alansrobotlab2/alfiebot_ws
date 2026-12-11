@@ -27,7 +27,12 @@ RESTART_S = 5.0
 QUICK_S = 60.0          # a run shorter than this counts as failing to start
 MAX_BACKOFF_S = 120.0
 
-GRACE_S = 90.0          # a start is given this long (depth takes ~20 s)
+# A start is given this long. Depth is normally up in 10-20 s, but nvblox's
+# CUDA kernels are compiled for the Orin at load when they are not in the
+# depth container's kernel cache (first start, or after a CUDA driver update):
+# that start took 156 s on 2026-12-11, and the old 90 s grace killed such
+# starts just before they would have worked.
+GRACE_S = 180.0
 STALL_S = 45.0          # camera frames this long with no depth: stalled
 INPUT_GAP_S = 2.0       # no camera frame for this long: the camera is out
 MAX_GRACE_S = 900.0     # stalled starts in a row double the grace up to this
