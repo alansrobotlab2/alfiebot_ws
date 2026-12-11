@@ -25,6 +25,16 @@ source install/setup.bash
 ros2 launch alfie_bringup alfie_bringup.py
 ```
 
+Without the talking agent (no LLM server, agent, ASR or wakeword; about 27 GB
+more free memory for depth, nav or GR00T work):
+
+```bash
+ros2 launch alfie_bringup alfie_bringup_noagent.py
+```
+
+Same as `alfie_bringup.py launch_agent:=false`; other launch arguments still
+apply.
+
 ## Odometry
 
 Either way the result is the `odom -> base_footprint` TF and `/alfie/odom`,
@@ -181,6 +191,7 @@ See: [systemd/README.md](systemd/README.md)
 ## Package Contents
 
 - `launch/alfie_bringup.py` - Main launch file
+- `launch/alfie_bringup_noagent.py` - Main launch without the LLM agent
 - `systemd/` - Autostart service files
   - `alfiebot.service` - Systemd service unit file
   - `install.sh` - Installation script

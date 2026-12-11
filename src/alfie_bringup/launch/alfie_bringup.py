@@ -63,6 +63,13 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'tts_voice', default_value='sam',
             description='Libra voice: nina sofia aliya maya omar jon bob sam'),
+        # The talking agent: MLC LLM server (~25 GB of GPU memory), agent_node,
+        # and the ASR and wakeword nodes that only feed it. Off leaves ~27 GB
+        # free for depth/nav/GR00T work: alfie_bringup_noagent.py, or
+        # launch_agent:=false. TTS stays (robot_init's startup sounds use it).
+        DeclareLaunchArgument(
+            'launch_agent', default_value='true',
+            description='Start the LLM, agent, ASR and wakeword nodes'),
         DeclareLaunchArgument(
             'launch_init', default_value='true',
             description='Run robot_init at startup (head zero, arm tuck, back calibration)'),
@@ -371,6 +378,7 @@ def generate_launch_description():
             package='alfie_asr',
             namespace='alfie',
             executable='parakeet_asr_node',
+            condition=IfCondition(LaunchConfiguration('launch_agent')),
             name='asr_node',
             output='screen',
             emulate_tty=True,
@@ -383,6 +391,7 @@ def generate_launch_description():
             package='alfie_wakeword',
             namespace='alfie',
             executable='wakeword_node',
+            condition=IfCondition(LaunchConfiguration('launch_agent')),
             name='wakeword_node',
             output='screen',
             emulate_tty=True,
@@ -395,6 +404,7 @@ def generate_launch_description():
             package='alfie_llm',
             namespace='alfie',
             executable='mlc_llm_serve_node',
+            condition=IfCondition(LaunchConfiguration('launch_agent')),
             name='mlc_llm_node',
             # Prefix-cache settings: a turn continues the previous turn's cached
             # sequence (by fork, so a barge-in does not destroy it). Pairs with
@@ -417,6 +427,7 @@ def generate_launch_description():
             package='alfie_agent',
             namespace='alfie',
             executable='agent_node',
+            condition=IfCondition(LaunchConfiguration('launch_agent')),
             name='agent_node',
             # Whose facts a first-person question ("what's my...") loads.
             parameters=[{'primary_user': 'Alan',
