@@ -51,7 +51,7 @@ import rclpy
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import Imu
 
 # picomecanumdriver config.h, for the advice printed when a ratio is off.
@@ -185,10 +185,12 @@ class OdomCheck(Node):
         self.image = self.depth = self.k = None
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer, self)
+        # Reliable: best-effort loses most multi-MB images between processes.
+        big = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE)
         self.create_subscription(Image, f'{DEPTH}/left/image_resize',
-                                 lambda m: setattr(self, 'image', m), qos_profile_sensor_data)
+                                 lambda m: setattr(self, 'image', m), big)
         self.create_subscription(Image, f'{DEPTH}/depth',
-                                 lambda m: setattr(self, 'depth', m), qos_profile_sensor_data)
+                                 lambda m: setattr(self, 'depth', m), big)
         self.create_subscription(
             CameraInfo, f'{DEPTH}/left/camera_info_resize',
             lambda m: setattr(self, 'k', np.array(m.k).reshape(3, 3)), qos_profile_sensor_data)

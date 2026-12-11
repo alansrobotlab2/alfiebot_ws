@@ -28,7 +28,7 @@ from nav2_msgs.action import NavigateToPose
 from rtabmap_msgs.msg import Info
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
 from tf2_ros import Buffer, TransformException, TransformListener
@@ -322,7 +322,9 @@ class Eyes:
                 CameraInfo, '/alfie/depth/left/camera_info_resize', self._on_info,
                 qos_profile_sensor_data)
             self._depth_sub = self.node.create_subscription(
-                Image, '/alfie/depth/depth', self._on_depth, qos_profile_sensor_data)
+                Image, '/alfie/depth/depth', self._on_depth,
+                # Reliable: best-effort loses most 2.2 MB depth frames between processes.
+                QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))
 
     def stop(self):
         for sub in (self._depth_sub, self._info_sub):

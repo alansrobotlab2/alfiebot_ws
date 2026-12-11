@@ -98,8 +98,9 @@ class Guard(Node):
         if self.drops_on:
             self.create_subscription(CameraInfo, '/alfie/depth/left/camera_info_resize',
                                      self._on_info, qos_profile_sensor_data)
+            # Reliable: best-effort loses most 2.2 MB depth frames between processes.
             self.create_subscription(Image, '/alfie/depth/depth', self._on_depth,
-                                     qos_profile_sensor_data)
+                                     QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))
             self.create_timer(1.0 / rate, self._process)
 
         # --- velocity gate ---

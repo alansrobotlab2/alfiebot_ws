@@ -63,7 +63,9 @@ class DepthLocator:
         self._depth = collections.deque(maxlen=keep)   # (t, img, frame_id)
         self._k = None
         node.create_subscription(CameraInfo, info_topic, self._on_info, qos_profile_sensor_data)
-        node.create_subscription(Image, depth_topic, self._on_depth, qos_profile_sensor_data)
+        # Reliable: best-effort loses most 2.2 MB depth frames between processes.
+        node.create_subscription(Image, depth_topic, self._on_depth,
+                                 QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))
 
     def _on_info(self, msg):
         self._k = (msg.k[0], msg.k[4], msg.k[2], msg.k[5])
