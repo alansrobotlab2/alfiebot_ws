@@ -1,3 +1,7 @@
+# 3200x1200 camera mode, eye 1600x1164 shrunk 2x to 800x582 by the camera node
+# (full_width/full_height). = the 1600x600 calibration (*.1600x600.yaml) with
+# each eye's measured mode shift folded into the optical centre; same
+# rectified grid, so D, R and P are unchanged.
 image_width: 800
 image_height: 582
 camera_name: right_full
@@ -7,10 +11,10 @@ camera_matrix:
   data:
   - 291.6308354100329
   - 0.0
-  - 396.11444774861775
+  - 393.69552985425435
   - 0.0
   - 292.0076610632768
-  - 269.25146218844407
+  - 287.8298637539958
   - 0.0
   - 0.0
   - 1.0

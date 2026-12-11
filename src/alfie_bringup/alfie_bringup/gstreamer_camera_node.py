@@ -79,10 +79,22 @@ class GStreamerCameraNode(Node):
         self.declare_parameter('use_hardware_accel', True)  # Use Jetson hardware encoder/decoder
         self.declare_parameter('jpeg_quality', 70)  # JPEG quality (0-100, lower = smaller files, faster)
         self.declare_parameter('camera_frame_id', 'stereo_camera_link')
-        # Full-resolution eyes for stereo depth (alfie_depth): the wide crop
-        # (e.g. 800x582 of an 800x600 eye) WITHOUT the downscale, on
-        # stereo_camera/{left,right}_full. The four GR00T streams are unchanged.
+        # Full eyes for stereo depth (alfie_depth), face/body/objects: the wide
+        # crop (e.g. 1600x1164 of a 1600x1200 eye) at full_width x full_height,
+        # on stereo_camera/{left,right}_full. The four GR00T streams are unchanged.
         self.declare_parameter('publish_full', True)
+        # Size of the full streams: 0 = the wide crop at native size. With the
+        # 3200x1200 mode, 800x582 gives the depth pipeline today's size from a
+        # 2x downscale (less noise than the camera's own 1600x600 mode).
+        self.declare_parameter('full_width', 0)
+        self.declare_parameter('full_height', 0)
+        # nvvidconv interpolation-method for every scaled stream: 0 Nearest
+        # (the GStreamer default, no pixel averaging), 1 Bilinear, 2 5-Tap,
+        # 3 10-Tap, 4 Smart, 5 Nicest.
+        self.declare_parameter('interpolation_method', 0)
+        # Centre crop box = output size x this, scaled down to the output size.
+        # 2.0 in the 3200x1200 mode keeps the 1600x600 mode's field of view.
+        self.declare_parameter('center_crop_scale', 1.0)
 
         # Auto gain: the camera's onboard AE only varies exposure time, which
         # caps at the frame period (100ms @ 10fps), and leaves gain fixed. In
@@ -111,6 +123,10 @@ class GStreamerCameraNode(Node):
         self.use_hardware_accel = self.get_parameter('use_hardware_accel').get_parameter_value().bool_value
         self.jpeg_quality = self.get_parameter('jpeg_quality').get_parameter_value().integer_value
         self.publish_full = bool(self.get_parameter('publish_full').value)
+        self.full_width = int(self.get_parameter('full_width').value)
+        self.full_height = int(self.get_parameter('full_height').value)
+        self.interpolation_method = int(self.get_parameter('interpolation_method').value)
+        self.center_crop_scale = float(self.get_parameter('center_crop_scale').value)
         self.auto_gain = self.get_parameter('auto_gain').value
         self.auto_gain_target = self.get_parameter('auto_gain_target').value
         self.auto_gain_deadband = self.get_parameter('auto_gain_deadband').value
@@ -512,8 +528,9 @@ class GStreamerCameraNode(Node):
         # Calculate center crop coordinates (output_width x output_height from center of each eye)
         # Center horizontally within each half: (half_width - output_width) / 2
         # Center vertically: (source_height - output_height) / 2
-        center_crop_width = self.output_width
-        center_crop_height = self.output_height
+        center_crop_width = round(self.output_width * self.center_crop_scale)
+        center_crop_height = round(self.output_height * self.center_crop_scale)
+        interp = f'interpolation-method={self.interpolation_method}'
 
         # Horizontal offset from start of each half
         h_offset = (half_width - center_crop_width) // 2
@@ -549,39 +566,41 @@ class GStreamerCameraNode(Node):
 
             # Branch 1: Left Wide - crop right half (to output aspect) and scale to output size
             f't. ! queue max-size-buffers=1 leaky=downstream ! '
-            f'nvvidconv left={left_wide_x_start} right={left_wide_x_start + wide_w} top={wide_y} bottom={wide_y_end} flip-method={flip_method} ! '
+            f'nvvidconv left={left_wide_x_start} right={left_wide_x_start + wide_w} top={wide_y} bottom={wide_y_end} flip-method={flip_method} {interp} ! '
             f'video/x-raw(memory:NVMM),format=I420,width={self.output_width},height={self.output_height} ! '
             f'nvjpegenc quality={self.jpeg_quality} ! '
             f'appsink name=left_wide_sink emit-signals=true max-buffers=1 drop=true sync=false '
 
             # Branch 2: Right Wide - crop left half (to output aspect) and scale to output size
             f't. ! queue max-size-buffers=1 leaky=downstream ! '
-            f'nvvidconv left={right_wide_x_start} right={right_wide_x_start + wide_w} top={wide_y} bottom={wide_y_end} flip-method={flip_method} ! '
+            f'nvvidconv left={right_wide_x_start} right={right_wide_x_start + wide_w} top={wide_y} bottom={wide_y_end} flip-method={flip_method} {interp} ! '
             f'video/x-raw(memory:NVMM),format=I420,width={self.output_width},height={self.output_height} ! '
             f'nvjpegenc quality={self.jpeg_quality} ! '
             f'appsink name=right_wide_sink emit-signals=true max-buffers=1 drop=true sync=false '
 
             # Branch 3: Left Center - crop center region from right half
             f't. ! queue max-size-buffers=1 leaky=downstream ! '
-            f'nvvidconv left={left_center_x_start} right={left_center_x_end} top={center_y_start} bottom={center_y_end} flip-method={flip_method} ! '
+            f'nvvidconv left={left_center_x_start} right={left_center_x_end} top={center_y_start} bottom={center_y_end} flip-method={flip_method} {interp} ! '
             f'video/x-raw(memory:NVMM),format=I420,width={self.output_width},height={self.output_height} ! '
             f'nvjpegenc quality={self.jpeg_quality} ! '
             f'appsink name=left_center_sink emit-signals=true max-buffers=1 drop=true sync=false '
 
             # Branch 4: Right Center - crop center region from left half
             f't. ! queue max-size-buffers=1 leaky=downstream ! '
-            f'nvvidconv left={right_center_x_start} right={right_center_x_end} top={center_y_start} bottom={center_y_end} flip-method={flip_method} ! '
+            f'nvvidconv left={right_center_x_start} right={right_center_x_end} top={center_y_start} bottom={center_y_end} flip-method={flip_method} {interp} ! '
             f'video/x-raw(memory:NVMM),format=I420,width={self.output_width},height={self.output_height} ! '
             f'nvjpegenc quality={self.jpeg_quality} ! '
             f'appsink name=right_center_sink emit-signals=true max-buffers=1 drop=true sync=false'
         )
+        full_w = self.full_width or wide_w
+        full_h = self.full_height or wide_h
         if self.publish_full:
-            # Branches 5/6: the wide crop at native resolution (no scaling).
+            # Branches 5/6: the wide crop, at native size unless full_width/height.
             for side, x0 in (('left', left_wide_x_start), ('right', right_wide_x_start)):
                 pipeline_str += (
                     f' t. ! queue max-size-buffers=1 leaky=downstream ! '
-                    f'nvvidconv left={x0} right={x0 + wide_w} top={wide_y} bottom={wide_y_end} flip-method={flip_method} ! '
-                    f'video/x-raw(memory:NVMM),format=I420,width={wide_w},height={wide_h} ! '
+                    f'nvvidconv left={x0} right={x0 + wide_w} top={wide_y} bottom={wide_y_end} flip-method={flip_method} {interp} ! '
+                    f'video/x-raw(memory:NVMM),format=I420,width={full_w},height={full_h} ! '
                     f'nvjpegenc quality={self.jpeg_quality} ! '
                     f'appsink name={side}_full_sink emit-signals=true max-buffers=1 drop=true sync=false'
                 )
@@ -591,7 +610,8 @@ class GStreamerCameraNode(Node):
         self._detail(f'   Full GPU: Decode→Tee→{flip_str}Crop/Scale→Encode')
         self._detail(f'   Wide crop per eye: {wide_w}x{wide_h} at ({wide_x},{wide_y})')
         if self.publish_full:
-            self.get_logger().info(f'Full-resolution eyes: {wide_w}x{wide_h} on stereo_camera/{{left,right}}_full')
+            self.get_logger().info(f'Full eyes: {wide_w}x{wide_h} crop -> {full_w}x{full_h} on '
+                                   f'stereo_camera/{{left,right}}_full (interpolation {self.interpolation_method})')
         self._detail(f'   Center crop coordinates: Left[{left_center_x_start}:{left_center_x_end}, {center_y_start}:{center_y_end}], Right[{right_center_x_start}:{right_center_x_end}, {center_y_start}:{center_y_end}]')
         self.get_logger().debug(f'Pipeline: {pipeline_str}')
 

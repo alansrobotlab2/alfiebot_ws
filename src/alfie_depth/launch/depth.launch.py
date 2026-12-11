@@ -417,7 +417,9 @@ def generate_launch_description():
                                           'YAMLs are missing (NOT metric).'),
         DeclareLaunchArgument('threshold', default_value='0.4',
                               description='ESS confidence threshold; below -> invalid.'),
-        DeclareLaunchArgument('stamp_offset_s', default_value='0.02',
+        # Head-pan bags, scripts/camera_lag.py, 2026-12-11: 3200x1200 mode
+        # +28 / +30 ms, 1600x600 mode +10 ms (the bigger USB frames).
+        DeclareLaunchArgument('stamp_offset_s', default_value='0.03',
                               description='Stamp depth this much earlier than the camera '
                                           'stamps it (camera latency vs joint states).'),
         DeclareLaunchArgument('edge_filter', default_value='true',

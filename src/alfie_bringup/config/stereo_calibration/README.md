@@ -11,6 +11,20 @@ Intrinsics/extrinsics for the ELP H120 `left_wide` / `right_wide` streams, as
 - The eyes are swapped in the raw sensor frame; the camera node already de-swaps
   them, so calibrate the published topics, not the raw device.
 
+## Camera mode (2026-12-11)
+
+Bringup captures the camera's 3200x1200 mode and the camera node shrinks each
+1600x1164 eye 2x to the 800x582 `*_full` streams (`full_width`/`full_height`).
+`left_full.yaml` / `right_full.yaml` are for that: the 1600x600-mode calibration
+(kept as `*_full.1600x600.yaml`) with each eye's measured mode offset (about
+2.5 px across, 18 px down at 800x582) folded into the optical centre. D, R and P
+are unchanged, so the rectified images are the same grid in both modes. Checked
+on live pairs: 0.0 px row error after rectification with these files, 1.2 px
+with the 1600x600 ones. `left.yaml` / `right.yaml` (the 352x256 wide streams,
+used only by `depth.launch.py stream:=wide`) are still from the 1600x600 mode,
+whose wide view sits about 8 px lower; recalibrate before using that stream.
+A new chessboard calibration of the full streams replaces all of this.
+
 ## Procedure (headless)
 
 1. Print `chessboard_letter.pdf` on US Letter at **100% / Actual size** (made by

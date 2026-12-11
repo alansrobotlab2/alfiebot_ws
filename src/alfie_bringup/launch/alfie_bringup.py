@@ -456,13 +456,24 @@ def generate_launch_description():
                 # can come back as video1 (2026-12-08, hub reset).
                 'device': '/dev/v4l/by-id/usb-3D_USB_Camera_3D_USB_Camera_01.00.00-video-index0',
                 # Dual-resolution mode: capture at max resolution, output 4 streams
-                # 'source_width': 3200,  # Max resolution for ELP H120
-                # 'source_height': 1200,  # Max resolution for ELP H120
-                # 'output_width': 640,   # Output resolution width
-                # 'output_height': 480,  # Output resolution height
-                # 'framerate': 15,
-                'source_width': 1600,  # Max resolution for ELP H120
-                'source_height': 600,  # Max resolution for ELP H120
+                # Top mode, 1600x1200 per eye (2026-12-11): the camera's own
+                # 1600x600 mode is blurrier, and Fast-FS depth from a 2x GPU
+                # downscale of this one has ~35% less noise at 2-5 m and a
+                # steady floor plane. Costs 134 Mbit/s of USB 2.0 (37 before)
+                # and ~5% more of a core in this node. The full streams stay
+                # 800x582 (full_width/height), so every consumer and the depth
+                # pipeline see the old size; left_full.yaml/right_full.yaml are
+                # the calibration for this mode (*.1600x600.yaml for the old).
+                'source_width': 3200,
+                'source_height': 1200,
+                'full_width': 800,
+                'full_height': 582,
+                # Nearest (nvvidconv default): no worse for depth than the
+                # smoothing filters, and the sharpest GR00T streams.
+                'interpolation_method': 0,
+                # 704x512 centre crop scaled to 352x256: the 1600x600 mode's
+                # centre field of view.
+                'center_crop_scale': 2.0,
                 'output_width': 352,   # Output resolution width (GR00T model input)
                 'output_height': 256,  # Output resolution height
                 # 30 fps everywhere, including GR00T recording; rosbag_to_groot
