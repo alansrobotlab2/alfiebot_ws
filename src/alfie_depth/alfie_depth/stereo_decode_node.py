@@ -67,8 +67,18 @@ class StereoDecodeNode(Node):
         self.declare_parameter('uncalibrated_hfov_deg', 100.0)
         # 0 = the URDF's baseline (distance between the two optical frames)
         self.declare_parameter('uncalibrated_baseline_m', 0.0)
+        # The camera node stamps a frame when it reaches its appsink, after the
+        # exposure, USB transfer and MJPEG pipeline; joint states and odometry are
+        # stamped on arrival too, but sooner after the motion they describe. nvblox
+        # and RTAB-Map look up the camera pose at the depth stamp, so a frame
+        # stamped late is placed with a pose from after it was taken, smearing the
+        # map while the head pans or the base turns. Every output is stamped
+        # stamp_offset_s earlier than the camera's stamp (measured: see
+        # scripts/camera_lag.py).
+        self.declare_parameter('stamp_offset_s', 0.0)
 
         gp = lambda n: self.get_parameter(n).value  # noqa: E731
+        self._offset_ns = int(round(gp('stamp_offset_s') * 1e9))
         self._left_frame = gp('left_frame_id')
         self._right_frame = gp('right_frame_id')
         # Half a camera frame of slack so 10 Hz on a 30 fps stream is every 3rd
@@ -147,11 +157,12 @@ class StereoDecodeNode(Node):
         if not self._size_checked:
             self._check_size(left_img.shape[1], left_img.shape[0])
 
+        stamp = Time(nanoseconds=t_left - self._offset_ns).to_msg()
         for side, img, info in (('left', left_img, self._left_info),
                                 ('right', right_img, self._right_info)):
             image_pub, info_pub = self._pubs[side]
-            image_pub.publish(self._to_image(img, left.header.stamp, info.header.frame_id))
-            info.header.stamp = left.header.stamp
+            image_pub.publish(self._to_image(img, stamp, info.header.frame_id))
+            info.header.stamp = stamp
             info_pub.publish(info)
 
     def _check_size(self, width, height):

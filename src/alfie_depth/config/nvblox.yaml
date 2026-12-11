@@ -22,7 +22,11 @@
     update_esdf_rate_hz: 5.0
     publish_layer_rate_hz: 2.0
 
-    input_qos: "SENSOR_DATA"
+    # Reliable (Isaac ROS "DEFAULT"): the depth now comes from depth_filter, a
+    # separate process, and best-effort dropped nearly all of the 2.2 MB frames
+    # between processes (0.1 of 3.3 Hz, 2026-12-11). Color and camera_info come
+    # from this container's own nodes, which publish reliable.
+    input_qos: "DEFAULT"
     maximum_input_queue_length: 5
 
     map_clearing_radius_m: 5.0
@@ -50,8 +54,14 @@
       workspace_bounds_type: "height_bounds"
       workspace_bounds_min_height_m: -0.25
       workspace_bounds_max_height_m: 1.95
-      # Wide 352x256 stereo: depth error grows ~z^2, past ~3 m it is mostly noise.
-      projective_integrator_max_integration_distance_m: 3.0
+      # Stereo depth error grows as z^2: with the full eyes (f ~300 px, 59 mm
+      # baseline) a quarter pixel of disparity error is ~1.5 cm at 1 m, ~6 cm
+      # at 2 m, ~9 cm at 2.5 m and ~13 cm at 3 m. The integrator already
+      # weights by 1/z^2 (default kInverseSquareWeight), but that is gentler
+      # than the error's own growth (variance ~z^4), so 2.5-3 m readings still
+      # roughened surfaces mapped up close. Moving fills in the far parts from
+      # nearer.
+      projective_integrator_max_integration_distance_m: 2.5
       # Floor-plan grid: a cell is occupied when ANYTHING in its column between
       # these heights is. Measured in odom (floor = 0, from the URDF's
       # base_footprint). min: stereo error puts floor points up to ~6 cm off at
