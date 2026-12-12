@@ -13,6 +13,9 @@ the head (command mux source "nav", above the agent and idle, below GR00T/VR):
     yaw:   toward the planned path lookahead_m ahead, within +-max_yaw_rad
 
 When no goal is active it publishes nothing and the mux hands the head back.
+It also stands aside while ``head_yield`` (std_msgs/Bool, true) keeps arriving,
+YIELD_S after each: the agent's follow-me keeps the eyes on the person it
+follows, since losing sight of them ends the follow.
 always:=true holds the pose regardless (e.g. to test or to measure depth).
 
 Head conventions (idle_behavior / alfie_agent head_motion): HeadCmd servos
@@ -21,6 +24,7 @@ pitch + = down.
 """
 
 import math
+import time
 
 import rclpy
 from action_msgs.msg import GoalStatus, GoalStatusArray
@@ -29,10 +33,12 @@ from nav_msgs.msg import Path
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
+from std_msgs.msg import Bool
 from tf2_ros import Buffer, TransformException, TransformListener
 
 YAW_SIGN = -1.0
 ACTIVE = (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING)
+YIELD_S = 1.0       # a head_yield holds the head off this long
 
 
 def path_bearing(points, x, y, yaw, lookahead):
@@ -77,12 +83,15 @@ class NavHead(Node):
         self.path = None            # (frame, [(x, y)])
         self.yaw_cmd = 0.0
         self.was_active = False
+        self.yield_until = 0.0
+        self.was_yielding = False
 
         for action in ('navigate_to_pose', 'navigate_through_poses'):
             self.create_subscription(
                 GoalStatusArray, f'{action}/_action/status',
                 lambda m, a=action: self._on_status(a, m), 10)
         self.create_subscription(Path, 'plan', self._on_plan, 10)
+        self.create_subscription(Bool, 'head_yield', self._on_yield, 10)
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.pub = self.create_publisher(HeadCmd, '/alfie/cmd/head/nav', qos)
         self.create_timer(1.0 / rate, self._tick)
@@ -92,6 +101,10 @@ class NavHead(Node):
 
     def _on_status(self, action, msg):
         self.goals[action] = any(s.status in ACTIVE for s in msg.status_list)
+
+    def _on_yield(self, msg):
+        if msg.data:
+            self.yield_until = time.monotonic() + YIELD_S
 
     def _on_plan(self, msg):
         self.path = (msg.header.frame_id, [(ps.pose.position.x, ps.pose.position.y)
@@ -119,6 +132,13 @@ class NavHead(Node):
             if not active:
                 self.path = None
         if not active:
+            return
+        yielding = time.monotonic() < self.yield_until
+        if yielding != self.was_yielding:
+            self.get_logger().info('head left to the agent (following someone)' if yielding
+                                   else 'eyes back on the path')
+            self.was_yielding = yielding
+        if yielding:
             return
         bearing = max(-self.max_yaw, min(self.max_yaw, self._bearing()))
         self.yaw_cmd = YAW_SIGN * bearing

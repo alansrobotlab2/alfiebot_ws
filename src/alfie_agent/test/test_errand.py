@@ -171,6 +171,13 @@ class FakeWorld:
 
     def go_nowait(self, x, y, yaw):
         self.nowait.append((round(x, 2), round(y, 2)))
+        self.follow = 'failed' if (round(x, 1), round(y, 1)) in self.blocked else 'arrived'
+
+    def follow_state(self):
+        return getattr(self, 'follow', None)
+
+    def yield_head(self):
+        self.yields = getattr(self, 'yields', 0) + 1
 
 
 @pytest.fixture
@@ -346,6 +353,24 @@ def test_come_here_walks_up_to_the_caller(store, skills):
     assert "can't see you" in errand.ErrandRunner(nobody, nobody, nobody).run(plan, ctx)
 
 
+def test_come_here_backs_off_when_the_spot_by_them_is_taken(store, skills):
+    world = FakeWorld(store, [('Alan', 'person', 3.0, 0.0)], recognize_m=10)
+    world.blocked = {(round(3.0 - errand.COME_M, 1), 0.0)}      # their chair
+    plan = plan_for(skills, 'come_here')
+    ctx = errand.prepare(plan, world, world)
+    ctx['caller'] = {'name': 'Alan', 'bearing': 0.0}
+    assert errand.ErrandRunner(world, world, world).run(plan, ctx) == 'Here I am.'
+    assert [g[0] for g in world.goals] == pytest.approx(
+        [3.0 - errand.COME_M, 3.0 - errand.COME_M - 0.5], abs=0.05)
+    # everything blocked: says so, after trying each spot nearer than where he is
+    world = FakeWorld(store, [('Alan', 'person', 3.0, 0.0)], recognize_m=10)
+    world.blocked = {(round(3.0 - m, 1), 0.0) for m in errand.COME_STANDOFFS_M}
+    ctx = errand.prepare(plan, world, world)
+    ctx['caller'] = {'name': 'Alan', 'bearing': 0.0}
+    assert 'blocked' in errand.ErrandRunner(world, world, world).run(plan, ctx)
+    assert len(world.goals) == len(errand.COME_STANDOFFS_M)
+
+
 def test_follow_me_loses_them(store, skills):
     world = FakeWorld(store, [('Alan', 'person', 3.0, 0.0)], recognize_m=10)
     plan = plan_for(skills, 'follow_me')
@@ -362,6 +387,28 @@ def test_follow_me_loses_them(store, skills):
     assert runner.run(plan, ctx) == 'I lost sight of you, so I stopped.'
     assert world.nowait and world.nowait[0][0] == pytest.approx(3.0 - errand.FOLLOW_GAP_M, abs=0.05)
     assert "I'm following you" in world.said[0]
+
+
+def test_follow_me_backs_off_from_a_blocked_spot(store, skills, monkeypatch):
+    monkeypatch.setattr(errand, 'FOLLOW_LOST_S', 0.5)
+    world = FakeWorld(store, [('Alan', 'person', 3.0, 0.0)], recognize_m=10)
+    world.blocked = {(round(3.0 - errand.FOLLOW_GAP_M, 1), 0.0)}     # where he just stood
+    plan = plan_for(skills, 'follow_me')
+    ctx = errand.prepare(plan, world, world)
+    ctx['caller'] = {'name': 'Alan', 'bearing': 0.0}
+    orig, calls = world._visible, []
+
+    def vanish():
+        calls.append(1)
+        return orig() if len(calls) < 12 else []
+    world._visible = vanish
+    runner = errand.ErrandRunner(world, world, world)
+    assert runner.run(plan, ctx) == 'I lost sight of you, so I stopped.'
+    gap2 = errand.FOLLOW_GAP_M + errand.FOLLOW_BACKOFF_M
+    assert [g[0] for g in world.nowait[:2]] == pytest.approx(
+        [3.0 - errand.FOLLOW_GAP_M, 3.0 - gap2], abs=0.05)
+    assert len(world.nowait) == 2           # the nearer spot worked: no more goals
+    assert world.yields > 0                 # nav_head kept off the head
 
 
 def test_tell_everyone_visits_each_place(store, skills):

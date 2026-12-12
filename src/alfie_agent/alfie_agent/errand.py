@@ -60,7 +60,9 @@ test/test_errand.py:
     eyes  known(name) -> (canonical name, 'person' | 'pet') | None;
           start() / stop(); detections(since) -> [Sighting];
           locate(sighting) -> (x, y) | None
-          go_nowait(x, y, yaw) / stop(): steer without blocking (follow)
+          go_nowait(x, y, yaw) / stop(): steer without blocking (follow);
+          follow_state() -> 'arrived' | 'failed' | None (going / stopped);
+          yield_head(): keep nav_head off the head for the next second
     act   look(yaw, pitch, timeout_s) -> True | False | None (cancelled);
           head() -> [yaw, pitch, roll] | None; say(text) -> bool (False: cancelled);
           listen(seconds) -> text | '' (nothing) | None (cancelled);
@@ -103,8 +105,11 @@ GO_TIMEOUT_S = 150.0
 HEAD_TIMEOUT_S = 5.0
 LOCALIZE_DWELL_S = 1.5    # per head stop while waiting for RTAB-Map to recognize the place
 COME_M = 0.9              # "come here": stop this far from them
+COME_STANDOFFS_M = (COME_M, COME_M + 0.5, COME_M + 1.0)  # when nearer is blocked
 FOLLOW_GAP_M = 1.2        # follow this far behind
 FOLLOW_LOST_S = 8.0
+FOLLOW_BACKOFF_M = 0.3     # a follow goal that fails is retried this much further back
+FOLLOW_RESET_M = 0.6       # ... until the person has moved this far from where it failed
 FOLLOW_MAX_S = 600.0
 LISTEN_S = 12.0           # wait this long for an answer
 POINTED_STANDOFF_M = 0.6  # stop this short of where someone pointed
@@ -697,8 +702,15 @@ class ErrandRunner:
             if robot is not None and math.hypot(xy[0] - robot[0], xy[1] - robot[1]) > COME_M + 0.3:
                 dx, dy = xy[0] - robot[0], xy[1] - robot[1]
                 d = math.hypot(dx, dy)
-                res = self._drive(xy[0] - dx / d * COME_M, xy[1] - dy / d * COME_M,
-                                  math.atan2(dy, dx), 'you')
+                # The spot right in front of them is often taken (their chair,
+                # a desk, the person themselves on the depth map): try farther
+                # back along the way before giving up.
+                # (COME_M always qualifies: d > COME_M + 0.3 here.)
+                for standoff in [m for m in COME_STANDOFFS_M if m < d - 0.3]:
+                    res = self._drive(xy[0] - dx / d * standoff, xy[1] - dy / d * standoff,
+                                      math.atan2(dy, dx), 'you')
+                    if res in ('ok', None):     # there, or cancelled
+                        break
                 if res != 'ok':
                     return res
             return 'ok' if self._look_at(xy, 'person') is not None else None
@@ -707,7 +719,12 @@ class ErrandRunner:
 
     def _follow(self, ctx):
         """Keep FOLLOW_GAP_M behind the asker: 'lost' when out of sight for
-        FOLLOW_LOST_S, None when stopped (the stop word), 'ok' at the time limit."""
+        FOLLOW_LOST_S, None when stopped (the stop word), 'ok' at the time limit.
+
+        A goal that fails (the spot behind them is taken, often by where they
+        stood a moment ago, still in the depth map) is retried FOLLOW_BACKOFF_M
+        further back, down to standing still and watching; the gap closes again
+        once they've walked on. The head stays on them (nav_head yields)."""
         self.eyes.start()
         try:
             got = self._find_caller(ctx)
@@ -720,24 +737,32 @@ class ErrandRunner:
             self.act.stage('following you')
             self.act.say("OK, I'm following you.")
             seen_at, goal = time.monotonic(), None
+            gap, failed_at = FOLLOW_GAP_M, None
             end = time.monotonic() + FOLLOW_MAX_S
             while time.monotonic() < end:
                 if self.act.cancelled():
                     return None
                 if time.monotonic() - seen_at > FOLLOW_LOST_S:
                     return 'lost'
+                self.nav.yield_head()
                 found = self._track(name, track, xy)
                 if found is not None:
                     s, new_xy = found
                     name, track = s.name or name, s.extra.get('track')
                     xy, seen_at = new_xy, time.monotonic()
                     self._center(s, 'person', timeout=0.3)
+                    if failed_at is not None and \
+                            math.hypot(xy[0] - failed_at[0], xy[1] - failed_at[1]) > FOLLOW_RESET_M:
+                        gap, failed_at = FOLLOW_GAP_M, None
+                    if goal is not None and self.nav.follow_state() == 'failed':
+                        gap, failed_at, goal = gap + FOLLOW_BACKOFF_M, xy, None
+                        self.act.log(f'follow: that spot is blocked; trying {gap:.1f} m back')
                     robot = self.nav.pose()
                     if robot is not None:
                         dx, dy = xy[0] - robot[0], xy[1] - robot[1]
                         d = math.hypot(dx, dy)
-                        if d > FOLLOW_GAP_M + 0.4:
-                            g = (xy[0] - dx / d * FOLLOW_GAP_M, xy[1] - dy / d * FOLLOW_GAP_M)
+                        if d > gap + 0.4:
+                            g = (xy[0] - dx / d * gap, xy[1] - dy / d * gap)
                             if goal is None or math.hypot(g[0] - goal[0], g[1] - goal[1]) > 0.3:
                                 goal = g
                                 self.nav.go_nowait(g[0], g[1], math.atan2(dy, dx))

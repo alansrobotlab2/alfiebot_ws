@@ -435,8 +435,9 @@ spots, up to 3. Found: he walks up, faces them and speaks.
 
 - Navigation running on the house map: the bringup's `launch_nav:=true`
   (alfie_nav, localization mode). Before an errand drives, RTAB-Map must have
-  recognized where Alfie is (`nav/localization_pose`, or a loop closure in
-  `nav/info`); if it hasn't, he looks around first.
+  recognized where Alfie is: a loop closure in `nav/info` since it started
+  (not `nav/localization_pose`, which RTAB-Map publishes matched or not); if
+  it hasn't, he looks around first.
 - **Places**: `learn_room` and a confident `identify_room` remember where Alfie
   stood on the map, while localized, so teaching the rooms again with
   navigation running puts them on the map. `remember_place` marks any spot.

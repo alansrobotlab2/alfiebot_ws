@@ -2,7 +2,7 @@
 navigation — the agent's ROS-side handles for errands (errand.py).
 
   * ``Navigation`` — where Alfie is on the map (TF map -> base_footprint),
-    whether RTAB-Map has recognized where he is (``nav/localization_pose``),
+    whether RTAB-Map has recognized where he is (a loop closure in ``nav/info``),
     and driving there through Nav2's ``nav/navigate_to_pose`` action
     (alfie_nav, run with ``launch_nav:=true`` on the house map). Also owns the
     named places (alfie_nav.places) of that map.
@@ -23,7 +23,6 @@ import time
 import numpy as np
 import rclpy
 from action_msgs.msg import GoalStatus
-from geometry_msgs.msg import PoseWithCovarianceStamped
 from nav2_msgs.action import NavigateToPose
 from rtabmap_msgs.msg import Info
 from rclpy.action import ActionClient
@@ -31,6 +30,7 @@ from rclpy.duration import Duration
 from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
+from std_msgs.msg import Bool
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from alfie_msgs.msg import Bodies, Faces, Pets
@@ -45,6 +45,23 @@ DEPTH_MATCH_S = 0.25       # a depth frame this close to a sighting's stamp
 # false detection (a lamp, a picture of a face, a doorway).
 PLAUSIBLE_WIDTH_M = {'person': (0.07, 0.45), 'pet': (0.12, 1.3)}
 FRESH_MAP_IDS = 3          # RTAB-Map's first node ids: a map started from scratch
+# Following someone: Nav2's stock tree that replans at 1 Hz with no recoveries.
+# The default tree spins 90 deg and backs up when a goal can't be planned,
+# which turns the eyes away from the person; a blocked follow goal should fail
+# at once so the errand can pick a nearer one.
+FOLLOW_BT = 'navigate_w_replanning_time.xml'
+
+
+def stock_bt(name):
+    """Full path of one of nav2_bt_navigator's behavior trees, '' if not found
+    (the navigator then runs its default tree)."""
+    try:
+        from ament_index_python.packages import get_package_share_directory
+        path = os.path.join(get_package_share_directory('nav2_bt_navigator'),
+                            'behavior_trees', name)
+    except Exception:
+        return ''
+    return path if os.path.exists(path) else ''
 
 
 def _yaw(q):
@@ -80,27 +97,31 @@ class Navigation:
         self.listener = TransformListener(self.buffer, self._tf_node, spin_thread=True)
         self.client = ActionClient(node, NavigateToPose, action)
         self._lock = threading.Lock()
+        self.follow_bt = stock_bt(FOLLOW_BT)
+        self._seq, self._state = 0, None      # the latest go_nowait goal and its end
+        self._stopped = 0                     # _seq when stop() last ran
+        # nav_head (alfie_nav) leaves the head alone while these keep coming.
+        self._yield = node.create_publisher(Bool, 'nav/head_yield', 1)
         self._localized = False
         self._info_t, self._ref_id = None, None
-        node.create_subscription(PoseWithCovarianceStamped, 'nav/localization_pose',
-                                 self._on_localized, 10)
         node.create_subscription(Info, 'nav/info', self._on_info, 10)
-
-    def _on_localized(self, msg):
-        with self._lock:
-            self._localized = True
 
     def _on_info(self, msg):
         """RTAB-Map's per-update info. A restart (a gap, or node ids going
-        back) forgets the match; a loop closure or proximity link to the map is
-        a match; so is a brand-new map (node ids from 1), which is its own map."""
+        back) forgets the match; a loop closure to the map is a match; so is a
+        brand-new map (node ids from 1), which is its own map.
+
+        Not nav/localization_pose: RTAB-Map publishes it on every update,
+        matched or not. Not proximity links either: those are only searched
+        near where RTAB-Map already thinks Alfie is, so they can't show that
+        guess is right (one was accepted 130 deg off, 2026-12-11)."""
         now = time.monotonic()
         with self._lock:
             restarted = (self._info_t is None or now - self._info_t > 15.0
                          or (self._ref_id is not None and msg.ref_id < self._ref_id))
             if restarted:
                 self._localized = 0 < msg.ref_id <= FRESH_MAP_IDS
-            if msg.loop_closure_id > 0 or msg.proximity_detection_id > 0:
+            if msg.loop_closure_id > 0:
                 self._localized = True
             self._info_t, self._ref_id = now, msg.ref_id
 
@@ -150,18 +171,59 @@ class Navigation:
 
     def go_nowait(self, x, y, yaw):
         """Send a goal without waiting (following someone): a new one replaces
-        the last; stop() cancels it."""
+        the last; stop() cancels it; follow_state() says how it ended. Runs
+        FOLLOW_BT, so a goal that can't be planned fails instead of spinning."""
+        with self._lock:
+            self._seq += 1
+            seq, self._state = self._seq, None
         if not self.client.server_is_ready():
-            return
-        sent = self.client.send_goal_async(self._goal(x, y, yaw))
-
-        def keep(fut):
             with self._lock:
-                self._handle = fut.result()
+                self._state = 'failed'
+            return
+        goal = self._goal(x, y, yaw)
+        goal.behavior_tree = self.follow_bt
+        self.node.get_logger().info(f'nav: follow goal ({x:.2f}, {y:.2f})')
+        sent = self.client.send_goal_async(goal)
+
+        def ended(fut, seq=seq):
+            res = fut.result()
+            ok = res is not None and res.status == GoalStatus.STATUS_SUCCEEDED
+            with self._lock:
+                if seq == self._seq:
+                    self._state = 'arrived' if ok else 'failed'
+
+        def keep(fut, seq=seq):
+            handle = fut.result()
+            with self._lock:
+                current = seq == self._seq
+                stopped = self._stopped > seq and self._stopped == self._seq
+                if current:
+                    self._handle = handle
+                    if handle is None or not handle.accepted:
+                        self._state = 'failed'
+            if handle is not None and handle.accepted:
+                if current:
+                    handle.get_result_async().add_done_callback(ended)
+                elif stopped:       # stop() came before the navigator answered
+                    handle.cancel_goal_async()
+                # (a newer goal: the navigator preempts this one by itself)
         sent.add_done_callback(keep)
+
+    def follow_state(self):
+        """How the latest go_nowait goal ended: 'arrived', 'failed' (couldn't
+        plan or drive there, or refused), or None (still going, or stopped)."""
+        with self._lock:
+            return self._state
+
+    def yield_head(self):
+        """Ask nav_head to leave the head to us for the next second (following:
+        the eyes stay on the person, not on the path)."""
+        self._yield.publish(Bool(data=True))
 
     def stop(self):
         with self._lock:
+            self._seq += 1
+            self._state, self._stopped = None, self._seq
             handle, self._handle = getattr(self, '_handle', None), None
         if handle is not None:
             handle.cancel_goal_async()

@@ -9,6 +9,7 @@
   <maintainer email="alansrobotlab@gmail.com">alfie</maintainer>
   <license>Apache-2.0</license>
 
+  <exec_depend>std_msgs</exec_depend>
   <exec_depend>alfie_depth</exec_depend>
   <exec_depend>rtabmap_slam</exec_depend>
   <exec_depend>nav2_controller</exec_depend>
