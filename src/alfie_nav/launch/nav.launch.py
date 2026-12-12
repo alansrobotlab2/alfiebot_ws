@@ -78,6 +78,14 @@ def build(context):
          'Mem/IncrementalMemory': 'false' if localizing else 'true',
          'Mem/InitWMWithAllNodes': 'true' if localizing else 'false'},
     ]
+    if localizing:
+        # Relocalizing after being carried or restarted somewhere else. On the
+        # house map the right place's hypothesis tops out at ~0.08 (the "new
+        # place" one keeps ~0.94), so at the default 0.11 a candidate was never
+        # even checked and a 90 deg error stayed all session. At 0.05 the top
+        # candidate is verified every update, with 20 inliers instead of 12
+        # to keep wrong ones out: a 90 deg error was fixed in 52 s (2026-12-11).
+        params.append({'Rtabmap/LoopThr': '0.05', 'Vis/MinInliers': '20'})
     args = ['--delete_db_on_start'] if fresh and not localizing else []
     what = 'new map' if args else ('localizing in' if localizing else 'mapping into')
     # The frame RTAB-Map tracks (view_frame: follows the head, so sweeps add
