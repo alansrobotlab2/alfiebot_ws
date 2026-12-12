@@ -241,7 +241,7 @@ then goes quiet for 5 s (the back: 25 s, since it publishes nothing while
 robot_init homes it, up to 20 s) while its `/dev/ttyAlfie<X>` is still present, the
 node USB-resets that one device (`USBDEVFS_RESET`, no sudo: the Pico udev rule
 opens `/dev/bus/usb` to vendor 2e8a). The firmware keeps running, so the
-board keeps its calibration and reconnects within a second or two. Retries
+board keeps its calibration and reconnects within about ten seconds. Retries
 back off from 10 s up to 300 s, and the node gives up after 6 resets in a row.
 Its log says when it reset a board and when the board came back.
 
@@ -275,12 +275,44 @@ sudo cp ~/alfiebot_ws/src/alfie_firmware/99-alfie-pico.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
-**Firmware side.** Every Pico runs `shared_lib/usb_guard`: if its USB link is
-not configured by the host (or stops seeing start-of-frame while not
-suspended) for 10 s, it reboots itself (backing off 10 s -> 300 s across
-consecutive guard reboots). That covers a board that reboots and then fails
-to enumerate on its own. It never reboots for a missing agent. A guard reboot
-costs the back board its calibration, like any reboot.
+**After a re-enumeration.** A board whose USB device has just appeared anew
+(it rebooted or re-attached, or its hub was reset) needs 7 to 12 s to reach
+its agent again, so the monitor leaves it alone for `reenum_grace_sec` (20 s;
+the back 25 s). Before 2026-12-09 it reset such a board one second after a hub
+reset had brought it back, and at 08:41 that day the reset failed in the
+kernel and cost another four and a half minutes. The monitor logs every
+re-enumeration, and for the back what it came back with:
+
+```
+back: USB device re-enumerated (/dev/bus/usb/001/013 -> /dev/bus/usb/001/014)
+back: publishing again 8.6 s after its USB device re-enumerated; calibration kept; IMU streaming
+```
+
+`calibration LOST` in that line means the board itself rebooted (run
+robot_init or `low/calibrate_back` again); `calibration kept` means only its
+USB link was re-attached.
+
+**Firmware side.** Every Pico runs `shared_lib/usb_guard`, with two steps.
+First, a stuck USB controller: the board is still configured and the bus is
+not idle, yet it has seen no start-of-frame for 1 s. The guard then drops the
+USB pull-up for 250 ms, the Orin sees an unplug and a plug and enumerates the
+board again, and the firmware keeps running, calibration and IMU included
+(one retry 3 s later). This is what happened to the back three times on
+2026-12-09; the kernel logs nothing, or `WARN Event TRB ... no TDs queued?`
+and `comp_code 6` on the board's bulk IN endpoint. Second, as before: if the
+link is not configured by the host (or still sees no start-of-frame while not
+suspended) for 10 s, the board reboots itself (backing off 10 s -> 300 s
+across consecutive guard reboots). That covers a board that reboots and then
+fails to enumerate on its own. It never reboots for a missing agent. A guard
+reboot costs the back board its calibration, like any reboot.
+`shared_lib/usb_guard/test/run.sh` runs the guard's logic on the host.
+
+**IMU.** The back board's BNO085 is started with retries and restarted when
+it stops sending reports (`picobackdriver/lib/imu/imu.cpp`). While it has no
+data the board sends the IMU block all-zero, and `imu_bridge` then publishes
+nothing on `/alfie/imu` and says so every 30 s, so the EKF runs on wheel
+odometry instead of fusing a yaw rate of zero. The tilt e-stop is off for
+that time as well.
 
 ## Support
 

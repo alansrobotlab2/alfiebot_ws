@@ -23,6 +23,27 @@
  * survives the reboot and is cleared at power-on and once the link is healthy,
  * so a board on a powered-down Orin does not reboot every 10 s.
  *
+ * Before that, a cheaper step for one failure in particular. On 2026-12-09 the
+ * back board went silent three times (16:33:03, 16:57:34, 17:00:01). The Orin
+ * saw no unplug; the first time it logged stall and transfer errors on the
+ * board's bulk IN endpoint, the other two times nothing. The firmware ran on,
+ * and the guard rebooted the board exactly 10 s later each time. The board
+ * enumerated at once after every reboot, which points at the board's own USB
+ * controller being stuck rather than at the hub or cable (RP2040-E15: the
+ * device state machine cannot recover from a corrupt packet where it expects
+ * an ACK; TinyUSB's workaround only covers one way of getting there). Each
+ * reboot cost the back its calibration, and its BNO085 did not come back.
+ *
+ * A stuck controller shows as: still configured, bus not idle (not suspended),
+ * yet the SOF frame number stands still. After USB_GUARD_REATTACH_MS of that
+ * the guard drops the D+ pull-up for USB_GUARD_REATTACH_OFF_MS and raises it
+ * again. The host sees an unplug and a plug, resets the bus and enumerates the
+ * board again, and a bus reset is what frees the controller (a host-side USB
+ * reset did on 2026-12-07). The firmware keeps running: calibration, IMU and
+ * motor state are kept, the micro-ROS session reconnects by itself. One more
+ * try USB_GUARD_REATTACH_RETRY_MS later, then the reboot timeout decides.
+ * Nothing here blocks; the pull-up is raised by a later call.
+ *
  * What it deliberately does NOT do: reboot because the micro-ROS agent is
  * missing. Bringup being stopped is normal, and rebooting then cost the back
  * board its calibration (commit 21c6ca5 removed exactly that). A link that is
@@ -48,6 +69,18 @@
 #endif
 #ifndef USB_GUARD_MAX_TIMEOUT_MS
 #define USB_GUARD_MAX_TIMEOUT_MS  300000  ///< backoff cap
+#endif
+#ifndef USB_GUARD_REATTACH_MS
+#define USB_GUARD_REATTACH_MS       1000  ///< configured, bus busy, no SOF this long -> re-attach
+#endif
+#ifndef USB_GUARD_REATTACH_RETRY_MS
+#define USB_GUARD_REATTACH_RETRY_MS 3000  ///< same, measured from a re-attach that did not help
+#endif
+#ifndef USB_GUARD_REATTACH_OFF_MS
+#define USB_GUARD_REATTACH_OFF_MS    250  ///< pull-up off this long (hub debounce is 100 ms)
+#endif
+#ifndef USB_GUARD_REATTACH_MAX
+#define USB_GUARD_REATTACH_MAX         2  ///< re-attaches per unhealthy spell
 #endif
 
 /** Call often (every loop pass is fine) from core 0. Never returns if it reboots. */

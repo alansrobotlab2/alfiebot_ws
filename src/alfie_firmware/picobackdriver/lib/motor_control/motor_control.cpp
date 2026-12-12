@@ -117,8 +117,11 @@ DriverBoard::DriverBoard()
     // Initialize calibration state
     calibration_in_progress = false;
 
-    // Initialize IMU state
-    imu_data.qw = 1.0; imu_data.qx = 0.0; imu_data.qy = 0.0; imu_data.qz = 0.0;
+    // Initialize IMU state. All zero, quaternion included, is what "no IMU data"
+    // looks like on the wire (imu.cpp clearData); an identity quaternion here
+    // was published as a level, motionless robot.
+    imu_data.qw = 0.0; imu_data.qx = 0.0; imu_data.qy = 0.0; imu_data.qz = 0.0;
+    imu_data.game_qw = 0.0; imu_data.game_qx = 0.0; imu_data.game_qy = 0.0; imu_data.game_qz = 0.0;
     imu_data.gyro_x = 0.0; imu_data.gyro_y = 0.0; imu_data.gyro_z = 0.0;
     imu_data.accel_x = 0.0; imu_data.accel_y = 0.0; imu_data.accel_z = 0.0;
     imu_data.valid = false;
@@ -216,9 +219,14 @@ void DriverBoard::updatePeripherals(void) {
     updateRgbLED();    // Update status LED based on robot state
     //updateStatusLED();
 
-    // Poll BNO085 IMU (non-blocking; drains any pending events)
-    if (imu_initialized && imuUpdate(imu_data)) {
+    // Poll the BNO085. This also recovers a sensor that stopped answering or
+    // never started; the part of that which blocks (about 1 s) is only allowed
+    // while the actuator is stopped. Calibration drives the bridge from Core 1
+    // with motor.pwm_output left at 0, hence the separate flag.
+    const bool stopped = (motor.pwm_output == 0) && !motor.is_moving && !calibration_in_progress;
+    if (imuUpdate(imu_data, stopped)) {
         new_imu_data = true;
+        imu_initialized = true;
     }
 }
 

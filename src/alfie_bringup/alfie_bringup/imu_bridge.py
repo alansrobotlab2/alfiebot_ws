@@ -18,7 +18,16 @@ the real mounting pose. No axis re-mapping is applied here.
 Covariances: firmware sends none, so we stamp fixed diagonal covariances from
 parameters (tune per fusion needs). A negative orientation covariance[0] can be set to
 signal "no absolute orientation" to consumers that honor that convention.
+
+No data: when the back board has no BNO085 data (the sensor did not start, or
+stopped answering) it sends the IMU block all-zero. Those samples are not
+republished. Until 2026-12-09 they were, so the EKF (which takes its yaw rate
+from this topic and from wheel odometry) fused "yaw rate exactly 0" with the
+gyro's tight covariance while the robot was turning. With nothing on ``imu``
+the EKF runs on wheel odometry alone, which is what is actually known.
 """
+
+import time
 
 import rclpy
 from rclpy.node import Node
@@ -27,6 +36,18 @@ from alfie_bringup.spin import spin
 
 from alfie_msgs.msg import BackState
 from sensor_msgs.msg import Imu
+
+
+def imu_valid(g) -> bool:
+    """False for the all-zero block the back board sends without BNO085 data.
+
+    A real sample has a unit quaternion and, with gravity in it, a non-zero
+    acceleration."""
+    n = (g.orientation_x ** 2 + g.orientation_y ** 2
+         + g.orientation_z ** 2 + g.orientation_w ** 2)
+    return 0.5 < n < 1.5 and any((g.linear_acceleration_x,
+                                  g.linear_acceleration_y,
+                                  g.linear_acceleration_z))
 
 
 class ImuBridge(Node):
@@ -79,7 +100,8 @@ class ImuBridge(Node):
 
         self._yaw_rate_scale = float(self.get_parameter('yaw_rate_scale').value)
 
-        self._warned_empty = False
+        self._invalid_since = None     # monotonic time the data went all-zero
+        self._next_warn = 0.0
         self.get_logger().info(
             f'imu_bridge up: "{backstate_topic}".imu -> "{imu_topic}" (frame_id={self.frame_id}, '
             f'yaw rate x {self._yaw_rate_scale})')
@@ -98,6 +120,23 @@ class ImuBridge(Node):
 
     def _on_backstate(self, msg: BackState):
         g = msg.imu
+        now = time.monotonic()
+        if not imu_valid(g):
+            if self._invalid_since is None:
+                self._invalid_since = now
+            if now >= self._next_warn:
+                self._next_warn = now + 30.0
+                self.get_logger().warn(
+                    'No BNO085 data from the back board (IMU block all-zero) for '
+                    f'{now - self._invalid_since:.0f} s: not publishing "imu". '
+                    'Tilt e-stop and gyro fusion are off until it returns.')
+            return
+        if self._invalid_since is not None:
+            self.get_logger().info(
+                f'BNO085 data is back after {now - self._invalid_since:.1f} s')
+            self._invalid_since = None
+            self._next_warn = 0.0
+
         imu = Imu()
         imu.header.stamp = self.get_clock().now().to_msg()
         imu.header.frame_id = self.frame_id
@@ -127,16 +166,6 @@ class ImuBridge(Node):
         # the RV->GRV swap. Angular velocity / acceleration stay valid.
         if not g.orientation_reliable:
             imu.orientation_covariance[0] = -1.0
-
-        # Sanity: an all-zero quaternion + zero accel means the firmware hasn't
-        # populated the BNO085 yet. Warn once so integration status is obvious.
-        if (not self._warned_empty
-                and g.orientation_w == 0.0 and g.orientation_x == 0.0
-                and g.orientation_y == 0.0 and g.orientation_z == 0.0
-                and g.linear_acceleration_z == 0.0):
-            self.get_logger().warn(
-                'BNO085 telemetry is all-zero — IMU may not be integrated/streaming yet.')
-            self._warned_empty = True
 
         self.pub.publish(imu)
 

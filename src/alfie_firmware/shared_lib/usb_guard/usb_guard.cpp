@@ -18,6 +18,16 @@ static uint32_t s_timeout_ms = USB_GUARD_TIMEOUT_MS;
 static uint32_t s_last_ok_ms = 0;
 static uint32_t s_last_sof = 0xFFFFFFFFu;
 static uint32_t s_last_sof_ms = 0;
+static uint32_t s_same_sof = 0;       // calls in a row that read the same frame number
+static bool     s_detached = false;   // pull-up dropped, to be raised again
+static uint32_t s_detach_ms = 0;
+static uint32_t s_reattach_ms = 0;    // when the pull-up was last raised again
+static uint32_t s_reattaches = 0;     // since the link was last healthy
+
+// A frame number that stood still across this many calls is a stuck counter,
+// not one long gap between two calls (a blocked loop reads a new number, or by
+// chance the same one 2048 ms later).
+#define USB_GUARD_STUCK_CALLS 20
 
 static void guardInit(void)
 {
@@ -50,13 +60,19 @@ void usbGuardUpdate(void)
     if (sof != s_last_sof) {
         s_last_sof = sof;
         s_last_sof_ms = now;
+        s_same_sof = 0;
+    } else if (s_same_sof < 0xFFFFFFFFu) {
+        s_same_sof++;
     }
 
     const bool sof_alive = (now - s_last_sof_ms) < 100;
-    const bool healthy = tud_mounted() && (tud_suspended() || sof_alive);
+    const bool mounted = tud_mounted();
+    const bool suspended = tud_suspended();
+    const bool healthy = !s_detached && mounted && (suspended || sof_alive);
 
     if (healthy) {
         s_last_ok_ms = now;
+        s_reattaches = 0;
         if (s_streak != 0) {
             // Link proven good: the next failure starts from the short timeout.
             watchdog_hw->scratch[USB_GUARD_SCRATCH] = 0;
@@ -64,6 +80,30 @@ void usbGuardUpdate(void)
             s_timeout_ms = USB_GUARD_TIMEOUT_MS;
         }
         return;
+    }
+
+    if (s_detached) {
+        if (now - s_detach_ms >= USB_GUARD_REATTACH_OFF_MS) {
+            tud_connect();
+            s_detached = false;
+            s_reattach_ms = now;
+        }
+    } else if (mounted && !suspended
+               && s_reattaches < USB_GUARD_REATTACH_MAX
+               && s_same_sof >= USB_GUARD_STUCK_CALLS
+               && (now - s_last_sof_ms) >= USB_GUARD_REATTACH_MS
+               // After a re-attach the host has to reset and configure the
+               // board again, and until its bus reset arrives TinyUSB still
+               // reports the old configuration: give it time before the retry.
+               && (s_reattaches == 0
+                   || (now - s_reattach_ms) >= USB_GUARD_REATTACH_RETRY_MS)) {
+        // Stuck controller (see usb_guard.h): unplug ourselves. Both calls only
+        // flip the pull-up bit, so they are safe from here while the USB
+        // interrupt runs.
+        tud_disconnect();
+        s_detached = true;
+        s_detach_ms = now;
+        s_reattaches++;
     }
 
     if (now - s_last_ok_ms >= s_timeout_ms) {

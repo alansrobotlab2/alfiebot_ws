@@ -142,6 +142,20 @@
 // publish rate and stays fresh within COMPASS_DECOUPLE_MS.
 #define IMU_REPORT_INTERVAL_MS  20      ///< On-chip report interval for all reports (50 Hz)
 
+// Bringing the BNO085 up, and back. Until 2026-12-09 imuInit() tried once and a
+// failure left the IMU off until the next power cycle; that day the board
+// rebooted twice (usb_guard) and published an all-zero IMU after both. See
+// lib/imu/imu.cpp for the sequence these constants time.
+#define IMU_I2C_TIMEOUT_MS      25      ///< One I2C transfer (32 bytes take 3 ms). The Wire default is 1000 ms, on the control core
+#define IMU_RESET_LOW_MS        10      ///< Reset pulse width
+#define IMU_BOOT_MS             400     ///< After reset before the BNO085 is talked to (datasheet: about 100 ms)
+#define IMU_INIT_ATTEMPTS       2       ///< Full init attempts at boot; later ones follow the backoff below
+#define IMU_STALE_MS            1000    ///< No report for this long (50 are due) = not streaming: zero the data, reset the sensor
+#define IMU_RESET_WAIT_MS       2000    ///< After that reset, time to stream again before a full init is tried
+#define IMU_REINIT_MIN_MS       5000    ///< Wait between full init attempts, doubling to...
+#define IMU_REINIT_MAX_MS       60000   ///< ...this. A full init blocks Core 0 for about 1 s, so it only runs while the actuator is stopped
+#define IMU_MAX_EVENTS_PER_POLL 8       ///< Reports read per control pass, so a backlog cannot stall the loop
+
 // Publish the compass-free game rotation vector instead of the mag-referenced
 // rotation vector for this long after the last "power applied" signal (local
 // actuator PWM or the neck_power heartbeat), then re-couple the compass.

@@ -137,6 +137,42 @@ def test_back_gets_longer_silence_for_calibration():
     assert w.check('back', 25, True)[0] == 'reset'
 
 
+def test_reenumerated_board_gets_time_to_publish():
+    # 2026-12-09 08:41: silent for minutes, hub reset, board back on the bus,
+    # and a device reset one second later.
+    w = LinkWatch(silent_sec=5, retry_sec=10, reenum_grace_sec=20)
+    w.heard('head', 0)
+    assert w.check('head', 5, False)[0] == 'silent'     # off the bus
+    w.reenumerated('head', 280)
+    assert w.check('head', 281, True)[0] is None
+    assert w.check('head', 299, True)[0] is None
+    assert w.check('head', 300, True)[0] == 'reset'     # still nothing: reset
+    note = w.heard('head', 310)
+    assert note == 'head: publishing again after 310.0 s silent, 1 USB reset(s)'
+
+
+def test_reenumeration_grace_is_at_least_the_silent_time():
+    w = LinkWatch(silent_sec=5, silent_sec_by_board={'back': 25},
+                  reenum_grace_sec=20)
+    w.heard('back', 0)
+    w.reenumerated('back', 100)
+    assert w.check('back', 124, True)[0] is None
+    assert w.check('back', 125, True)[0] == 'reset'
+
+
+def test_reenumeration_of_unheard_board_is_ignored(w):
+    w.reenumerated('drive', 10)
+    assert w.check('drive', 1000, True) == (None, '')
+
+
+def test_back_summary():
+    from alfie_bringup.pico_link_monitor import back_summary
+    assert back_summary(True, True, True) == 'calibration kept; IMU streaming'
+    assert back_summary(True, False, False).startswith('calibration LOST')
+    assert back_summary(True, False, False).endswith('IMU all-zero')
+    assert back_summary(None, False, True) == 'not calibrated; IMU streaming'
+
+
 def test_reset_runner_does_not_block_and_skips_busy_target():
     import threading
     from alfie_bringup.pico_link_monitor import ResetRunner

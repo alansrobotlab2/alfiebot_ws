@@ -36,6 +36,19 @@ reads `not attached` (unplugged, unpowered) is left alone, and so is a board
 in BOOTSEL, which enumerates normally. Resetting hub 1-4.1 also drops the
 ReSpeaker and the stereo camera for about a second.
 
+Third lesson, 2026-12-09 08:41: a hub reset brought the back and head boards
+back, and one second later this node reset both boards' USB devices, because
+by its clock they had been silent for minutes. They had not had time to
+publish (after a re-enumeration a board needs 7 to 12 s to reconnect to its
+agent). Both resets failed in the kernel after 66 and 132 s, and the boards
+were gone for another four and a half minutes, until the next hub reset. The
+same reset followed every hub reset on 2026-12-08 and -09; that one time it
+did harm. So a board whose USB device has just appeared anew (it rebooted or
+re-attached, or its hub was reset) gets `reenum_grace_sec` before it can
+count as silent again. The node logs each re-enumeration and, for the back,
+whether the board kept its calibration and whether its IMU is streaming,
+which tells a firmware reboot (calibration lost) from a USB re-attach (kept).
+
 The device reset needs write access to /dev/bus/usb/BBB/DDD, which
 99-alfie-pico.rules grants for the Pico vendor id (2e8a), so no sudo; the hub
 reset needs the rule's 214b:7250 hub entry.
@@ -186,6 +199,7 @@ class ResetRunner:
 @dataclass
 class LinkState:
     last_msg: Optional[float] = None   # None: not heard since start
+    enumerated: float = float('-inf')  # when its USB device last appeared anew
     silent_since: Optional[float] = None
     resets: int = 0                    # in a row, without a message between
     next_reset: float = 0.0
@@ -196,8 +210,9 @@ class LinkWatch:
     """The reset policy, without ROS or USB, so it can be tested."""
 
     def __init__(self, silent_sec=5.0, retry_sec=10.0, max_retry_sec=300.0,
-                 max_resets=6, silent_sec_by_board=None):
+                 max_resets=6, silent_sec_by_board=None, reenum_grace_sec=20.0):
         self.silent_sec = silent_sec
+        self.reenum_grace_sec = reenum_grace_sec
         self.silent_sec_by_board = dict(silent_sec_by_board or {})
         self.retry_sec = retry_sec
         self.max_retry_sec = max_retry_sec
@@ -215,12 +230,20 @@ class LinkWatch:
         self.links[name] = LinkState(last_msg=now)
         return note
 
+    def reenumerated(self, name: str, now: float) -> None:
+        """The board's USB device is a new one: let it start publishing."""
+        s = self.links.get(name)
+        if s is not None:
+            s.enumerated = now
+
     def check(self, name: str, now: float, device_present: bool):
         """Return ('reset'|'gave_up'|'silent'|None, detail) for one board."""
         s = self.links.get(name)
         if s is None or s.last_msg is None:
             return None, ''
-        if now - s.last_msg < self.silent_sec_by_board.get(name, self.silent_sec):
+        silent = self.silent_sec_by_board.get(name, self.silent_sec)
+        if (now - s.last_msg < silent
+                or now - s.enumerated < max(silent, self.reenum_grace_sec)):
             return None, ''
         first = s.silent_since is None
         if first:
@@ -298,6 +321,30 @@ class HubWatch:
                          f'enumerating for {worst:.0f} s, hub reset {h.resets}')
 
 
+def imu_streaming(back_state) -> bool:
+    """False for the all-zero IMU block the back board sends without a BNO085."""
+    g = back_state.imu
+    return any((g.linear_acceleration_x, g.linear_acceleration_y,
+                g.linear_acceleration_z))
+
+
+def back_summary(was_calibrated: Optional[bool], calibrated: bool,
+                 imu_ok: bool) -> str:
+    """What a back board that re-enumerated came back with."""
+    if calibrated:
+        cal = 'calibration kept'
+    elif was_calibrated:
+        cal = 'calibration LOST (the board rebooted): calibrate the back again'
+    else:
+        cal = 'not calibrated'
+    return f'{cal}; IMU {"streaming" if imu_ok else "all-zero"}'
+
+
+# After a re-enumeration, wait this long past the first state message before
+# reporting on it: a board that rebooted publishes before its first IMU report.
+SETTLE_SEC = 2.0
+
+
 # Where the boards sat on 2026-12-08, used until a board is seen and its port
 # learned, so a board already stuck when this node starts is still covered.
 DEFAULT_PORTS = {
@@ -319,6 +366,10 @@ class PicoLinkMonitor(Node):
         # (CALIBRATION_TIMEOUT_MS). On 2026-12-08 a 5 s limit reset its USB in
         # the middle of robot_init's calibration.
         self.declare_parameter('back_silent_sec', 25.0)
+        # After its USB device appears anew a board takes 7 to 12 s to publish
+        # (measured 2026-12-08 and -09); resetting it before that only starts
+        # the wait over, or worse (module docstring, third lesson).
+        self.declare_parameter('reenum_grace_sec', 20.0)
         self.declare_parameter('hub_reset_enabled', True)
         self.declare_parameter('hub_stuck_sec', 30.0)
         self.declare_parameter('hub_retry_sec', 60.0)
@@ -327,11 +378,16 @@ class PicoLinkMonitor(Node):
         p = lambda n: self.get_parameter(n).value  # noqa: E731
         self.watch = LinkWatch(p('silent_sec'), p('retry_sec'),
                                p('max_retry_sec'), p('max_resets'),
-                               {'back': p('back_silent_sec')})
+                               {'back': p('back_silent_sec')},
+                               p('reenum_grace_sec'))
         self.hub_watch = HubWatch(p('hub_stuck_sec'), p('hub_retry_sec'),
                                   p('hub_max_retry_sec'), p('hub_max_resets'))
         self.ports: Dict[str, str] = dict(DEFAULT_PORTS)
         self.resets = ResetRunner()
+        self.usb_nodes: Dict[str, str] = {}      # board -> /dev/bus/usb/BBB/DDD
+        # board -> [when it re-enumerated, first state message after that]
+        self.returning: Dict[str, list] = {}
+        self.back_calibrated: Optional[bool] = None
         for name, (_, topic, msg_type) in PICOS.items():
             self.create_subscription(msg_type, topic, self._on_state(name),
                                      qos_profile_sensor_data)
@@ -343,10 +399,34 @@ class PicoLinkMonitor(Node):
             + ('' if p('enabled') else ' (DISABLED: log only)'))
 
     def _on_state(self, name: str) -> Callable:
-        def cb(_msg):
-            note = self.watch.heard(name, time.monotonic())
+        def cb(msg):
+            now = time.monotonic()
+            note = self.watch.heard(name, now)
             if note:
                 self.get_logger().info(note)
+            back = self.returning.get(name)
+            if back is None:
+                if name == 'back':
+                    self.back_calibrated = msg.is_calibrated
+                return
+            if back[1] is None:
+                back[1] = now
+            if now - back[1] < SETTLE_SEC:
+                return
+            del self.returning[name]
+            text = (f'{name}: publishing again {back[1] - back[0]:.1f} s after '
+                    'its USB device re-enumerated')
+            if name != 'back':
+                self.get_logger().info(text)
+                return
+            text += '; ' + back_summary(self.back_calibrated, msg.is_calibrated,
+                                        imu_streaming(msg))
+            lost = self.back_calibrated and not msg.is_calibrated
+            self.back_calibrated = msg.is_calibrated
+            if lost or not imu_streaming(msg):
+                self.get_logger().warn(text)
+            else:
+                self.get_logger().info(text)
         return cb
 
     def _tick(self):
@@ -354,6 +434,14 @@ class PicoLinkMonitor(Node):
         enabled = self.get_parameter('enabled').value
         for name, (tty, _, _) in PICOS.items():
             usb = usb_node_for_tty(tty)
+            if usb is not None and usb != self.usb_nodes.get(name):
+                if name in self.usb_nodes:
+                    self.get_logger().info(
+                        f'{name}: USB device re-enumerated '
+                        f'({self.usb_nodes[name]} -> {usb})')
+                    self.watch.reenumerated(name, now)
+                    self.returning[name] = [now, None]
+                self.usb_nodes[name] = usb
             action, detail = self.watch.check(name, now, usb is not None)
             if action == 'silent':
                 self.get_logger().warn(f'{name}: no state, {detail}')
