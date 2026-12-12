@@ -186,7 +186,12 @@
       enabled: true
       nvblox_map_slice_topic: /alfie/depth/nvblox_node/static_map_slice
       max_obstacle_distance: 1.0
-      inflation_distance: 0.3
+      # Cells this close to an nvblox obstacle are INSCRIBED, which the
+      # planner treats as a wall and the recoveries as a collision. Matches
+      # the footprint's inscribed radius (0.145 + 0.02 padding); the
+      # inflation layer keeps him clear beyond it. At 0.3, Alfie standing
+      # within ~0.25 m of anything could not plan at all (2026-12-11).
+      inflation_distance: 0.15
     inflation_layer:
       plugin: "nav2_costmap_2d::InflationLayer"
       cost_scaling_factor: 4.0
@@ -234,7 +239,7 @@
       enabled: true
       nvblox_map_slice_topic: /alfie/depth/nvblox_node/static_map_slice
       max_obstacle_distance: 1.0
-      inflation_distance: 0.3
+      inflation_distance: 0.15  # see the local costmap
     inflation_layer:
       plugin: "nav2_costmap_2d::InflationLayer"
       cost_scaling_factor: 4.0
