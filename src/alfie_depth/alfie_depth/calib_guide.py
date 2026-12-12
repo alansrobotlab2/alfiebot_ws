@@ -6,11 +6,15 @@ words the person holding the board can act on without a screen:
 
   - each request says where the next view goes from where the board is now,
     in board widths ("about 2 board widths up and to my left");
+  - every phase has its distance from his eyes (40 cm for the parts of his
+    view and the tilts, 25 cm close up, 75 cm far back). A board beyond the
+    farthest the phase takes is not accepted, and he says how much closer to
+    come and to what distance;
   - a view that was accepted but did not count towards the request is told why
     ("that was 10 degrees, I need 20 or more");
   - when no view is being accepted, the reason is spoken instead of the
-    request repeated: the board is leaving the view, tilted too far, moving,
-    or a view he already has, and what to change.
+    request repeated: the board is too far away, leaving the view, tilted too
+    far, moving, or a view he already has, and what to change.
 
 Directions are Alfie's: "my left" is the left of his view.
 """
@@ -32,20 +36,30 @@ DONE = {'cell': 'Every part of my view is covered.', 'tilt': 'Tilts done.',
         'near': 'Close-ups done.', 'far': 'Far views done.'}
 ASK_TILT_DEG = 30               # asked for; Coverage.TILT_DEG is what counts
 STEEP_DEG = 45.0                # beyond this the corner finder starts to fail
-TOO_FAR_M = 1.0
 FRESH_S = 2.5                   # how long the last sighting says where the board is
 RECENT = 6                      # frames that decide why nothing is accepted
 
 
 def cm(metres):
-    """A spoken distance to move: rounded up to 5 cm, with a little to spare.
+    """A spoken distance to move, to the nearest 5 cm.
 
-    Coverage guesses the lens (there is no calibration yet) and measures to the
-    board's first corner, so its distances read up to 20% long on the real
-    eyes. A change in distance is still right to within that; an absolute
-    figure next to the limit would not be ("that was 35, I need under 35").
+    Every move asked for ends at the distance the phase asks for, which is
+    5 cm or more inside its limits; Coverage's distances are good to a few
+    percent on the real eyes (up to 9% on a board at the edge of the view).
     """
-    return f'{int(np.ceil((metres + 0.03) * 20)) * 5} centimetres'
+    return f'{max(1, int(round(metres * 20))) * 5} centimetres'
+
+
+def at(metres):
+    """A spoken distance from his eyes."""
+    return f'about {int(round(metres * 100))} centimetres from my eyes'
+
+
+def greeting(cov):
+    """The first thing said: how to hold the board, and how far away."""
+    return ('Calibration started. Hold the board facing me, '
+            f'{at(cov.WORK_M)}, and keep it still at each spot until I count it. '
+            'Left and right are mine.')
 
 
 def plural(n, word):
@@ -84,8 +98,8 @@ class Guide:
         self.last = (now, left, right)
 
     def note(self, reason, **info):
-        """A frame was not accepted: 'lost' (missing=[eyes]), 'moving'
-        (ratio=moved/limit) or 'similar'."""
+        """A frame was not accepted: 'lost' (missing=[eyes]), 'far' (by=metres
+        to come closer), 'moving' (ratio=moved/limit) or 'similar'."""
         self.recent.append((reason, info))
 
     def reset(self, cov):
@@ -145,9 +159,9 @@ class Guide:
         if kind == 'tilt':
             return f'{FACE[key]}, about {ASK_TILT_DEG} degrees. {count}'
         if kind == 'near':
-            return f'Close up: about 25 centimetres from my eyes. {count}'
+            return f'Close up: {at(self.cov.NEAR_ASK_M)}. {count}'
         if kind == 'far':
-            return f'Farther back: 60 centimetres or more. {count}'
+            return f'Farther back: {at(self.cov.FAR_ASK_M)}. {count}'
         return (f'{plural(left, "more view")}, anything new. '
                 f'I have the least {self.where(*self.weakest())}.')
 
@@ -164,9 +178,11 @@ class Guide:
                 return (f'That was about {max(0, int(deg // 5) * 5)} degrees. '
                         f'I need 20 or more, facing {FACING[key]}.')
         elif kind == 'near' and dist >= self.cov.NEAR_M:
-            return f'Not close enough. Come about {cm(dist - self.cov.NEAR_M)} closer.'
+            ask = self.cov.NEAR_ASK_M
+            return f'Not close enough. Come about {cm(dist - ask)} closer, to {at(ask)}.'
         elif kind == 'far' and dist <= self.cov.FAR_M:
-            return f'Not far enough. Go back about {cm(self.cov.FAR_M - dist)}.'
+            ask = self.cov.FAR_ASK_M
+            return f'Not far enough. Go back about {cm(ask - dist)}, to {at(ask)}.'
         return None
 
     # ---- after a view ------------------------------------------------------
@@ -227,11 +243,15 @@ class Guide:
         self.streak = (reason, count)
         return getattr(self, f'_{reason}')(info, board, count)
 
+    def _far(self, info, board, count):
+        return (f"Too far away. Come about {cm(info.get('by', 0.0))} closer, "
+                f'to {at(self.cov.band()[0])}.')
+
     def _lost(self, info, board, count):
         missing = info.get('missing', ['left', 'right'])
         eye = 'I' if len(missing) == 2 else f'My {missing[0]} eye'
         if self.last is None:
-            return 'Show me the board: facing me, about half a metre away.'
+            return f'Show me the board: facing me, {at(self.cov.WORK_M)}.'
         _, left, right = self.last
         w, h = self.cov.size
         for pts in ([left] if missing == ['left'] else [right] if missing == ['right']
@@ -247,8 +267,9 @@ class Guide:
         _, dist, normal = self.cov.pose(left)
         if max(abs(lean(normal, 'right')), abs(lean(normal, 'down'))) > STEEP_DEG:
             return 'That is tilted too far for me to make out the squares. Flatten it a little.'
-        if dist > TOO_FAR_M:
-            return 'The board is too far away. Come closer.'
+        ask, farthest = self.cov.band()
+        if dist > farthest:
+            return self._far({'by': dist - ask}, board, count)
         if count < 2:
             return f"{eye} can't see the whole board. Check for glare, or a hand over the squares."
         return f"{eye} still can't see it. Hold it flatter towards me, out of direct light."

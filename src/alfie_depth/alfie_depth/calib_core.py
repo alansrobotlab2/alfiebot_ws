@@ -270,12 +270,27 @@ class Coverage:
     GX, GY = 5, 4
     CELL_MIN = 4
     TILT_DEG, TILT_MIN = 18.0, 3
-    NEAR_M, FAR_M, DIST_MIN = 0.35, 0.55, 3
+    # Distances are from the eyes to the middle of the board, in metres.
+    # Closer than NEAR_M is a close-up, farther than FAR_M a far view, DIST_MIN
+    # of each are wanted. In between is where the board is held for the rest:
+    # at WORK_M a 27 mm square is 20 px in the full eyes (9 px in the wide
+    # stream), at FAR_M 13 px, at MAX_M 9 px. The session of 2026-12-06 was
+    # held at 0.85-1.5 m because nothing asked for less: squares of 5-8 px, a
+    # board 50-80 px wide in an 800 px image.
+    NEAR_M, FAR_M, DIST_MIN = 0.30, 0.60, 3
+    WORK_M = 0.40                   # asked for in the cell and tilt phases
+    NEAR_ASK_M, FAR_ASK_M = 0.25, 0.75
+    MAX_M = 0.90                    # farther is never taken
+    # The eyes' horizontal field of view, for guidance only (the solve does not
+    # use it): fx 293 px at 800 wide, 131.5 px at 352 (calibrations of
+    # 2026-12-05/06). With the 104 degrees guessed before them, and measured to
+    # the board's first corner, distances read 7% long on average, 24% close up.
+    HFOV_DEG = 107.0
 
     def __init__(self, size, pitch_x, pitch_y, min_views=35):
         self.size, self.min_views = size, min_views
         self.obj = object_points(pitch_x, pitch_y)
-        f = size[0] / 2 / np.tan(np.radians(52.0))      # nominal, only for guidance
+        f = size[0] / 2 / np.tan(np.radians(self.HFOV_DEG / 2))
         self.k = np.array([[f, 0, size[0] / 2], [0, f, size[1] / 2], [0, 0, 1]])
         self.cells = np.zeros((2, self.GY, self.GX), int)
         self.tilt = {'left': 0, 'right': 0, 'up': 0, 'down': 0}
@@ -283,10 +298,30 @@ class Coverage:
         self.views = []             # (centre px, distance, normal)
 
     def pose(self, pts):
+        """(centre px, distance from the eye to the middle of the board in m,
+        the board's normal towards the camera)."""
         ok, rv, tv = cv2.solvePnP(self.obj, pts.astype(np.float64), self.k, None)
-        n = cv2.Rodrigues(rv)[0][:, 2]
+        rot = cv2.Rodrigues(rv)[0]
+        n = rot[:, 2]
         n = n if n[2] < 0 else -n    # facing the camera
-        return pts.mean(0), float(np.linalg.norm(tv)), n
+        middle = rot @ self.obj.mean(axis=0) + tv.ravel()
+        return pts.mean(0), float(np.linalg.norm(middle)), n
+
+    def band(self):
+        """(distance asked for, farthest taken) in the current phase. Far
+        views are taken only once they are asked for or anything goes; until
+        then the board stays within FAR_M, where its squares are big enough
+        to place the corners well."""
+        kind = (self.goal() or ('any', None))[0]
+        ask = {'near': self.NEAR_ASK_M, 'far': self.FAR_ASK_M}.get(kind, self.WORK_M)
+        return ask, self.MAX_M if kind in ('far', 'any') else self.FAR_M
+
+    def too_far(self, pts):
+        """How much closer (m) the board has to come to be at the distance
+        asked for, if it is beyond the farthest taken now; else None."""
+        ask, farthest = self.band()
+        dist = self.pose(pts)[1]
+        return dist - ask if dist > farthest else None
 
     def similar(self, pts):
         """(view index, centre shift px, distance change, angle deg) of the first

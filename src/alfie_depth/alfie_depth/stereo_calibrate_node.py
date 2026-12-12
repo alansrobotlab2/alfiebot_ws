@@ -8,7 +8,10 @@ alfie_bringup) in front of Alfie. He says where to move it from where it is now
 each accepted view is counted aloud, with what it lacked if it did not count
 towards the request. When nothing is being accepted he says why (board leaving
 his view, tilted too far, moving, a view he already has) and what to change
-(calib_guide.py). When the view is covered it solves, prints the checks
+(calib_guide.py). He asks for the board about 40 cm from his eyes (25 cm for the
+close-ups, 75 cm for the far views) and does not take one beyond 60 cm (90 cm once
+far views are asked for): he says how much closer to come. Nothing is taken before
+he has said how to hold the board. When the view is covered it solves, prints the checks
 and, if they all pass, writes left_full.yaml / right_full.yaml (stream:=full, the
 800x582 eyes alfie_depth uses) or left.yaml / right.yaml (stream:=wide, 352x256).
 
@@ -54,7 +57,7 @@ from sensor_msgs.msg import CompressedImage
 from std_srvs.srv import Trigger
 
 from alfie_depth import calib_core as cc
-from alfie_depth.calib_guide import Guide
+from alfie_depth.calib_guide import Guide, greeting
 from alfie_depth.urdf_geometry import stereo_baseline_m
 from alfie_msgs.msg import HeadCmd, ServoCmd, Speaking, SpeechRequest
 
@@ -250,7 +253,9 @@ class StereoCalibrateNode(Node):
                     self.guide = Guide(self.cov)
                 if found:
                     self.guide.seen(pts[0], pts[1], time.monotonic())
-                    self._consider(grays, pts)
+                    # Nothing is taken before he has said how to hold the board
+                    if self.greeted:
+                        self._consider(grays, pts)
                 else:
                     self.prev = None
                     missing = [s for s, p in zip(('left', 'right'), pts) if p is None]
@@ -267,6 +272,16 @@ class StereoCalibrateNode(Node):
 
     def _consider(self, grays, pts):
         prev, self.prev = self.prev, pts
+        # Before the stillness check: someone walking closer is moving, and
+        # "hold still" would be the wrong thing to say.
+        far = self.cov.too_far(pts[0])
+        if far is not None:
+            ask, farthest = self.cov.band()
+            self.guide.note('far', by=far)
+            self._reject('board too far away',
+                         f'{far + ask:.2f} m, at most {farthest:.2f} m is taken now '
+                         f'(asked for: {ask:.2f} m); {self.cov.describe(pts[0])}')
+            return
         if prev is None:
             self._reject('board found, waiting for a second frame to check it is still')
             return
@@ -295,7 +310,6 @@ class StereoCalibrateNode(Node):
         self.pairs.append((pts[0], pts[1]))
         self.cov.add(*pts)
         self.last_reason = None
-        self.greeted = True
         self.get_logger().info(f'ACCEPTED view {n + 1}: {self.cov.describe(pts[0])}')
         self.get_logger().info(self.cov.summary())
         # While he is still talking only the count is said, so prompts do not
@@ -336,8 +350,7 @@ class StereoCalibrateNode(Node):
             return
         if not self.greeted:
             self.greeted = True
-            self.say('Calibration started. Hold the board still at each spot until I count it. '
-                     'Left and right are mine.')
+            self.say(greeting(self.cov))
             return
         if now - self.last_pair > 5.0:
             self.say('I am not getting pictures from both eyes together. One moment.')
@@ -348,7 +361,8 @@ class StereoCalibrateNode(Node):
             self.say(text)
 
     def _solve(self):
-        self.say(f'I have {len(self.pairs)} views. Solving now.')
+        self.say(f'I have {len(self.pairs)} views. You can put the board down. '
+                 'Solving takes about a minute.')
         try:
             cal = cc.solve([p[0] for p in self.pairs], [p[1] for p in self.pairs],
                            self.cov.size, *self.pitch, self.cad)
@@ -359,8 +373,13 @@ class StereoCalibrateNode(Node):
             return f'solve failed: {e}'
         text = cc.report(cal)
         self.get_logger().info(f'\n{text}\nwritten to {where}')
-        self.say('Calibration passed.' if not cal['problems'] else
-                 'Calibration did not pass: ' + '; '.join(cal['problems']))
+        if cal['problems']:
+            self.say('Calibration did not pass, and the old one is kept: '
+                     + '; '.join(cal['problems']))
+        else:
+            self.get_logger().info('to use it: colcon build --packages-select alfie_bringup, '
+                                   'then restart the depth pipeline')
+            self.say('Calibration passed. The new files are saved.')
         return text
 
     def _solve_and_exit(self):

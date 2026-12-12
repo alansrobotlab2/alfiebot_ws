@@ -10,7 +10,11 @@ sys.path.insert(0, os.path.dirname(__file__))
 import synthetic_board as sb  # noqa: E402
 
 from alfie_depth import calib_core as cc  # noqa: E402
-from alfie_depth.calib_guide import board_px, cm, Guide, lean  # noqa: E402
+from alfie_depth.calib_guide import board_px, cm, greeting, Guide, lean  # noqa: E402
+
+# Coverage reads distances through the real eyes' field of view (107 degrees
+# across); the synthetic lens is narrower, so a board at z reads READS * z here.
+READS = 0.677
 
 
 def board(x=0.0, y=0.0, z=0.5, face=None, deg=0.0):
@@ -43,10 +47,10 @@ def test_board_poses_read_as_built():
     for side in ('left', 'right', 'up', 'down'):
         _, dist, normal = cov.pose(board(face=side, deg=30)[0])
         assert abs(lean(normal, side) - 30) < 4, side
-    # Coverage guesses the lens (there is no calibration yet), so its distances
-    # are rough: 25% short on this lens, about 7% long on the real eyes. The
-    # limits it asks for are in the same measure.
-    assert 0.35 < cov.pose(board()[0])[1] < 0.5
+    # to the middle of the board (off the axis this lens's distortion adds up
+    # to 9%; the real eyes' adds less)
+    for z in (0.5, 1.2):
+        assert abs(cov.pose(board(z=z)[0])[1] - READS * z) < 0.02
     # the whole pattern is 9 squares wide: 243 mm at 0.5 m through a ~193 px lens
     assert abs(board_px(board()[0]) - 193 * 0.243 / 0.5) < 8
 
@@ -77,17 +81,51 @@ def test_a_view_that_did_not_count_is_told_why():
     assert text == '3. Good. 2 more facing my left arm, somewhere else in my view.'
 
 
-def test_distance_requests_give_the_distance_seen():
+def test_distance_requests_give_the_move_and_where_it_ends():
     cov, g = guide(cells=True, tilts=True)
-    assert g.goal == ('near', None) and 'Close up' in g.request()
-    seen = cov.pose(board(z=0.6)[0])[1]             # 0.44 through this lens
-    assert cm(0.0) == '5 centimetres' and cm(0.09) == '15 centimetres'
-    assert take(cov, g, board(z=0.6)) == (
-        f'1. Not close enough. Come about {cm(seen - cov.NEAR_M)} closer.')
-    assert take(cov, g, board(z=0.3)) == '2. Good. 2 more close up, somewhere else in my view.'
+    assert g.goal == ('near', None)
+    assert g.request().startswith('Close up: about 25 centimetres from my eyes. 3 views')
+    assert (cm(0.0), cm(0.09), cm(0.62)) == ('5 centimetres', '10 centimetres',
+                                             '60 centimetres')
+    assert take(cov, g, board(z=0.6)) == (          # seen at 0.41 m
+        '1. Not close enough. Come about 15 centimetres closer, '
+        'to about 25 centimetres from my eyes.')
+    assert take(cov, g, board(z=0.37)) == '2. Good. 2 more close up, somewhere else in my view.'
     cov.near = 9
     g.reset(cov)
-    assert take(cov, g, board(0.1, z=0.6)) == '3. Not far enough. Go back about 15 centimetres.'
+    assert g.request().startswith('Farther back: about 75 centimetres from my eyes. 3 views')
+    assert take(cov, g, board(0.1, z=0.6)) == (
+        '3. Not far enough. Go back about 35 centimetres, '
+        'to about 75 centimetres from my eyes.')
+
+
+def test_a_board_too_far_away_is_not_taken_and_is_told_how_far_to_come():
+    cov, g = guide()
+    assert greeting(cov).startswith('Calibration started. Hold the board facing me, '
+                                    'about 40 centimetres from my eyes')
+    here, far = board(z=0.6), board(z=1.2)          # seen at 0.41 and 0.81 m
+    assert cov.band() == (cov.WORK_M, cov.FAR_M)
+    assert cov.too_far(here[0]) is None
+    by = cov.too_far(far[0])
+    assert abs(by - (READS * 1.2 - cov.WORK_M)) < 0.02
+    g.seen(*far, 1.0)
+    g.note('far', by=by)
+    assert g.prompt(1.5) == ('Too far away. Come about 40 centimetres closer, '
+                             'to about 40 centimetres from my eyes.')
+    assert g.prompt(6.0).startswith('Board a bit above centre.')    # then the request
+    # far views are taken once they are asked for, up to MAX_M
+    cov.cells[:] = 99
+    cov.tilt = dict.fromkeys(cov.tilt, 9)
+    cov.near = 9
+    g.reset(cov)
+    assert g.goal == ('far', None) and cov.band() == (cov.FAR_ASK_M, cov.MAX_M)
+    assert cov.too_far(far[0]) is None
+    assert take(cov, g, far) == '1. Good. 2 more far back, somewhere else in my view.'
+    by = cov.too_far(board(z=1.5)[0])               # seen at 1.02 m
+    assert abs(by - (READS * 1.5 - cov.FAR_ASK_M)) < 0.02
+    g.note('far', by=by)
+    assert g.prompt(9.0) == ('Too far away. Come about 25 centimetres closer, '
+                             'to about 75 centimetres from my eyes.')
 
 
 def test_phase_changes_are_announced_and_fill_views_name_the_weak_spot():
@@ -106,7 +144,8 @@ def test_silence_gets_the_reason_then_the_request():
     cov, g = guide()
     assert g.prompt(0.0) is None                    # no frames yet
     g.note('lost', missing=['left', 'right'])
-    assert g.prompt(0.0).startswith('Show me the board')
+    assert g.prompt(0.0) == ('Show me the board: facing me, '
+                             'about 40 centimetres from my eyes.')
     here = board()
     g.seen(*here, 10.0)
     g.note('moving', ratio=2.0)
@@ -138,6 +177,10 @@ def test_a_lost_board_is_explained_from_where_it_was_last_seen():
     assert g.prompt(8.0).startswith("My left eye can't see the whole board.")
     assert g.prompt(9.0).startswith('Board ')
     assert g.prompt(10.0).startswith("My left eye still can't see it.")
+    cov, g = guide()
+    g.seen(*board(z=1.2), 11.0)                     # too far when it was last found
+    g.note('lost', missing=['left', 'right'])
+    assert g.prompt(12.0).startswith('Too far away. Come about 40 centimetres closer')
 
 
 def test_while_he_is_talking_only_the_count_is_said():
