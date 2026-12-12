@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""
+r"""
 Depth clean-up between DisparityToDepth and everything that reads the depth.
 
-    depth_raw --edge filter--> depth          (guard, senses, RTAB-Map, navigation)
-                          \--motion gate--> depth_mapped   (nvblox only)
+    depth_raw --edge filter, self filter--> depth    (guard, senses, RTAB-Map, navigation)
+                                     \--motion gate--> depth_mapped   (nvblox only)
 
 Edge filter. A learned stereo net (ESS, FoundationStereo) smooths depth across an
 object's silhouette, so the pixels at a depth jump land in the air between the
@@ -13,6 +13,14 @@ drop is grown by ``edge_dilate_px``. Surfaces seen at a slant change far less th
 that per pixel: the floor from 1.1 m high changes < 1% per pixel out to 3 m at
 960x576, a wall seen at 80 degrees ~2%. ``edge_rel`` is per pixel, so the same
 setting removes about twice the slope on the half-resolution (wide) stream.
+
+Self filter. Depth points inside Alfie's own body column (a box around
+base_footprint, ``body_box``) are Alfie himself: his shoulders or arms when the
+head turns and looks down, or noise right under the cameras. Nothing else can
+be where he stands, so they are dropped. Mapped, one such cell put Alfie's own
+spot inside an obstacle in nvblox; Nav2 then refused every goal from there and
+every recovery said "Collision Ahead" (2026-12-11, come here / follow me). If
+TF has no answer for a frame it is not filtered.
 
 Motion gate. While the head pans or the base turns, the frame is motion-blurred
 (stereo matching gets worse) and any error in the stamp puts it in the map at the
@@ -34,7 +42,7 @@ from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from rclpy.time import Time
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import CameraInfo, Image
 from tf2_ros import Buffer, TransformException, TransformListener
 
 
@@ -63,6 +71,35 @@ def edge_mask(z, edge_rel, dilate_px):
     return bad & valid
 
 
+def body_mask(z, k, rot, trans, box):
+    """True where a valid depth pixel's point lies inside ``box`` =
+    (x_lo, x_hi, y_lo, y_hi, z_lo, z_hi), all in the body frame. ``k`` =
+    (fx, fy, cx, cy) of the depth image; ``rot``/``trans`` take camera
+    (optical) coordinates into the body frame."""
+    h, w = z.shape
+    fx, fy, cx, cy = k
+    rx = (np.arange(w, dtype=np.float32) - cx) / fx
+    ry = (np.arange(h, dtype=np.float32) - cy) / fy
+    valid = np.isfinite(z) & (z > 0)
+    zz = np.where(valid, z, 0.0).astype(np.float32)
+    inside = valid
+    for axis, lo, hi in ((0, box[0], box[1]), (1, box[2], box[3]), (2, box[4], box[5])):
+        r = rot[axis]
+        # body coordinate = z * (r0 * rx + r1 * ry + r2) + t
+        coef = r[0] * rx[None, :] + r[1] * ry[:, None] + r[2]
+        c = zz * coef + trans[axis]
+        inside = inside & (c > lo) & (c < hi)
+    return inside
+
+
+def quat_matrix(q):
+    """Rotation matrix of a unit quaternion (x, y, z, w)."""
+    x, y, z, w = q
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
 def rotation_angle(q1, q2):
     """Angle (rad) of the rotation between two unit quaternions (x, y, z, w)."""
     d = abs(sum(a * b for a, b in zip(q1, q2)))
@@ -75,6 +112,12 @@ class DepthFilterNode(Node):
         self.declare_parameter('edge_filter', True)
         self.declare_parameter('edge_rel', 0.05)
         self.declare_parameter('edge_dilate_px', 1)
+        self.declare_parameter('self_filter', True)
+        self.declare_parameter('body_frame', 'base_footprint')
+        # Chassis and wheels +-0.124 x +-0.116 m, tucked shoulders +-0.138 m
+        # (nav2.yaml footprint), with ~5 cm to spare; floor to above the
+        # shoulders. Arms reaching forward stick out of it.
+        self.declare_parameter('body_box', [-0.18, 0.18, -0.20, 0.20, 0.03, 1.3])
         self.declare_parameter('motion_gate', True)
         self.declare_parameter('max_map_rate', 1.0)       # rad/s
         self.declare_parameter('gate_window_s', 0.1)
@@ -85,6 +128,10 @@ class DepthFilterNode(Node):
         self._edge = gp('edge_filter')
         self._edge_rel = gp('edge_rel')
         self._dilate = int(gp('edge_dilate_px'))
+        self._self = gp('self_filter')
+        self._body = gp('body_frame')
+        self._box = [float(v) for v in gp('body_box')]
+        self._k = None
         self._gate = gp('motion_gate')
         self._max_rate = gp('max_map_rate')
         self._window = Duration(seconds=gp('gate_window_s'))
@@ -102,14 +149,33 @@ class DepthFilterNode(Node):
         # Reliable in: a 960x576 float depth is 2.2 MB, and best-effort lost
         # 60% of them between processes (measured 2026-12-11: 2.9 of 7.2 Hz).
         self.create_subscription(Image, 'depth_raw', self._on_depth, out_qos)
+        # The intrinsics of the depth image (the network's size)
+        self.create_subscription(CameraInfo, 'left/camera_info_resize', self._on_info, out_qos)
 
-        self._n = self._gated = self._no_tf = 0
+        self._n = self._gated = self._no_tf = self._self_frames = self._self_px = 0
         self._removed = 0.0
         self.create_timer(gp('stats_period_s'), self._stats)
         self.get_logger().info(
             f'depth_filter: edges {"on" if self._edge else "off"} (rel {self._edge_rel}, '
-            f'dilate {self._dilate}), map gate {"on" if self._gate else "off"} '
+            f'dilate {self._dilate}), self filter {"on" if self._self else "off"} '
+            f'({self._body} box {self._box}), map gate {"on" if self._gate else "off"} '
             f'(> {self._max_rate} rad/s)')
+
+    def _on_info(self, msg):
+        self._k = (msg.p[0], msg.p[5], msg.p[2], msg.p[6])
+
+    def _self_mask(self, z, msg):
+        """Pixels that are Alfie himself, or None (no intrinsics or TF yet)."""
+        if self._k is None:
+            return None
+        try:
+            tf = self._tf.lookup_transform(self._body, msg.header.frame_id,
+                                           Time.from_msg(msg.header.stamp))
+        except TransformException:
+            return None
+        q, t = tf.transform.rotation, tf.transform.translation
+        return body_mask(z, self._k, quat_matrix((q.x, q.y, q.z, q.w)),
+                         (t.x, t.y, t.z), self._box)
 
     def _rate(self, frame, stamp):
         """Camera rotation rate (rad/s) in the fixed frame, or None without TF."""
@@ -126,9 +192,16 @@ class DepthFilterNode(Node):
     def _on_depth(self, msg):
         self._n += 1
         out = msg
-        if self._edge and msg.encoding == '32FC1':
+        if (self._edge or self._self) and msg.encoding == '32FC1':
             z = np.frombuffer(msg.data, np.float32).reshape(msg.height, msg.width)
-            bad = edge_mask(z, self._edge_rel, self._dilate)
+            bad = (edge_mask(z, self._edge_rel, self._dilate) if self._edge
+                   else np.zeros(z.shape, bool))
+            if self._self:
+                me = self._self_mask(z, msg)
+                if me is not None and me.any():
+                    self._self_frames += 1
+                    self._self_px += int(me.sum())
+                    bad |= me
             if bad.any():
                 z = z.copy()
                 z[bad] = 0.0
@@ -152,9 +225,9 @@ class DepthFilterNode(Node):
             return
         self.get_logger().info(
             f'{self._n} frames: edge filter removed {100 * self._removed / self._n:.1f}% '
-            f'of pixels; {self._gated} held back from the map (turning), '
-            f'{self._no_tf} without TF')
-        self._n = self._gated = self._no_tf = 0
+            f'of pixels; {self._self_frames} saw Alfie himself ({self._self_px} px removed); '
+            f'{self._gated} held back from the map (turning), {self._no_tf} without TF')
+        self._n = self._gated = self._no_tf = self._self_frames = self._self_px = 0
         self._removed = 0.0
 
 
