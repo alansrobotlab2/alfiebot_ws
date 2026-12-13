@@ -1,0 +1,11 @@
+# Everything Alfie runs: every enabled alfie@<group> service (they are
+# WantedBy and PartOf this target). Started at boot by the user manager, which
+# runs without a login because linger is on for alfie
+# (loginctl enable-linger). `alfie start|stop|restart` with no group acts on it.
+
+[Unit]
+Description=Alfie robot (all bringup groups)
+Documentation=file://%h/alfiebot_ws/systemd/README.md
+
+[Install]
+WantedBy=default.target

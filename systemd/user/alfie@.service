@@ -1,0 +1,40 @@
+# One Alfie bringup group: alfie@<group> runs
+#   ros2 launch alfie_bringup bringup_<group>.launch.py
+# as a user service. Groups: hw init camera odom audio foxglove groot_server
+# groot agent perception depth nav. All are part of alfie.target, which starts
+# at boot. Control them with `alfie` (systemd/alfie; see systemd/README.md).
+# Installed by systemd/install.sh (copied, so rerun it after editing).
+
+[Unit]
+Description=Alfie bringup: %i
+Documentation=file://%h/alfiebot_ws/systemd/README.md
+# Stopping or restarting alfie.target stops or restarts every group.
+PartOf=alfie.target
+# A group that crash-loops gives up after 5 starts in 5 min.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/alfiebot_ws
+# The service gets none of the login shell's environment: alfie_env.sh adds
+# ROS and the workspace; ~/.local/bin is where uv and other user tools live.
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=LANG=en_US.UTF-8
+Environment=PYTHONUNBUFFERED=1
+# Nodes run with emulate_tty; keep ANSI colours out of the journal.
+Environment=RCUTILS_COLORIZED_OUTPUT=0
+ExecStart=/bin/bash -c 'source %h/alfiebot_ws/alfie_env.sh && exec ros2 launch alfie_bringup bringup_%i.launch.py'
+# Stop like Ctrl+C: SIGINT to ros2 launch only, which takes its nodes down
+# (each node's sigterm/sigkill_timeout, at most 20 s for depth); anything
+# still left after 30 s is killed, so GPU memory is freed.
+KillMode=mixed
+KillSignal=SIGINT
+TimeoutStopSec=30
+# Single nodes respawn inside the launch; this catches the launch itself dying.
+Restart=on-failure
+RestartSec=10
+LimitNOFILE=65535
+
+[Install]
+WantedBy=alfie.target

@@ -1,6 +1,6 @@
 # Alfie Bringup Package
 
-This package contains the main launch file and configuration for bringing up the Alfie robot system.
+This package contains the launch files and configuration for bringing up the Alfie robot system.
 
 ## Overview
 
@@ -15,25 +15,56 @@ The `alfie_bringup` package orchestrates all the necessary nodes and components 
 - Camera and sensor drivers
 - Foxglove bridge for visualization
 
-## Manual Launch
+## Running Alfie
 
-To manually start all Alfie systems:
+Alfie's bringup runs as twelve user services, one per group of nodes, all
+under `alfie.target` and started at boot (no login, no sudo). Control them
+with `alfie`:
 
 ```bash
-cd ~/alfiebot_ws
-source install/setup.bash
+alfie status                    # every group: enabled at boot, state, since
+alfie restart depth             # one group; the rest keeps running
+alfie stop agent                # frees ~27 GB, mostly GPU, for depth/nav/GR00T work
+alfie logs camera               # follow one group's log (no group = all)
+alfie stop / alfie start        # everything
+alfie disable agent             # not started at boot or by `alfie start`
+```
+
+| Group | Launch file | What runs |
+|---|---|---|
+| `hw` | `bringup_hw.launch.py` | 5 micro-ROS agents, robot_state_publisher, master_low_status, pico_link_monitor, command_mux, idle_behavior, jetson_stats |
+| `init` | `bringup_init.launch.py` | robot_init, once (head zero, arm tuck, back calibration) |
+| `camera` | `bringup_camera.launch.py` | stereo camera, calibrated CameraInfo |
+| `odom` | `bringup_odom.launch.py` | imu_bridge, EKF (or the plain odom TF) |
+| `audio` | `bringup_audio.launch.py` | TTS, audio publisher, reSpeaker control, LED ring |
+| `foxglove` | `bringup_foxglove.launch.py` | foxglove_bridge |
+| `groot_server` | `bringup_groot_server.launch.py` | GR00T inference server (1-4 min to load) |
+| `groot` | `bringup_groot.launch.py` | GR00T client, episode recorder, episode manager, VR teleop |
+| `agent` | `bringup_agent.launch.py` | MLC LLM, agent, ASR, wakeword (restarted together: see the MLC note in alfie_agent) |
+| `perception` | `bringup_perception.launch.py` | room, face, pet, NanoOWL, senses |
+| `depth` | `bringup_depth.launch.py` | stereo depth + nvblox, via its supervisor |
+| `nav` | `bringup_nav.launch.py` | RTAB-Map localization + Nav2 |
+
+`alfie restart` (everything), `alfie restart init` and `alfie start` after
+`alfie stop` run robot_init, which moves the arms and the back; `alfie start`
+while things run leaves a completed init alone.
+The services, the `alfie` command and how to install them are in
+[systemd/README.md](../../systemd/README.md).
+
+### Manual launch
+
+With the services stopped (`alfie stop`), everything in one terminal:
+
+```bash
 ros2 launch alfie_bringup alfie_bringup.py
 ```
 
-Without the talking agent (no LLM server, agent, ASR or wakeword; about 27 GB
-more free memory for depth, nav or GR00T work):
-
-```bash
-ros2 launch alfie_bringup alfie_bringup_noagent.py
-```
-
-Same as `alfie_bringup.py launch_agent:=false`; other launch arguments still
-apply.
+It includes the same twelve group launch files. Its arguments switch groups
+or parts off: `launch_agent`, `launch_init`, `launch_groot_server`,
+`launch_groot`, `launch_recorder`, `launch_episode_manager`, `launch_depth`,
+`launch_senses`, `launch_nav`, plus `use_ekf`, `nav_map`, `tts_voice` and
+`dataset`. `alfie_bringup_noagent.py` is `launch_agent:=false`. A single group
+by hand: `ros2 launch alfie_bringup bringup_<group>.launch.py`.
 
 ## Odometry
 
@@ -105,132 +136,37 @@ the robot, and the joystick or VR can override them at any time.
 subscriptions never match a BEST_EFFORT publisher, and before this change the
 EKF got no gyro at all.
 
-## Automatic Startup on Boot
-
-For production use, you can configure Alfie to start automatically when the Jetson boots.
-
-### Installation
-
-Navigate to the systemd directory and run the installer:
-
-```bash
-cd ~/alfiebot_ws/src/alfie_bringup/systemd
-./install.sh
-```
-
-The installer will:
-- Add your user to required groups (video, dialout, i2c, gpio)
-- Install the systemd service
-- Configure it to start on boot with a 10-second delay
-- Optionally start the service immediately
-
-### Quick Control
-
-Use the control script for easy service management:
-
-```bash
-cd ~/alfiebot_ws/src/alfie_bringup/systemd
-
-# Show status
-./alfie-control.sh status
-
-# Start/stop/restart
-./alfie-control.sh start
-./alfie-control.sh stop
-./alfie-control.sh restart
-
-# View logs
-./alfie-control.sh logs      # Live logs
-./alfie-control.sh recent    # Recent logs
-
-# Enable/disable autostart
-./alfie-control.sh enable
-./alfie-control.sh disable
-```
-
-### Service Management
-
-Standard systemd commands:
-
-```bash
-# Check status
-sudo systemctl status alfiebot.service
-
-# Start/stop/restart
-sudo systemctl start alfiebot.service
-sudo systemctl stop alfiebot.service
-sudo systemctl restart alfiebot.service
-
-# Enable/disable autostart
-sudo systemctl enable alfiebot.service
-sudo systemctl disable alfiebot.service
-
-# View logs
-sudo journalctl -u alfiebot.service -f
-```
-
-### Uninstallation
-
-To remove the autostart service:
-
-```bash
-cd ~/alfiebot_ws/src/alfie_bringup/systemd
-./uninstall.sh
-```
-
-## Detailed Documentation
-
-For complete documentation on the systemd service, including:
-- Troubleshooting
-- Configuration options
-- Log management
-- Security settings
-
-See: [systemd/README.md](systemd/README.md)
-
 ## Package Contents
 
-- `launch/alfie_bringup.py` - Main launch file
-- `launch/alfie_bringup_noagent.py` - Main launch without the LLM agent
-- `systemd/` - Autostart service files
-  - `alfiebot.service` - Systemd service unit file
-  - `install.sh` - Installation script
-  - `uninstall.sh` - Uninstallation script
-  - `alfie-control.sh` - Quick control script
-  - `README.md` - Detailed systemd documentation
-
-## Requirements
-
-- ROS2 Jazzy
-- Built workspace with all Alfie packages
-- User account with access to required hardware groups
-- Network connectivity (for remote features)
+- `launch/bringup_<group>.launch.py` - one per bringup group (the table above); each is also a service
+- `launch/alfie_bringup.py` - all groups in one launch (manual fallback)
+- `launch/alfie_bringup_noagent.py` - the same without the agent group
+- Services: `systemd/` at the workspace root (`alfie@.service`, `alfie.target`, `alfie`, `install.sh`)
 
 ## Troubleshooting
 
-### Service won't start
+### A group won't start
 
-1. Check logs: `sudo journalctl -u alfiebot.service -n 200`
-2. Test manually: `ros2 launch alfie_bringup alfie_bringup.py`
-3. Verify build: `cd ~/alfiebot_ws && colcon build`
+1. `alfie status`, then `alfie logs <group>` (or `journalctl --user -u alfie@<group> -n 200`)
+2. Run the group by hand to see it fail in the terminal:
+   `alfie stop <group>; ros2 launch alfie_bringup bringup_<group>.launch.py`
+3. Verify the build: `cd ~/alfiebot_ws && colcon build`
+
+A group that crash-loops gives up after 5 starts in 5 minutes and shows
+`failed`; `alfie start <group>` tries again.
+
+### robot_init failed
+
+`alfie@init` shows `failed` and the e-stop is latched. Inspect the robot,
+call `ros2 service call /alfie/estop_reset std_srvs/srv/Trigger`, then
+`alfie restart init`.
 
 ### Permission issues
 
-Ensure your user is in required groups:
+The services run as alfie with alfie's groups:
 ```bash
 sudo usermod -a -G video,dialout,i2c,gpio $USER
-# Log out and back in for changes to take effect
-```
-
-### Hardware not ready
-
-If USB devices aren't ready at startup, increase the delay in the service file:
-```bash
-sudo nano /etc/systemd/system/alfiebot.service
-# Change: ExecStartPre=/bin/sleep 10
-# To:     ExecStartPre=/bin/sleep 20
-sudo systemctl daemon-reload
-sudo systemctl restart alfiebot.service
+# Log out and back in, then: systemctl --user daemon-reexec
 ```
 
 ### A Pico goes silent (link wedge)
@@ -317,6 +253,6 @@ that time as well.
 ## Support
 
 For issues or questions, check:
-1. Service logs: `sudo journalctl -u alfiebot.service -f`
-2. Individual node logs in the journal
-3. Manual launch to identify specific problems
+1. Service logs: `alfie logs [group]`
+2. Per-node logs in `~/.ros/log`
+3. The group launched by hand (see Troubleshooting)

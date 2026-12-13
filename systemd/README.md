@@ -1,230 +1,123 @@
-# Alfie Robot Systemd Service
+# Alfie services
 
-This directory contains the systemd service configuration for automatically starting the Alfie robot on boot.
+Alfie's bringup runs as **user services**, one per group of nodes, all under
+`alfie.target`. They start at boot without a login (linger is on for alfie)
+and need no sudo to start, stop or read logs. Each group can be restarted on
+its own while the rest keeps running.
 
-## Overview
-
-The `alfiebot.service` systemd unit will:
-- Wait for network connectivity to be established
-- Wait an additional 10 seconds after boot for system stabilization
-- Source the ROS2 Jazzy environment
-- Source the Alfie workspace
-- Launch the `alfie_bringup.py` launch file
-- Automatically restart the service if it crashes
-- Log all output to the system journal
-
-## Installation
-
-### Prerequisites
-
-1. **Build the workspace** (if not already done):
-   ```bash
-   cd ~/alfiebot_ws
-   colcon build
-   source install/setup.bash
-   ```
-
-2. **Test the launch file manually** to ensure it works:
-   ```bash
-   ros2 launch alfie_bringup alfie_bringup.py
-   ```
-   Press `Ctrl+C` to stop once verified.
-
-### Install the Service
-
-Run the installation script from this directory:
+## Daily use: the `alfie` command
 
 ```bash
-cd ~/alfiebot_ws/systemd
-chmod +x install.sh
-./install.sh
+alfie status                  # every group: enabled at boot, state, since
+alfie start | stop | restart  # everything (alfie.target)
+alfie restart depth camera    # just those groups
+alfie logs                    # follow all groups' logs; `alfie logs agent` for one
+alfie disable agent           # don't start it at boot or with `alfie start`
+alfie enable agent            # back on
 ```
 
-The script will:
-- Check and add your user to required groups (video, dialout, i2c, gpio)
-- Update the service file with your username and home directory
-- Copy the service to `/etc/systemd/system/`
-- Enable the service to start on boot
-- Optionally start the service immediately
+`alfie restart` (everything) and `alfie restart init` rerun robot_init, which
+moves the arms and the back. So does `alfie start` after `alfie stop`, as a
+fresh bringup always did; `alfie start` while things run leaves a completed
+init (shown "active (exited)") alone. `alfie stop` waits until every group
+has stopped (about 20 s; depth is the slowest).
 
-## Usage
+Plain systemd works too: `systemctl --user restart alfie@depth`,
+`journalctl --user -u alfie@depth -f`.
 
-### Service Management Commands
+## Groups
 
-**Start the service:**
-```bash
-sudo systemctl start alfiebot.service
-```
+| Group | What runs |
+|---|---|
+| `hw` | 5 micro-ROS agents, robot_state_publisher, master_low_status, pico_link_monitor, command_mux (e-stop), idle_behavior, jetson_stats |
+| `init` | robot_init, once: head zero, arm tuck, back calibration |
+| `camera` | stereo camera, calibrated CameraInfo |
+| `odom` | imu_bridge, EKF |
+| `audio` | TTS, audio publisher, reSpeaker control, LED ring |
+| `foxglove` | foxglove_bridge |
+| `groot_server` | GR00T inference server (1-4 min to load) |
+| `groot` | GR00T client, episode recorder, episode manager, VR teleop |
+| `agent` | MLC LLM (~25 GB GPU), agent, ASR, wakeword |
+| `perception` | room, face, pet, NanoOWL, senses |
+| `depth` | stereo depth + nvblox, via its supervisor |
+| `nav` | RTAB-Map localization + Nav2 |
 
-**Stop the service:**
-```bash
-sudo systemctl stop alfiebot.service
-```
+Each group is `src/alfie_bringup/launch/bringup_<group>.launch.py`. Why some
+things share a group: the LLM and the agent are restarted together (a lone
+agent restart can wedge the LLM engine); the GR00T server is apart from the
+client because it takes minutes to load. Order between groups doesn't matter:
+nodes wait for each other over ROS (robot_init waits for the boards, the
+startup sound for the GR00T client).
 
-**Restart the service:**
-```bash
-sudo systemctl restart alfiebot.service
-```
+## Files
 
-**Check service status:**
-```bash
-sudo systemctl status alfiebot.service
-```
+| File | |
+|---|---|
+| `user/alfie@.service` | template for every group: sources `alfie_env.sh`, runs `ros2 launch alfie_bringup bringup_<group>.launch.py` |
+| `user/alfie@init.service.d/init.conf` | init runs once, never auto-restarts, shows `failed` when robot_init fails |
+| `user/alfie.target` | all groups; wanted by the user manager's `default.target`, so it starts at boot |
+| `alfie` | the control command (linked into `~/.local/bin`) |
+| `install.sh` / `uninstall.sh` | install or remove the above |
 
-**Enable autostart on boot:**
-```bash
-sudo systemctl enable alfiebot.service
-```
+How a group runs:
+- **Environment:** a service gets none of the login shell's settings.
+  `alfie_env.sh` (workspace root) sources ROS 2 Jazzy and the workspace and
+  sets what every process must share (DDS discovery: SUBNET); the unit adds
+  `~/.local/bin` to `PATH`.
+- **Stopping:** SIGINT to `ros2 launch`, as Ctrl+C does; it stops its nodes
+  within their own timeouts (depth: 20 s). Whatever is left after 30 s is
+  killed, so GPU memory comes back.
+- **Crashes:** single nodes respawn inside their launch (as before). If a
+  whole launch dies, systemd restarts it after 10 s, and gives up after 5
+  starts in 5 minutes (`failed`; `alfie start <group>` tries again).
+- **Logs:** the journal (`alfie logs`), and per-node files in `~/.ros/log` as
+  before.
 
-**Disable autostart on boot:**
-```bash
-sudo systemctl disable alfiebot.service
-```
-
-### Viewing Logs
-
-**View live logs:**
-```bash
-sudo journalctl -u alfiebot.service -f
-```
-
-**View recent logs:**
-```bash
-sudo journalctl -u alfiebot.service -n 100
-```
-
-**View logs since last boot:**
-```bash
-sudo journalctl -u alfiebot.service -b
-```
-
-**View logs for a specific time range:**
-```bash
-sudo journalctl -u alfiebot.service --since "2025-01-01 00:00:00" --until "2025-01-01 23:59:59"
-```
-
-## Uninstallation
-
-To remove the service and disable autostart:
+## Installing
 
 ```bash
-cd ~/alfiebot_ws/systemd
-chmod +x uninstall.sh
-./uninstall.sh
+~/alfiebot_ws/systemd/install.sh
 ```
+
+Copies the units into `~/.config/systemd/user`, links `alfie` into
+`~/.local/bin`, and enables `alfie.target` and every group. It starts
+nothing, so stop a manual bringup first, then `alfie start`. The units are
+copied, not linked: **rerun `install.sh` after editing anything in
+`user/`**. Changing a launch file or node only needs `colcon build` and
+`alfie restart <group>`.
+
+Starting at boot needs linger, once: `sudo loginctl enable-linger alfie`
+(install.sh says so if it's off).
+
+`uninstall.sh` stops and removes everything; bringup then runs only by hand.
+
+## Manual bringup
+
+With the services stopped, everything in one terminal as before:
+
+```bash
+alfie stop
+ros2 launch alfie_bringup alfie_bringup.py [launch_agent:=false ...]
+```
+
+Don't run both: two copies of every node fight over the boards and the camera.
 
 ## Troubleshooting
 
-### Service fails to start
+- **A group is `failed`:** `alfie logs <group>` or
+  `journalctl --user -u alfie@<group> -n 200`. To watch it fail in a terminal:
+  `alfie stop <group>; ros2 launch alfie_bringup bringup_<group>.launch.py`.
+- **robot_init failed:** `alfie@init` is `failed` and the e-stop is latched.
+  Inspect the robot, `ros2 service call /alfie/estop_reset std_srvs/srv/Trigger`,
+  then `alfie restart init`.
+- **Nothing started after a reboot:** `loginctl show-user alfie -P Linger`
+  must say `yes`; `systemctl --user is-enabled alfie.target` must say
+  `enabled`.
+- **Changed a unit file and nothing happened:** rerun `install.sh`.
 
-1. **Check the status:**
-   ```bash
-   sudo systemctl status alfiebot.service
-   ```
+## Other services here
 
-2. **View detailed logs:**
-   ```bash
-   sudo journalctl -u alfiebot.service -n 200
-   ```
-
-3. **Common issues:**
-   - **Workspace not built:** Make sure you've run `colcon build` successfully
-   - **Permissions:** Ensure your user is in the required groups (video, dialout, i2c, gpio)
-   - **USB devices not ready:** The 10-second delay should handle this, but you may need to increase it
-   - **Network not ready:** Check that network-online.target is working
-
-### Service starts but nodes crash
-
-- Check individual node logs in the journal
-- Verify all dependencies are installed
-- Test the launch file manually to identify the issue
-
-### Increase startup delay
-
-If devices aren't ready after 10 seconds, edit the service file:
-
-```bash
-sudo nano /etc/systemd/system/alfiebot.service
-```
-
-Change the `ExecStartPre` line:
-```ini
-ExecStartPre=/bin/sleep 20  # Increase to 20 seconds
-```
-
-Then reload and restart:
-```bash
-sudo systemctl daemon-reload
-sudo systemctl restart alfiebot.service
-```
-
-### Disable autostart temporarily
-
-If you need to prevent autostart without uninstalling:
-
-```bash
-sudo systemctl disable alfiebot.service
-```
-
-Re-enable later with:
-```bash
-sudo systemctl enable alfiebot.service
-```
-
-## Service Configuration
-
-The service file includes:
-
-- **User/Group:** Runs as your user account (not root)
-- **Working Directory:** Your workspace directory
-- **Restart Policy:** Automatically restarts on failure with 10-second delay
-- **Resource Limits:** Increased file descriptor limit for ROS2
-- **Priority:** Nice value of -10 for higher priority
-- **Groups:** Access to video, dialout, i2c, and gpio devices
-- **Logging:** All output goes to systemd journal
-
-## Manual Service File Editing
-
-If you need to customize the service:
-
-1. Edit the service file:
-   ```bash
-   sudo nano /etc/systemd/system/alfiebot.service
-   ```
-
-2. Reload systemd:
-   ```bash
-   sudo systemctl daemon-reload
-   ```
-
-3. Restart the service:
-   ```bash
-   sudo systemctl restart alfiebot.service
-   ```
-
-## Environment Variables
-
-You can add additional environment variables in the service file under the `[Service]` section:
-
-```ini
-Environment="ROS_DOMAIN_ID=0"
-Environment="CUSTOM_VAR=value"
-```
-
-## Security Notes
-
-- The service runs as your user account, not root
-- `NoNewPrivileges=true` prevents privilege escalation
-- Access to hardware is granted through group membership
-- Logs are accessible via journalctl
-
-## Support
-
-If you encounter issues:
-
-1. Check the logs: `sudo journalctl -u alfiebot.service -n 200`
-2. Test manually: `ros2 launch alfie_bringup alfie_bringup.py`
-3. Verify permissions: `groups $USER`
-4. Check systemd status: `systemctl status alfiebot.service`
-
-For additional help, refer to the main project documentation.
+- `foxglove-proxy.conf`: nginx in front of Foxglove, the episode manager and
+  the servo tool on https port 8082 (`FOXGLOVE-PROXY.md`).
+- `zram-swap/`, `nvme-irq-heartbeat/`: system services with their own
+  `install.sh` (sudo).
