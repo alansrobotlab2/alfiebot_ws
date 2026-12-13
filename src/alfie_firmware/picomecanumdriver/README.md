@@ -81,12 +81,13 @@ motors top out below that (about 0.45 m/s unloaded).
 
 ```
 pio run -e mecanum              # build
-pio run -e mecanum -t upload    # flash /dev/ttyAlfieD; stop the bringup first
+pio run -e mecanum -t upload    # flash /dev/ttyAlfieD; `alfie stop` first
 ```
 
-Flash with the bringup stopped (the micro-ROS agent holds the port, and
-uploads on a busy USB hub have left boards unable to enumerate until a power
-cycle).
+Flash with the bringup stopped: `alfie stop` (everything), then `alfie start`
+afterwards. The micro-ROS agent holds the port, and uploads on a busy USB hub
+have left boards unable to enumerate until a power cycle, so a quiet bus is
+safer than stopping only the agents (`alfie stop hw`).
 
 ## Commands and odometry
 

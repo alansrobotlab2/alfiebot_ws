@@ -306,11 +306,11 @@ bash jetson-containers/install.sh
 cd ~
 git clone https://github.com/alansrobotlab2/alfiebot_ws.git
 
-# Add ROS2 and workspace sourcing to shell
+# ROS2 Jazzy, the workspace and the ROS settings every Alfie process shares
+# (alfie_env.sh; the bringup services source the same file)
 echo '' >> ~/.zshrc
-echo '# Sourcing for ROS2 Jazzy and Alfiebot workspace' >> ~/.zshrc
-echo 'source /opt/ros/jazzy/setup.zsh' >> ~/.zshrc
-echo 'source ~/alfiebot_ws/install/setup.zsh' >> ~/.zshrc
+echo '# ROS2 Jazzy, alfiebot_ws and the shared ROS settings' >> ~/.zshrc
+echo 'source ~/alfiebot_ws/alfie_env.sh' >> ~/.zshrc
 
 source ~/.zshrc
 ```
@@ -394,6 +394,22 @@ source install/setup.zsh
 ros2 run micro_ros_setup create_agent_ws.sh
 ros2 run micro_ros_setup build_agent.sh
 ```
+
+### 5. Install the Bringup Services
+
+Bringup runs as user services, one per group of nodes, started at boot
+without a login ([systemd/README.md](systemd/README.md)):
+
+```bash
+# Let user services run at boot without a login (once; headless robot)
+sudo loginctl enable-linger $USER
+
+# Copy the units, link the `alfie` command, enable every group
+~/alfiebot_ws/systemd/install.sh
+```
+
+Start them once the hardware and models below are set up: `alfie start`,
+then `alfie status`. From then on they start at every boot.
 
 ---
 
@@ -596,7 +612,7 @@ colcon build
 After completing this setup:
 
 1. **Test Hardware**: Verify all sensors and actuators
-2. **Run Launch Files**: `ros2 launch alfie_bringup alfiebot.launch.py`
+2. **Start Alfie**: `alfie start` (and from then on at every boot); `alfie status` to check
 3. **Configure Models**: Download and convert your preferred LLM
 4. **Calibrate Servos**: Use ServoTool to configure motor ranges
 5. **Test Voice Pipeline**: Verify microphone → ASR → LLM → TTS flow
