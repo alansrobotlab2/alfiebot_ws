@@ -12,7 +12,8 @@ Stereo depth + occupancy mapping (C-Fast-FoundationStereo or Isaac ROS 4.6 ESS +
                          at 480x288, full stream only, no confidence output;
                          model:=ess: ESS at 960x576 (full) or light ESS at 480x288 (wide)
       -> DisparityToDepth (depth_raw)
-      -> depth_filter    (edge filter -> depth; + motion gate -> depth_mapped)
+      -> depth_filter    (dark + edge + self filters -> depth, points; + motion gate
+                          -> depth_mapped)
       -> nvblox          (depth_mapped; TSDF in odom -> floor-plan grid on /alfie/depth/occupancy_grid)
 
 Everything lives under /alfie/depth. Layers on top of the running bringup, which
@@ -204,8 +205,8 @@ def build(context):
     allow_uncalibrated = LaunchConfiguration('allow_uncalibrated')
     threshold = LaunchConfiguration('threshold')
     use_nvblox = LaunchConfiguration('use_nvblox')
-    use_points = LaunchConfiguration('use_points')
-    points_leaf = ParameterValue(LaunchConfiguration('points_leaf_m'), value_type=float)
+    param = lambda name, kind: ParameterValue(LaunchConfiguration(name),  # noqa: E731
+                                              value_type=kind)
 
     stereo_decode = Node(
         package='alfie_depth', executable='stereo_decode', name='stereo_decode',
@@ -227,11 +228,22 @@ def build(context):
         package='alfie_depth', executable='depth_filter', name='depth_filter',
         namespace=NS, output='screen', emulate_tty=True, remappings=TF_REMAPS,
         parameters=[{
-            'edge_filter': ParameterValue(LaunchConfiguration('edge_filter'), value_type=bool),
-            'edge_rel': ParameterValue(LaunchConfiguration('edge_rel'), value_type=float),
-            'motion_gate': ParameterValue(LaunchConfiguration('motion_gate'), value_type=bool),
-            'max_map_rate': ParameterValue(LaunchConfiguration('max_map_rate'),
-                                           value_type=float),
+            'dark_filter': param('dark_filter', bool),
+            'dark_below': param('dark_below', float),
+            'dark_min_match': param('dark_min_match', float),
+            'edge_filter': param('edge_filter', bool),
+            'edge_rel': param('edge_rel', float),
+            'motion_gate': param('motion_gate', bool),
+            'max_map_rate': param('max_map_rate', float),
+            # Live colored cloud of the current stereo frame (Foxglove/RViz),
+            # from the filtered depth: one point per points_leaf_m cube, nothing
+            # past the trusted range. The full 480x288 cloud was 1.8 MB x 10 Hz =
+            # 18 MB/s, which backed up the Foxglove websocket until every panel,
+            # the camera feeds included, ran seconds behind (2026-12-05); 3 cm
+            # cubes on the full-resolution depth were still 4.5 MB/s over WiFi
+            # (stutter again), hence 5 cm by default.
+            'points': param('use_points', bool),
+            'points_leaf_m': param('points_leaf_m', float),
         }],
     )
 
@@ -299,39 +311,6 @@ def build(context):
             remappings=[('depth', 'depth_raw')]),
     ]
 
-    # Live colored cloud of the current stereo frame (Foxglove/RViz).
-    # PointCloudNode emits an organized cloud (NaN for every low-confidence
-    # pixel). The VoxelGrid drops the NaNs and anything past the trusted range
-    # and keeps one point per points_leaf_m cube, publishing `points`. Without the
-    # downsampling the 480x288 cloud was 1.8 MB x 10 Hz = 18 MB/s, which backed up
-    # the Foxglove websocket until every panel, the camera feeds included, ran
-    # seconds behind (2026-12-05). The full-resolution depth fills ~4x the 3 cm
-    # cubes (4.5 MB/s over WiFi, stutter again), hence 5 cm by default.
-    # View `points`, not `points_organized`.
-    points = LoadComposableNodes(
-        target_container=f'{NS}/depth_container',
-        condition=IfCondition(use_points),
-        composable_node_descriptions=[
-            ComposableNode(
-                name='point_cloud', namespace=NS, package='isaac_ros_stereo_image_proc',
-                plugin='nvidia::isaac_ros::stereo_image_proc::PointCloudNode',
-                parameters=[{'use_color': True, 'unit_scaling': 1.0,
-                             'memory_pool_block_size': b['depth'] * 4}],
-                remappings=[('left/image_rect_color', 'left/image_resize'),
-                            ('left/camera_info', 'left/camera_info_resize'),
-                            ('right/camera_info', 'right/camera_info_resize'),
-                            ('points2', 'points_organized')]),
-            ComposableNode(
-                name='points_filter', namespace=NS, package='pcl_ros',
-                plugin='pcl_ros::VoxelGrid',
-                parameters=[{'filter_field_name': 'z',  # optical frame: z = range
-                             'filter_limit_min': 0.1,
-                             'filter_limit_max': 3.0,
-                             'leaf_size': points_leaf}],
-                remappings=[('input', 'points_organized'), ('output', 'points')]),
-        ],
-    )
-
     # TF remaps on the container process, not the component: nvblox's
     # TransformListener spins its own internal node, which ignores per-component
     # remappings and would listen on the bare /tf.
@@ -390,7 +369,7 @@ def build(context):
                         f"at {rate_hz} Hz"
                         + (f", {groot_rate_hz} Hz during GR00T runs"
                            if float(groot_rate_hz) > 0 else "")),
-            stereo_decode, depth_filter, container, points, nvblox, on_container_exit]
+            stereo_decode, depth_filter, container, nvblox, on_container_exit]
 
 
 def generate_launch_description():
@@ -422,6 +401,17 @@ def generate_launch_description():
         DeclareLaunchArgument('stamp_offset_s', default_value='0.03',
                               description='Stamp depth this much earlier than the camera '
                                           'stamps it (camera latency vs joint states).'),
+        # Fast-FS has no confidence output, and in the dark it invents surfaces
+        # (depth_filter_node.py, 2026-12-12).
+        DeclareLaunchArgument('dark_filter', default_value='true',
+                              description='Drop depth in dark parts of the image '
+                                          'unless the two eyes confirm it.'),
+        DeclareLaunchArgument('dark_below', default_value='40.0',
+                              description='Dark filter: image brightness (window mean, '
+                                          'of 255) below which depth must be confirmed.'),
+        DeclareLaunchArgument('dark_min_match', default_value='0.6',
+                              description='Dark filter: left/right window correlation '
+                                          '(ZNCC) that confirms a depth.'),
         DeclareLaunchArgument('edge_filter', default_value='true',
                               description='Drop depth pixels on depth jumps.'),
         DeclareLaunchArgument('edge_rel', default_value='0.05',
@@ -436,7 +426,8 @@ def generate_launch_description():
                                           'which a frame is not mapped.'),
         DeclareLaunchArgument('use_nvblox', default_value='true'),
         DeclareLaunchArgument('use_points', default_value='true',
-                              description='Publish the live colored point cloud.'),
+                              description='Publish the live colored point cloud '
+                                          '(of the filtered depth).'),
         DeclareLaunchArgument('points_leaf_m', default_value='0.05',
                               description='Point cloud voxel size (m); smaller = '
                                           'denser and more bandwidth.'),

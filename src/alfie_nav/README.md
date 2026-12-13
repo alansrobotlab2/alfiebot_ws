@@ -140,7 +140,7 @@ names map onto the stored ones ("car keys" -> keys, "the tv remote" -> remote).
 | Trajectory / graph | `/alfie/nav/mapPath`, `/alfie/nav/mapGraph` | map |
 | Costmaps | `/alfie/nav/{local,global}_costmap/costmap` | odom / map |
 | Plan | `/alfie/nav/plan` | map |
-| Live depth points | `/alfie/depth/points` | camera |
+| Live depth points (filtered: what the map is given) | `/alfie/depth/points` | camera |
 
 Set the 3D panel's display frame to `map`.
 
@@ -204,4 +204,5 @@ ignore them.
 - **The head must look ahead while driving.** Other nodes (idle behavior, room sweeps) can steer the head away. The map stays correct because the TF follows the head, but the robot is blind ahead.
 - **Head pitch alone adds nothing.** Only the heading counts. Looking up or down from the same heading does not trigger a new view, and looking within about 17° of straight up or down holds the last heading.
 - **Odometry.** The bringup fuses the wheels with the BNO085 gyro by default (`use_ekf`, alfie_bringup README "Odometry"): yaw from the gyro, distance from the wheels (calibrated to about 1-2 %; strafing not measured). RTAB-Map corrects the remaining drift visually between nodes and at loop closures.
+- **Dark parts of the view are not seen.** Where the image is nearly black (a dark floor in a room lit by monitors, under a desk at night) the stereo network invents surfaces. The depth filter drops depth there unless the two eyes confirm it (alfie_depth `depth_filter`, dark filter), so nvblox and the costmaps get nothing from those parts: neither phantom obstacles nor real ones. Light the room to navigate.
 - **Stereo range.** Depth is trusted to 3 m. Featureless walls give little depth or visual matching, and long bare corridors can fail to localize.

@@ -2,7 +2,8 @@ import math
 
 import numpy as np
 
-from alfie_depth.depth_filter_node import body_mask, edge_mask, quat_matrix, rotation_angle
+from alfie_depth.depth_filter_node import (body_mask, dark_mask, edge_mask, quat_matrix,
+                                           rotation_angle, voxel_points)
 
 
 def floor_depth(h=576, w=960, f=300.0, cam_h=1.1, horizon=100):
@@ -68,3 +69,87 @@ def test_quat_matrix_matches_a_yaw():
     r = quat_matrix((0.0, 0.0, math.sin(a / 2), math.cos(a / 2)))
     c, s = math.cos(a), math.sin(a)
     assert np.allclose(r, [[c, -s, 0], [s, c, 0], [0, 0, 1]])
+
+
+FB = 10.4       # px m: the 480x288 network size (fx 174 px, baseline 59.7 mm)
+
+
+def stereo_pair(level, contrast, true_z, h=120, w=240, seed=0):
+    """A textured wall ``true_z`` m away as the two eyes see it: grey float32
+    images around ``level`` (of 255) with ``contrast`` of texture and a little
+    sensor noise of their own."""
+    rng = np.random.default_rng(seed)
+    disp = int(round(FB / true_z))
+    wide = rng.normal(0.0, 1.0, (h, w + disp))
+    wide = np.cumsum(np.cumsum(wide, axis=0), axis=1)          # smooth-ish texture
+    wide = wide - np.round(wide / 40.0) * 40.0                  # ... with fine detail
+    wide = level + contrast * wide / np.abs(wide).max()
+    # a point at column x of the left image is at x - disp in the right one
+    left = wide[:, :w] + rng.normal(0.0, 0.3, (h, w))
+    right = wide[:, disp:] + rng.normal(0.0, 0.3, (h, w))
+    return left.astype(np.float32), right.astype(np.float32), FB / disp
+
+
+def test_dark_filter_keeps_a_dark_surface_the_eyes_confirm():
+    left, right, z_true = stereo_pair(level=18.0, contrast=6.0, true_z=1.3)
+    z = np.full(left.shape, z_true, np.float32)
+    bad = dark_mask(z, left, right, FB, 40.0, 0.6, 9)
+    assert bad[:, 20:].mean() < 0.02        # (the left margin is not in the right eye's view)
+
+
+def test_dark_filter_drops_a_dark_surface_at_the_wrong_depth():
+    # The failure of 2026-12-12: the dark floor reported at half its distance.
+    left, right, z_true = stereo_pair(level=18.0, contrast=6.0, true_z=1.3)
+    z = np.full(left.shape, z_true / 2, np.float32)
+    bad = dark_mask(z, left, right, FB, 40.0, 0.6, 9)
+    assert bad.mean() > 0.9
+
+
+def test_dark_filter_drops_dark_pixels_with_nothing_to_match():
+    rng = np.random.default_rng(1)
+    left = (12.0 + rng.normal(0.0, 1.0, (120, 240))).astype(np.float32)
+    right = (12.0 + rng.normal(0.0, 1.0, (120, 240))).astype(np.float32)
+    z = np.full(left.shape, 0.6, np.float32)
+    assert dark_mask(z, left, right, FB, 40.0, 0.6, 9).mean() > 0.95
+
+
+def test_dark_filter_leaves_lit_pixels_and_invalid_ones_alone():
+    # A lit plain wall: only noise in the windows, nothing correlates, and the
+    # network is trusted there. Invalid pixels are never marked.
+    rng = np.random.default_rng(2)
+    left = (130.0 + rng.normal(0.0, 1.0, (120, 240))).astype(np.float32)
+    right = (130.0 + rng.normal(0.0, 1.0, (120, 240))).astype(np.float32)
+    z = np.full(left.shape, 2.0, np.float32)
+    assert not dark_mask(z, left, right, FB, 40.0, 0.6, 9).any()
+    left[:] = 12.0
+    z[:60] = 0.0
+    z[60:, :120] = np.nan
+    bad = dark_mask(z, left, right, FB, 40.0, 0.6, 9)
+    assert not bad[:60].any() and not bad[60:, :120].any()
+    assert bad[60:, 120:].all()
+
+
+def test_voxel_points_one_point_per_cube():
+    # A wall 1 m away filling a 480x288 image (fx 174, fy 143.5): 2.76 x 2.0 m.
+    k = (174.0, 143.5, 240.0, 144.0)
+    z = np.full((288, 480), 1.0, np.float32)
+    z[:, 400:] = 5.0                         # past the range: left out
+    z[0, 0] = np.nan
+    rgb = np.zeros((288, 480, 3), np.uint8)
+    rgb[:, :240] = (200, 10, 10)
+    rgb[:, 240:] = (10, 10, 200)
+    xyz, colour = voxel_points(z, rgb, k, 0.05, 0.1, 3.0)
+    wall = (400 / 174.0) * (288 / 143.5)     # m^2 of wall in range
+    assert 0.8 * wall / 0.05 ** 2 < len(xyz) <= 1.05 * wall / 0.05 ** 2
+    assert np.allclose(xyz[:, 2], 1.0, atol=1e-5)
+    left_half = xyz[:, 0] < -0.05
+    assert (colour[left_half] == (200, 10, 10)).all()
+    assert (colour[xyz[:, 0] > 0.05] == (10, 10, 200)).all()
+    assert xyz[:, 0].max() < (400 - 240) / 174.0 + 0.01
+
+
+def test_voxel_points_of_an_empty_depth():
+    xyz, colour = voxel_points(np.zeros((288, 480), np.float32),
+                               np.zeros((288, 480, 3), np.uint8),
+                               (174.0, 143.5, 240.0, 144.0), 0.05, 0.1, 3.0)
+    assert xyz.shape == (0, 3) and colour.shape == (0, 3)

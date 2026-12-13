@@ -2,8 +2,28 @@
 r"""
 Depth clean-up between DisparityToDepth and everything that reads the depth.
 
-    depth_raw --edge filter, self filter--> depth    (guard, senses, RTAB-Map, navigation)
-                                     \--motion gate--> depth_mapped   (nvblox only)
+    depth_raw --dark filter, edge filter, self filter--> depth    (guard, senses, RTAB-Map)
+                                           |      \--motion gate--> depth_mapped   (nvblox only)
+                                           \--one point per cube--> points         (Foxglove)
+
+Dark filter. Where the image is nearly black the stereo net has nothing to
+match and invents a smooth surface, and C-Fast-FoundationStereo has no
+confidence output to say so. Measured 2026-12-12 (evening, the room lit by
+monitors, floor and the space under the desk at 14-18 of 255 against 90-140
+for the lit parts): the net put the dark floor at about half its distance,
+0.4-0.7 m above the ground, so nvblox mapped a solid obstacle over the free
+floor; in the lit parts it agreed with triangulated features within 1 %. So a
+pixel in a dark part of the image (window mean below ``dark_below``) is kept
+only if the two eyes confirm its depth: the left window and the right window
+the depth points to must correlate (ZNCC >= ``dark_min_match``). On 6 frames
+of that scene, against SGBM on the contrast-stretched pair: 93 % of the
+wrong obstacle-height pixels dropped, 18 % of the right ones. A brightness
+limit alone dropped as many wrong ones but 39 % of the right ones (a black
+chair in front of Alfie is dark too, but it does match). Lit pixels are left
+alone: there the net is right on plain walls, where the windows hold only
+noise and do not correlate.
+Without the image pair of a depth frame the check cannot run: the frame still
+goes out on ``depth``, but not to nvblox.
 
 Edge filter. A learned stereo net (ESS, FoundationStereo) smooths depth across an
 object's silhouette, so the pixels at a depth jump land in the air between the
@@ -29,6 +49,10 @@ is read from TF (head and base together); above ``max_map_rate`` the frame is
 not passed to nvblox. The live consumers still get every frame on ``depth``. If
 TF has no answer the frame is passed (nvblox then decides).
 
+Points. The coloured cloud to look at (``points``) is made from the filtered
+depth, so it shows what the map is given: one point per ``points_leaf_m`` cube
+out to ``points_max_range``.
+
 Invalid pixels are 0 (as RTAB-Map and nvblox expect; the Python consumers drop
 both 0 and NaN).
 """
@@ -42,7 +66,7 @@ from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from rclpy.time import Time
-from sensor_msgs.msg import CameraInfo, Image
+from sensor_msgs.msg import CameraInfo, Image, PointCloud2, PointField
 from tf2_ros import Buffer, TransformException, TransformListener
 
 
@@ -69,6 +93,65 @@ def edge_mask(z, edge_rel, dilate_px):
         k = np.ones((2 * dilate_px + 1, 2 * dilate_px + 1), np.uint8)
         bad = cv2.dilate(bad.astype(np.uint8), k).astype(bool)
     return bad & valid
+
+
+def dark_mask(z, left, right, fb, dark_below, min_match, win):
+    """True where a valid depth pixel lies in a dark part of the image and the
+    two eyes do not confirm it (see module docstring). ``left``/``right``:
+    grey float32 images of the rectified pair at the depth's size; ``fb`` =
+    focal length x baseline (px m), so the disparity is fb / depth."""
+    h, w = z.shape
+    valid = np.isfinite(z) & (z > 0)
+    disp = np.where(valid, fb / np.maximum(z, 1e-3), 0.0).astype(np.float32)
+    # the right image as the depth says the left eye should see it
+    xs = np.arange(w, dtype=np.float32)[None, :] - disp
+    ys = np.repeat(np.arange(h, dtype=np.float32)[:, None], w, axis=1)
+    seen = cv2.remap(right, xs, ys, cv2.INTER_LINEAR,
+                     borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    k = (win, win)
+    ml, mr = cv2.blur(left, k), cv2.blur(seen, k)
+    vl = cv2.blur(left * left, k) - ml * ml
+    vr = cv2.blur(seen * seen, k) - mr * mr
+    cov = cv2.blur(left * seen, k) - ml * mr
+    match = cov / np.sqrt(np.maximum(vl, 1e-6) * np.maximum(vr, 1e-6))
+    return valid & (ml < dark_below) & (match < min_match)
+
+
+def voxel_points(z, rgb, k, leaf, z_min, z_max):
+    """One coloured point per ``leaf`` cube from a depth image: (xyz float32
+    (N, 3) in the camera frame, rgb uint8 (N, 3)). The point is the mean of
+    the cube's pixels, the colour that of one of them. Pixels are skipped so
+    that those left are still closer together than ``leaf`` at ``z_max``."""
+    fx, fy, cx, cy = k
+    step = max(1, int(leaf * min(fx, fy) / z_max))
+    d = z[::step, ::step]
+    ok = np.isfinite(d) & (d > z_min) & (d < z_max)
+    if not ok.any():
+        return np.zeros((0, 3), np.float32), np.zeros((0, 3), np.uint8)
+    v, u = np.nonzero(ok)
+    d = d[ok].astype(np.float64)
+    pts = np.stack([(u * step - cx) / fx * d, (v * step - cy) / fy * d, d], axis=1)
+    cell = np.floor(pts / leaf).astype(np.int64)
+    key = (cell[:, 0] + (1 << 20)) | ((cell[:, 1] + (1 << 20)) << 21) | (cell[:, 2] << 42)
+    _, first, inv, count = np.unique(key, return_index=True, return_inverse=True,
+                                     return_counts=True)
+    xyz = np.stack([np.bincount(inv, pts[:, i], len(first)) / count for i in range(3)],
+                   axis=1).astype(np.float32)
+    return xyz, rgb[::step, ::step][ok][first]
+
+
+def grey(msg):
+    """(grey float32, rgb uint8) of an rgb8 / bgr8 / mono8 Image, or None."""
+    if msg.encoding == 'mono8':
+        g = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step)[:, :msg.width]
+        return g.astype(np.float32), np.repeat(g[:, :, None], 3, axis=2)
+    if msg.encoding not in ('rgb8', 'bgr8'):
+        return None
+    a = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step)[:, :msg.width * 3]
+    a = a.reshape(msg.height, msg.width, 3)
+    if msg.encoding == 'bgr8':
+        a = a[:, :, ::-1]
+    return cv2.cvtColor(a, cv2.COLOR_RGB2GRAY).astype(np.float32), a
 
 
 def body_mask(z, k, rot, trans, box):
@@ -109,6 +192,10 @@ def rotation_angle(q1, q2):
 class DepthFilterNode(Node):
     def __init__(self):
         super().__init__('depth_filter')
+        self.declare_parameter('dark_filter', True)
+        self.declare_parameter('dark_below', 40.0)        # window mean, of 255
+        self.declare_parameter('dark_min_match', 0.6)     # ZNCC
+        self.declare_parameter('dark_window_px', 9)       # tuned at 480x288
         self.declare_parameter('edge_filter', True)
         self.declare_parameter('edge_rel', 0.05)
         self.declare_parameter('edge_dilate_px', 1)
@@ -122,9 +209,16 @@ class DepthFilterNode(Node):
         self.declare_parameter('max_map_rate', 1.0)       # rad/s
         self.declare_parameter('gate_window_s', 0.1)
         self.declare_parameter('fixed_frame', 'odom')
+        self.declare_parameter('points', True)
+        self.declare_parameter('points_leaf_m', 0.05)
+        self.declare_parameter('points_max_range', 3.0)   # m along the view; the trusted range
         self.declare_parameter('stats_period_s', 30.0)
 
         gp = lambda n: self.get_parameter(n).value  # noqa: E731
+        self._dark = gp('dark_filter')
+        self._dark_below = float(gp('dark_below'))
+        self._dark_match = float(gp('dark_min_match'))
+        self._dark_win = int(gp('dark_window_px'))
         self._edge = gp('edge_filter')
         self._edge_rel = gp('edge_rel')
         self._dilate = int(gp('edge_dilate_px'))
@@ -132,10 +226,14 @@ class DepthFilterNode(Node):
         self._body = gp('body_frame')
         self._box = [float(v) for v in gp('body_box')]
         self._k = None
+        self._fb = None
         self._gate = gp('motion_gate')
         self._max_rate = gp('max_map_rate')
         self._window = Duration(seconds=gp('gate_window_s'))
         self._fixed = gp('fixed_frame')
+        self._points = gp('points')
+        self._leaf = float(gp('points_leaf_m'))
+        self._points_range = float(gp('points_max_range'))
 
         self._tf = Buffer(cache_time=Duration(seconds=5.0))
         self._tf_listener = TransformListener(self._tf, self)
@@ -146,23 +244,53 @@ class DepthFilterNode(Node):
                              history=HistoryPolicy.KEEP_LAST)
         self._pub = self.create_publisher(Image, 'depth', out_qos)
         self._pub_map = self.create_publisher(Image, 'depth_mapped', out_qos)
+        self._pub_points = (self.create_publisher(PointCloud2, 'points', out_qos)
+                            if self._points else None)
+        # The rectified pair the network was given (its size, the depth's
+        # stamp): the last few of each eye, by stamp. Subscribed before the
+        # depth, so a pair that is ready with its depth is taken first.
+        self._eyes = {'left': {}, 'right': {}}
+        if self._dark or self._points:
+            self.create_subscription(Image, 'left/image_resize',
+                                     lambda m: self._on_eye('left', m), out_qos)
+        if self._dark:
+            self.create_subscription(Image, 'right/image_resize',
+                                     lambda m: self._on_eye('right', m), out_qos)
+        # The intrinsics of the depth image (the network's size), and the
+        # baseline: the right eye's P[0, 3] is -fx * baseline.
+        self.create_subscription(CameraInfo, 'left/camera_info_resize', self._on_info, out_qos)
+        self.create_subscription(CameraInfo, 'right/camera_info_resize', self._on_right_info,
+                                 out_qos)
         # Reliable in: a 960x576 float depth is 2.2 MB, and best-effort lost
         # 60% of them between processes (measured 2026-12-11: 2.9 of 7.2 Hz).
         self.create_subscription(Image, 'depth_raw', self._on_depth, out_qos)
-        # The intrinsics of the depth image (the network's size)
-        self.create_subscription(CameraInfo, 'left/camera_info_resize', self._on_info, out_qos)
 
         self._n = self._gated = self._no_tf = self._self_frames = self._self_px = 0
-        self._removed = 0.0
+        self._no_pair = 0
+        self._removed = self._dark_removed = 0.0
         self.create_timer(gp('stats_period_s'), self._stats)
         self.get_logger().info(
-            f'depth_filter: edges {"on" if self._edge else "off"} (rel {self._edge_rel}, '
+            f'depth_filter: dark filter {"on" if self._dark else "off"} (below '
+            f'{self._dark_below:.0f}, match {self._dark_match}), '
+            f'edges {"on" if self._edge else "off"} (rel {self._edge_rel}, '
             f'dilate {self._dilate}), self filter {"on" if self._self else "off"} '
             f'({self._body} box {self._box}), map gate {"on" if self._gate else "off"} '
-            f'(> {self._max_rate} rad/s)')
+            f'(> {self._max_rate} rad/s), points {"on" if self._points else "off"}')
 
     def _on_info(self, msg):
         self._k = (msg.p[0], msg.p[5], msg.p[2], msg.p[6])
+
+    def _on_right_info(self, msg):
+        self._fb = -msg.p[3]
+
+    def _on_eye(self, side, msg):
+        img = grey(msg)
+        if img is None:
+            return
+        eyes = self._eyes[side]
+        eyes[(msg.header.stamp.sec, msg.header.stamp.nanosec)] = img
+        for old in sorted(eyes)[:-6]:
+            del eyes[old]
 
     def _self_mask(self, z, msg):
         """Pixels that are Alfie himself, or None (no intrinsics or TF yet)."""
@@ -192,10 +320,23 @@ class DepthFilterNode(Node):
     def _on_depth(self, msg):
         self._n += 1
         out = msg
-        if (self._edge or self._self) and msg.encoding == '32FC1':
+        stamp = (msg.header.stamp.sec, msg.header.stamp.nanosec)
+        left = self._eyes['left'].get(stamp)
+        right = self._eyes['right'].get(stamp)
+        checked = not self._dark        # the dark filter ran (or is off)
+        z = None
+        if msg.encoding == '32FC1':
             z = np.frombuffer(msg.data, np.float32).reshape(msg.height, msg.width)
-            bad = (edge_mask(z, self._edge_rel, self._dilate) if self._edge
-                   else np.zeros(z.shape, bool))
+            bad = np.zeros(z.shape, bool)
+            if (self._dark and self._fb and left is not None and right is not None
+                    and left[0].shape == z.shape == right[0].shape):
+                dark = dark_mask(z, left[0], right[0], self._fb, self._dark_below,
+                                 self._dark_match, self._dark_win)
+                self._dark_removed += dark.mean()
+                bad |= dark
+                checked = True
+            if self._edge:
+                bad |= edge_mask(z, self._edge_rel, self._dilate)
             if self._self:
                 me = self._self_mask(z, msg)
                 if me is not None and me.any():
@@ -210,7 +351,13 @@ class DepthFilterNode(Node):
                             step=msg.step, data=z.tobytes())
                 self._removed += bad.mean()
         self._pub.publish(out)
+        if (self._pub_points is not None and z is not None and self._k is not None
+                and left is not None and left[1].shape[:2] == z.shape):
+            self._publish_points(z, left[1], msg.header)
 
+        if not checked:
+            self._no_pair += 1
+            return
         if self._gate:
             rate = self._rate(msg.header.frame_id, msg.header.stamp)
             if rate is None:
@@ -220,15 +367,32 @@ class DepthFilterNode(Node):
                 return
         self._pub_map.publish(out)
 
+    def _publish_points(self, z, rgb, header):
+        xyz, colour = voxel_points(z, rgb, self._k, self._leaf, 0.1, self._points_range)
+        cloud = np.zeros(len(xyz), dtype=[('x', '<f4'), ('y', '<f4'), ('z', '<f4'),
+                                          ('rgb', '<u4')])
+        cloud['x'], cloud['y'], cloud['z'] = xyz[:, 0], xyz[:, 1], xyz[:, 2]
+        c = colour.astype(np.uint32)
+        cloud['rgb'] = (c[:, 0] << 16) | (c[:, 1] << 8) | c[:, 2]
+        # rgb packed into a float32 field, as PCL (and the cloud before) has it
+        fields = [PointField(name=n, offset=4 * i, datatype=PointField.FLOAT32, count=1)
+                  for i, n in enumerate(('x', 'y', 'z', 'rgb'))]
+        self._pub_points.publish(PointCloud2(
+            header=header, height=1, width=len(xyz), fields=fields, is_bigendian=False,
+            point_step=16, row_step=16 * len(xyz), data=cloud.tobytes(), is_dense=True))
+
     def _stats(self):
         if not self._n:
             return
         self.get_logger().info(
-            f'{self._n} frames: edge filter removed {100 * self._removed / self._n:.1f}% '
-            f'of pixels; {self._self_frames} saw Alfie himself ({self._self_px} px removed); '
-            f'{self._gated} held back from the map (turning), {self._no_tf} without TF')
+            f'{self._n} frames: filters removed {100 * self._removed / self._n:.1f}% '
+            f'of pixels (dark filter {100 * self._dark_removed / self._n:.1f}%); '
+            f'{self._self_frames} saw Alfie himself ({self._self_px} px removed); '
+            f'{self._gated} held back from the map (turning), {self._no_pair} (no image '
+            f'pair to check the dark parts), {self._no_tf} without TF')
         self._n = self._gated = self._no_tf = self._self_frames = self._self_px = 0
-        self._removed = 0.0
+        self._no_pair = 0
+        self._removed = self._dark_removed = 0.0
 
 
 def main(args=None):
