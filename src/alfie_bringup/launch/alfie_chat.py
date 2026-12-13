@@ -13,14 +13,18 @@ else.
 from launch import LaunchDescription
 from launch_ros.actions import Node
 
+from alfie_bringup.gpu_priority import gpu_priority_env
 
-def voice_node(package, executable, name, parameters=None):
+
+def voice_node(package, executable, name, parameters=None, gpu_tier=None):
     return Node(
         package=package,
         namespace='alfie',
         executable=executable,
         name=name,
         parameters=parameters or [],
+        # GPU share while other models are busy (alfie_bringup/gpu_priority.py).
+        additional_env=gpu_priority_env(gpu_tier) if gpu_tier else None,
         output='screen',
         emulate_tty=True,
         sigterm_timeout='5',
@@ -38,7 +42,8 @@ def generate_launch_description():
         # agent's faithful_history / warm_episode below; set all four together.
         voice_node('alfie_llm', 'mlc_llm_serve_node', 'mlc_llm_node',
                    parameters=[{'prefix_cache_recycling_seqs': 1,
-                                'fork_recycled': True}]),
+                                'fork_recycled': True}],
+                   gpu_tier='llm'),
 
         # Audio capture + reSpeaker USB control (DOA / LEDs) + LED behaviour.
         voice_node('alfie_mic', 'audio_publisher', 'audio_publisher_node'),
@@ -52,7 +57,7 @@ def generate_launch_description():
         voice_node('alfie_wakeword', 'wakeword_node', 'wakeword_node'),
 
         # TTS (Piper -> reSpeaker) + speaking/level for the LED pulse.
-        voice_node('alfie_tts', 'alfietts', 'tts_node'),
+        voice_node('alfie_tts', 'alfietts', 'tts_node', gpu_tier='tts'),
 
         # Conversation bridge: asrresult -> LLM -> speechrequest.
         voice_node('alfie_agent', 'agent_node', 'agent_node',

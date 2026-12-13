@@ -10,6 +10,8 @@ from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
+from alfie_bringup.gpu_priority import gpu_priority_env
+
 
 def generate_launch_description():
     return LaunchDescription([
@@ -27,6 +29,8 @@ def generate_launch_description():
             # Sam a little quicker and younger for a small robot (sox tempo + pitch)
             parameters=[{'libra_voice': LaunchConfiguration('tts_voice'),
                          'libra_tempo': 1.10, 'libra_pitch': 0.5}],
+            # GPU share while other models are busy (alfie_bringup/gpu_priority.py).
+            additional_env=gpu_priority_env('tts'),
             output='screen',
             emulate_tty=True,
             sigterm_timeout='5',  # Wait 5 seconds for graceful shutdown

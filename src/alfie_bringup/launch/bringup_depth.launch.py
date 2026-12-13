@@ -13,12 +13,17 @@ depends on alfie_bringup, so it is started by name.
 from launch import LaunchDescription
 from launch.actions import ExecuteProcess
 
+from alfie_bringup.gpu_priority import gpu_priority_env
+
 
 def generate_launch_description():
     return LaunchDescription([
         ExecuteProcess(
             cmd=['ros2', 'run', 'alfie_depth', 'depth'],
             name='depth',
+            # GPU share while other models are busy (alfie_bringup/gpu_priority.py).
+            # The supervisor, its launch and the container all inherit this.
+            additional_env=gpu_priority_env('fss'),
             output='screen',
             sigterm_timeout='15',   # the supervisor stops the pipeline cleanly
             sigkill_timeout='20',

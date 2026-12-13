@@ -12,6 +12,8 @@ includes it unless launch_agent:=false.
 from launch import LaunchDescription
 from launch_ros.actions import Node
 
+from alfie_bringup.gpu_priority import gpu_priority_env
+
 
 def generate_launch_description():
     return LaunchDescription([
@@ -49,6 +51,9 @@ def generate_launch_description():
             # the agent's faithful_history / warm_episode; set all four together.
             parameters=[{'prefix_cache_recycling_seqs': 1,
                          'fork_recycled': True}],
+            # GPU share while other models are busy (alfie_bringup/gpu_priority.py).
+            # The node starts the server as a child, which inherits this.
+            additional_env=gpu_priority_env('llm'),
             output='screen',
             emulate_tty=True,
             sigterm_timeout='5',  # Wait 5 seconds for graceful shutdown

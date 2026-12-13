@@ -16,11 +16,16 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import PathJoinSubstitution
 from launch_ros.substitutions import FindPackageShare
 
+from alfie_bringup.gpu_priority import GPU_TIMESLICE_US
+
 
 def generate_launch_description():
     return LaunchDescription([
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(PathJoinSubstitution([
                 FindPackageShare('alfie_gr00t'), 'launch', 'groot_server.launch.py'])),
+            # GPU share while other models are busy (alfie_bringup/gpu_priority.py).
+            launch_arguments={
+                'gpu_timeslice_us': str(GPU_TIMESLICE_US['groot'])}.items(),
         ),
     ])

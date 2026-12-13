@@ -65,6 +65,11 @@ BOOL_OPTIONAL = ('gpu_image_preprocessing', 'fused_action_head')
 PROCESS_ARGS = {
     'isaac_groot_dir': 'Isaac-GR00T checkout (server working directory)',
     'python': 'Isaac-GR00T venv python interpreter',
+    # How long the server may hold the GPU before another busy process gets a
+    # turn: its share when it competes with the LLM or stereo depth. The driver
+    # reads it when the process opens the GPU (NVRM_GPU_CHANNEL_TIMESLICE).
+    # Bringup passes the value from alfie_bringup/gpu_priority.py.
+    'gpu_timeslice_us': 'GPU timeslice in microseconds, 1000-50000; unset = driver default',
 }
 
 
@@ -149,11 +154,17 @@ def _launch_server(context):
         elif value is not None and value != '':
             cmd += [flag, str(value)]
 
+    env = _venv_env(cfg['python'])
+    if cfg.get('gpu_timeslice_us'):
+        env['NVRM_GPU_CHANNEL_TIMESLICE'] = str(int(cfg['gpu_timeslice_us']))
+        actions.append(LogInfo(
+            msg=f'GR00T server: GPU timeslice {env["NVRM_GPU_CHANNEL_TIMESLICE"]} us'))
+
     actions.append(LogInfo(msg='GR00T server: ' + ' '.join(cmd)))
     actions.append(ExecuteProcess(
         cmd=cmd,
         cwd=cfg['isaac_groot_dir'],
-        additional_env=_venv_env(cfg['python']),
+        additional_env=env,
         name='groot_server',
         output='screen',
         emulate_tty=True,
