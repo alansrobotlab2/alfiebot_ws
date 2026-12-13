@@ -10,7 +10,8 @@ senses — what Alfie does about sounds and body language (alfie_senses).
     map the direction is told as a place: "toward the kitchen".
   * A raised or waving hand, while Alfie is free: "Yes, Alan?" with the
     listening window open, and with ``wave_action: come`` (the default) he
-    drives over first (the come_here errand, aimed at that person).
+    drives over first (the come_here errand, aimed at that person), with the
+    listening window opened as he sets off.
   * Someone lying down for LYING_CHECK_S: "Alan, are you OK?". An answer
     that sounds fine ends it; one that asks for help, or no answer twice,
     raises the alarm: announced three times and sent to ``notify``.

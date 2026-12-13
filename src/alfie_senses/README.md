@@ -47,7 +47,7 @@ These live in alfie_agent, in `senses.py` and `errand.py`.
 - Announced when Alfie is free: doorbell, knock, a crying baby, a ringing phone.
 - With a map, the direction is given as a place ("toward the kitchen").
 
-**Waving:** a raised or waving hand while Alfie is free gets "Yes, Alan?" with the listening window open. With `wave_action: come` (the default), he first drives over to that person (the come_here errand, aimed at that track).
+**Waving:** a raised or waving hand while Alfie is free gets "Yes, Alan?" with the listening window open. With `wave_action: come` (the default), he first drives over to that person (the come_here errand, aimed at that track), with the listening window open as he sets off, so "no, stay there" needs no wake word.
 
 **Lying down:** someone lying down for 4 s is asked "are you OK?", twice. "Help", or no answer to either question, raises the alarm: it is announced three times and sent to `notify_url`.
 

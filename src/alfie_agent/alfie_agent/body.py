@@ -36,11 +36,18 @@ never spins.
     without it errands refuse to start.
   * **Timers** — ``timer`` tool countdowns; ``announce(text)`` speaks when one
     fires.
+  * **Activity** — every task records what started it (``origin``: who asked,
+    a wave, a timer), and ends, stops, policy runs started from outside, watch
+    sightings and timer firings go into a short event log. ``activity()`` is
+    the snapshot the agent words into each turn (activity.py), so the model
+    knows what its body is doing whoever started it; ``on_event(text)`` hears
+    each event as it happens (the agent logs it).
 """
 import ast
 import math
 import threading
 import time
+from collections import deque
 
 from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
                        ReliabilityPolicy)
@@ -126,6 +133,9 @@ class Body:
         self._groot = None            # (monotonic, status dict)
         self._task = None             # the running skill (see run_skill), else None
         self._last = None             # (monotonic, name, outcome) of the last one that ended
+        self._events = deque(maxlen=20)   # (monotonic, text): ends, stops, outside runs
+        self.on_event = None          # (text) -> None, called for each event as it happens
+        self._outside_run = None      # the GR00T task text of a run no task of ours started
         node.create_timer(1.0, self._task_tick)
         # VR operator took over a run (alfie_teleop_vr, latched): the client
         # already stopped itself; cancel the task so a mission doesn't drive
@@ -380,9 +390,58 @@ class Body:
             data = ast.literal_eval(msg.data)   # groot_client publishes str(dict)
         except (ValueError, SyntaxError, MemoryError, RecursionError):
             return
-        if isinstance(data, dict):
-            with self._lock:
-                self._groot = (time.monotonic(), data)
+        if not isinstance(data, dict):
+            return
+        active = bool(data.get("active")) or data.get("state") in ("ACTIVE", "CONNECTING")
+        event = None
+        with self._lock:
+            was = self._fresh(self._groot) and bool(self._groot[1].get("active")
+                                                    or self._groot[1].get("state")
+                                                    in ("ACTIVE", "CONNECTING"))
+            self._groot = (time.monotonic(), data)
+            # Only a start counts: a status still active just after one of our
+            # own tasks ended is that task winding down.
+            if active and not was and self._outside_run is None and self._task is None:
+                # Running with no task of ours behind it: ab_trial, an operator.
+                self._outside_run = str(data.get("task") or "")
+                what = f' "{self._outside_run}"' if self._outside_run else ""
+                event = f"the GR00T policy started{what} (started from outside, not by you)"
+            elif not active and self._outside_run is not None:
+                what = f' "{self._outside_run}"' if self._outside_run else ""
+                self._outside_run = None
+                event = f"the GR00T policy run{what} ended"
+        if event:
+            self._event(event)
+
+    def _event(self, text):
+        """Note something the body did or that happened to it (any thread)."""
+        with self._lock:
+            self._events.append((time.monotonic(), text))
+        cb = self.on_event
+        if cb is not None:
+            try:
+                cb(text)
+            except Exception:   # noqa: BLE001 - a log hook must not break the body
+                pass
+
+    @staticmethod
+    def _task_name(task):
+        """'come over (started because Danny waved at you)', for event texts."""
+        origin = task.get("origin")
+        return f"{task['description']} (started because {origin})" if origin \
+            else task["description"]
+
+    def _origin(self, origin, caller=None):
+        """What started a task: ``origin`` as given, else whoever asked."""
+        if origin:
+            return origin
+        if caller is None and self._caller is not None:
+            try:
+                caller = self._caller() or {}
+            except Exception:   # noqa: BLE001 - only a hint
+                caller = {}
+        name = (caller or {}).get("name") or ""
+        return f"{name} asked you" if name else "you were asked"
 
     def task_running(self):
         with self._lock:
@@ -414,6 +473,7 @@ class Body:
         if task is None:
             return {"ok": True, "result": "no task was running"}
         self.node.get_logger().warn(f'task {why}: "{task["description"]}"')
+        self._event(f"{self._task_name(task)} was stopped: {why}")
         return {"ok": True, "result": f"stopped: {task['description']}"}
 
     def _on_takeover(self, msg):
@@ -426,6 +486,7 @@ class Body:
         if task is not None:
             self.node.get_logger().warn(
                 f'task handed to the VR operator: "{task["description"]}"')
+            self._event(f"{self._task_name(task)} was handed to the VR operator")
 
     def task_status(self):
         with self._lock:
@@ -438,6 +499,7 @@ class Body:
                    "active": bool(groot.get("active"))}
         if task is not None:
             out["task"] = task["description"]
+            out["started_because"] = task.get("origin") or "unknown"
             out["elapsed_s"] = round(time.monotonic() - task["t0"])
             out["limit_s"] = round(task["limit_s"])
             out["stage"] = task["stage"]
@@ -446,7 +508,70 @@ class Body:
         if last is not None:
             out["last"] = {"task": last[1], "result": last[2],
                            "ago_s": round(time.monotonic() - last[0])}
+        snap = self.activity()
+        if snap.get("policy"):
+            out["outside_policy_run"] = snap["policy"].get("task") or True
+        if snap.get("holding"):
+            out["holding"] = True
+        if snap.get("watches"):
+            out["watching"] = [w["who"] + (f" in the {w['place']}" if w["place"] else "")
+                               for w in snap["watches"]]
+        if snap.get("recent"):
+            out["lately"] = [f"{r['ago_s']} s ago {r['text']}" for r in snap["recent"][-5:]]
         return out
+
+    def activity(self):
+        """What the body is doing, for the model (activity.describe words it)."""
+        now = time.monotonic()
+        with self._lock:
+            task, plan, hold = self._task, self._plan, self._hold
+            self._watches = [w for w in self._watches if w["until"] > now]
+            watches = list(self._watches)
+            timers = sorted(self._timers.items(), key=lambda kv: kv[1])
+            jobs = dict(self._timer_jobs)
+            outside = self._outside_run
+            events = list(self._events)
+        snap = {}
+        if task is not None:
+            snap["task"] = {"what": task["description"], "origin": task.get("origin"),
+                            "elapsed_s": now - task["t0"], "stage": task.get("stage"),
+                            "limit_s": task["limit_s"]}
+        elif outside is not None and self.groot_active():
+            snap["policy"] = {"task": outside}
+        if plan is not None and plan[3] not in ("errand",):
+            snap["head"] = plan[3]
+        if hold is not None:
+            snap["holding"] = True
+        if watches:
+            snap["watches"] = [{"who": w["who"], "place": w["place"],
+                                "left_s": w["until"] - now} for w in watches]
+        if timers:
+            snap["timers"] = [{"label": k, "remaining_s": v - now,
+                               "runs": (jobs.get(k) or {}).get("skill")} for k, v in timers]
+        if events:
+            snap["recent"] = [{"ago_s": round(now - t), "text": text} for t, text in events]
+        return snap
+
+    def stop_watching(self, who=None):
+        """Cancel "tell me when you see ..." watches: those for ``who``, or the
+        only one."""
+        with self._lock:
+            now = time.monotonic()
+            self._watches = [w for w in self._watches if w["until"] > now]
+            if not self._watches:
+                return {"error": "I'm not watching for anyone"}
+            if who:
+                gone = [w for w in self._watches
+                        if errand.normalize(who) in errand.normalize(w["who"])]
+            elif len(self._watches) == 1:
+                gone = list(self._watches)
+            else:
+                return {"error": "I'm watching for more than one; say who: "
+                        + ", ".join(w["who"] for w in self._watches)}
+            if not gone:
+                return {"error": f"I'm not watching for {who}"}
+            self._watches = [w for w in self._watches if w not in gone]
+        return {"ok": True, "stopped_watching": [w["who"] for w in gone]}
 
     def _task_tick(self):
         with self._lock:
@@ -463,8 +588,10 @@ class Body:
 
     # --- skills: plans of GR00T tasks ---------------------------------------------
 
-    def run_skill(self, plan):
-        """Start a plan from ``skills.resolve`` on a worker thread.
+    def run_skill(self, plan, origin=None):
+        """Start a plan from ``skills.resolve`` on a worker thread. ``origin``:
+        what started it, worded to follow "because" ("the dinner timer went
+        off"); default: whoever asked.
 
         ``plan``: {"name", "title", "rounds", "say": {progress, done, failed},
         "steps": [task-registry entries, each with "pose" (its start pose) and
@@ -479,7 +606,8 @@ class Body:
                                for s in steps) + 30.0
         task = {"description": plan["title"], "t0": time.monotonic(),
                 "limit_s": limit_s, "cancel": threading.Event(),
-                "stage": "start pose", "rounds": rounds, "done": 0, "plan": plan}
+                "stage": "start pose", "rounds": rounds, "done": 0, "plan": plan,
+                "origin": self._origin(origin)}
         with self._lock:
             if self._task is not None:
                 return {"error": f"already doing a task: {self._task['description']}"}
@@ -487,8 +615,8 @@ class Body:
         self.stop_head()
         threading.Thread(target=self._mission, args=(task,), name=plan["name"],
                          daemon=True).start()
-        self.node.get_logger().warn(f'skill {plan["name"]} started: {rounds} round(s) of '
-                                    f'{[s["id"] for s in steps]}')
+        self.node.get_logger().warn(f'skill {plan["name"]} started ({task["origin"]}): '
+                                    f'{rounds} round(s) of {[s["id"] for s in steps]}')
         return {"ok": True, "started": plan["title"], "rounds": rounds,
                 "limit_s": round(limit_s)}
 
@@ -635,6 +763,7 @@ class Body:
             self._last = (time.monotonic(), task["description"], msg)
             self.activate_pub.publish(Bool(data=False))
         self.node.get_logger().warn(f'{task["description"]} ended: {msg}')
+        self._event(f'{self._task_name(task)} ended: "{msg}"')
         self._announce(msg)
 
     def _run_plan(self, task):
@@ -699,12 +828,13 @@ class Body:
         if hasattr(eyes, 'on_named'):
             eyes.on_named = self._on_sighting
 
-    def run_errand(self, plan, caller_override=None):
+    def run_errand(self, plan, caller_override=None, origin=None):
         """Start an errand plan (skills.resolve, kind errand) on a worker thread.
-        ``caller_override``: who it is for when not the last speaker (a wave)."""
+        ``caller_override``: who it is for when not the last speaker (a wave);
+        ``origin``: what started it, as for run_skill."""
         if [next(iter(st)) for st in plan["steps"]] == ["release"]:
             # "let go": works with no map, and in the middle of anything.
-            res = self.release_hold()
+            res = self.release_hold(why=self._origin(origin))
             return {"ok": True, "say": (plan.get("say") or {}).get("done") or "OK."} \
                 if res == "ok" else {"error": res}
         if self.nav is None or self.eyes is None:
@@ -744,7 +874,8 @@ class Body:
         task = {"description": title, "t0": time.monotonic(),
                 "limit_s": float(plan.get("limit_s") or 900.0),
                 "cancel": threading.Event(), "stage": "starting", "rounds": 1,
-                "done": 0, "plan": plan, "kind": "errand"}
+                "done": 0, "plan": plan, "kind": "errand",
+                "origin": self._origin(origin, ctx.get("caller"))}
         with self._lock:
             if self._task is not None:
                 return {"error": f"already doing a task: {self._task['description']}"}
@@ -752,7 +883,7 @@ class Body:
         self.stop_head()
         threading.Thread(target=self._errand, args=(task, ctx), name=plan["name"],
                          daemon=True).start()
-        self.node.get_logger().warn(f'errand {plan["name"]} started: {title}')
+        self.node.get_logger().warn(f'errand {plan["name"]} started ({task["origin"]}): {title}')
         out = {"ok": True, "started": title}
         if ctx.get("place"):
             out["place"] = ctx["place"]
@@ -786,6 +917,7 @@ class Body:
             self._task = None
             self._last = (time.monotonic(), task["description"], msg)
         self.node.get_logger().warn(f'{task["description"]} ended: {msg}')
+        self._event(f'{self._task_name(task)} ended: "{msg}"')
         self._announce(msg)
 
     def task_running_other(self, task):
@@ -941,7 +1073,7 @@ class Body:
             for pub, msg in zip(self.hold_pubs, arms + [back]):
                 pub.publish(msg)
 
-    def release_hold(self):
+    def release_hold(self, why=None):
         """Open the grippers, then stop holding. 'ok' or why not."""
         with self._lock:
             hold = self._hold
@@ -954,6 +1086,7 @@ class Body:
             if self._hold is hold:
                 self._hold = None
         self.node.get_logger().warn('released the hold')
+        self._event("let go of what you were holding" + (f", because {why}" if why else ""))
         return "ok"
 
     def _add_watch(self, ctx):
@@ -987,7 +1120,9 @@ class Body:
             with self._lock:
                 if w in self._watches:
                     self._watches.remove(w)
-            self._announce(f"{w['who']} is in the {here}." if here else f"{w['who']} is here.")
+            said = f"{w['who']} is in the {here}." if here else f"{w['who']} is here."
+            self._event(f'saw {w["who"]}, as you were watching for, and said "{said}"')
+            self._announce(said)
 
     def remember_place(self, name, src="taught"):
         """Remember the robot's current map spot as ``name`` (rooms learned or
@@ -1010,12 +1145,13 @@ class Body:
         return bool(groot) and (bool(groot.get("active"))
                                 or groot.get("state") in ("ACTIVE", "CONNECTING"))
 
-    def stop_all(self):
-        """The hard-wired stop path: stop the task, any GR00T run and any head
-        motion. No LLM."""
+    def stop_all(self, why="stopped by voice"):
+        """Stop the task, any GR00T run (whoever started it) and any head
+        motion: the hard-wired stop path (no LLM) and the ``task`` tool's
+        stop. Holding, watches and timers are left alone: they don't move."""
         stopped = []
         if self.task_running():
-            self.task_stop("stopped by voice")
+            self.task_stop(why)
             stopped.append("task")
         elif self.groot_active():
             self.activate_pub.publish(Bool(data=False))
@@ -1086,6 +1222,7 @@ class Body:
                 threading.Thread(target=self._run_job, args=(label, jobs[label]),
                                  daemon=True).start()
                 continue
+            self._event(_went_off(label))
             self._announce(f"Your {label} is done." if "timer" in label
                            else f"Your {label} timer is done.")
 
@@ -1093,7 +1230,9 @@ class Body:
         """A timer that runs a skill: retried every minute (up to 10 times)
         while another task is running; re-armed when it repeats."""
         runner = self.skill_runner
-        res = runner(job["skill"], job["args"]) if runner else {"error": "skills not loaded"}
+        origin = _went_off(label)
+        res = runner(job["skill"], job["args"], origin) if runner \
+            else {"error": "skills not loaded"}
         busy = "already doing a task" in str(res.get("error", ""))
         with self._lock:
             if busy and job["retries"] < 10:
@@ -1105,9 +1244,15 @@ class Body:
                 self._timers[label] = time.monotonic() + job["every_s"]
                 self._timer_jobs[label] = dict(job, retries=0)
         if "error" in res:
+            self._event(f"the {label} timer couldn't start {job['skill']}: {res['error']}")
             self._announce(f"I couldn't do the {label}: {res['error']}")
         elif res.get("say"):
             self._announce(res["say"])
+
+
+def _went_off(label):
+    """'the tea timer went off', 'the dinner timer went off'."""
+    return f"the {label} went off" if "timer" in label else f"the {label} timer went off"
 
 
 class _ErrandAct:

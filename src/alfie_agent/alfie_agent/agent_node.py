@@ -82,7 +82,7 @@ from alfie_msgs.srv import Detect, EnrollFace, EnrollSpeaker, RenamePerson
 from std_srvs.srv import Trigger
 
 from alfie_agent import conversation as convo
-from alfie_agent import harness, head_motion, memory, prompt_builder, tools
+from alfie_agent import activity, harness, head_motion, memory, prompt_builder, tools
 from alfie_agent.ambient import Ambient, where as where_in_view
 from alfie_agent.attention import Attention, FaceObs
 from alfie_agent.body import Body
@@ -358,6 +358,7 @@ class AgentNode(Node):
                          estopped=lambda: self._estopped,
                          head_enabled=head_enabled,
                          speech_busy=lambda: bool(self._announcements) or self._speaking)
+        self.body.on_event = self._on_body_event
         self._attach_navigation()
 
         # --- brain: tools, system prompt, LLM client ---
@@ -1136,6 +1137,15 @@ class AgentNode(Node):
         around = self.ambient.line() if self.ambient_enabled else ''
         if around:
             model_text = f'{around}\n{model_text}'
+        # What the body is doing, whoever started it (a wave, a timer, an
+        # operator), and what ended lately: the model has no other way to know.
+        try:
+            doing = activity.describe(self.body.activity())
+        except Exception as e:  # noqa: BLE001 - best effort, like the prefetch
+            self.get_logger().warn(f'activity line failed: {e}')
+            doing = ''
+        if doing:
+            model_text = f'{doing}\n{model_text}'
         if context:
             model_text = f'{context}\n\n{model_text}'
         self.convlog.event('turn', turn=my_turn, heard=text,
@@ -1391,7 +1401,14 @@ class AgentNode(Node):
             res = self.skills.resolve('come_here', {}) if self.skills else {}
             if 'plan' not in res:
                 return {'error': 'no come_here skill'}
-            return self.body.run_errand(res['plan'], caller_override=caller)
+            who = caller.get('name') or 'someone'
+            res = self.body.run_errand(res['plan'], caller_override=caller,
+                                       origin=f'{who} waved at you')
+            if res.get('ok'):
+                # The wave ack already flashed "listening": make it true, so
+                # "no, stay there" needs no wake word (the stop word never did).
+                self._open_conversation(f'wave from {who}', signal=False)
+            return res
 
         def look(bearing):
             if not self.body.task_running():
@@ -1432,6 +1449,13 @@ class AgentNode(Node):
 
         robot_tool.configure_noticed({'heard': self.senses.heard, 'where_is': where_is,
                                       'pointing': pointing})
+
+    def _on_body_event(self, text):
+        """Something the body did or that happened to it (Body._event, any
+        thread): logged, and kept in the open conversation's record."""
+        self.get_logger().info(f'activity: {text}')
+        if self.convlog.path is not None:
+            self.convlog.event('activity', text=text)
 
     def _senses_idle(self):
         return not (not self._llm_ready or self._turn_running or self._speaking

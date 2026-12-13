@@ -45,6 +45,9 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 - **`memory.py`** — the memory subsystem (context management; see below).
 - **`prefetch.py`** — per-turn automatic context injection (lloyd's
   "subliminal", slimmed down; see below).
+- **`activity.py`** — words `Body.activity()` (what the body is doing, who or
+  what started it, what ended lately) into the `(Doing now: ...)` lines each
+  turn carries (see [Activity awareness](#activity-awareness)).
 - **`skills/`** — the skill registry and its YAML files: what the `skill` tool
   can run (see [Skills](#skills)).
 - **`tools/`** — in-process tool modules behind lloyd's `list_tools()` /
@@ -314,12 +317,48 @@ half. Safety checks live in `Body`, next to the state they read.
   `where_is` (where and how long ago a thing was seen, from
   `~/alfie_maps/<map>.objects.json`), `pointing` (the spot someone pointed at
   in the last 20 s, and the nearest place).
-- **`task(action)`** — `status` (stage, rounds done, and the result of the last
-  run, so "how did it go?" has an answer after it ended) or `stop`.
+- **`task(action, who?)`** — `status` (what is running and what started it,
+  stage, rounds done, the result of the last run so "how did it go?" has an
+  answer after it ended, holding, watches, a policy run started from outside,
+  recent events), `stop` (everything that moves: the task, a GR00T run whoever
+  started it, a head motion; holding, watches and timers stay) or
+  `stop_watching` (`who`). Not a motion tool, so a stop is never refused after
+  web content.
 - **Hard-wired stop.** While a task or head motion runs, any transcript with a
   stop word (`stop`, `halt`, `freeze`, `abort`, `let go`, or any stopper) stops
   both at once: no wake word, no LLM call (`conversation.is_motion_stop`). A
   hard `barge_in` stops them too.
+
+## Activity awareness
+
+Many behaviours start without the LLM: a wave starts `come_here`, a timer
+runs a skill, an operator runs the policy with `ab_trial.py`, a watch fires.
+The model only thinks when someone speaks, so every turn's message carries
+what the body is doing, after `(Around you: ...)`:
+
+```
+(Doing now: come over, started 41 s ago because Danny waved at you; now driving to Danny. It is you doing this; if asked to stop or cancel it, call task with action stop.)
+(Holding something in your grippers; the let_go skill releases it.)
+(Watching for: Gracie in the kitchen (3 h 50 min left). task action stop_watching with who cancels one.)
+(Timers: dinner (runs tell everyone) in 4 min. timer action cancel stops one.)
+(Lately: 2 min ago come over (started because Danny waved at you) ended: "Here I am.".)
+```
+
+- **Origin.** Every task records what started it: `Danny asked you` (the
+  voice-ID name of the asker), `you were asked`, `Danny waved at you`, `the
+  dinner timer went off`. `run_skill` / `run_errand` take `origin`.
+- **Events.** Task ends (with what was announced), stops (and why: by voice,
+  when asked, timed out, e-stopped, VR takeover), a GR00T run starting or
+  ending with no task of Alfie's behind it, a watch sighting, a timer going
+  off, letting go. The last few minutes' events are shown (`activity.RECENT_S`,
+  at most 3), each is logged (`activity: ...`) and written to the open
+  conversation's record as an `activity` event.
+- **Cancelling.** The hard-wired stop word still works without the wake word
+  while anything moves; in a conversation, "never mind, don't come" or "stop
+  following me" reaches the model, which now knows what to stop.
+
+Before this, Alfie asked "why are you rolling around?" during a wave-started
+come_here said he had no idea (conversation log 2026-12-11 18:05).
 
 ## Skills
 
@@ -464,8 +503,10 @@ the models and limits):
   after 30 s). Barking, a timer beep, running water: only noted.
 - **Waving** (raised hand held over 3 of 4 frames, while idle): the eyes blink
   at once, then with `wave_action: come` Alfie drives to that person
-  (`come_here`), else he turns and says "Yes, Alan?" with the listening window
-  open. One answer per 20 s, and 30 s per person.
+  (`come_here`) with the listening window open as he sets off, so "no, stay
+  there" needs no wake word; else (or when he can't come) he turns and says
+  "Yes, Alan?" with the listening window open. One answer per 20 s, and 30 s
+  per person.
 - **Lying down** for 4 s: "Alan, are you OK?" (twice). "Fine / OK / yes" ends it
   for 10 min; "help / hurt / fell", a bare "no", or silence to both: "Alan may
   have fallen and needs help!" three times plus `notify_url`.

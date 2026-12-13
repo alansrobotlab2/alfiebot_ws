@@ -13,6 +13,8 @@ Body, next to the state they read, so the model can't talk its way past them.
 
 ``MOTION_TOOLS`` lists the tools that move the robot; the harness refuses them
 for the rest of a turn once web content has entered it (see harness.run_turn).
+``task`` is not one: it only reports and stops, and a stop must never be
+refused.
 """
 from alfie_agent import head_motion as hm
 
@@ -20,7 +22,7 @@ _body = None
 _detect = None
 _skills = None
 
-MOTION_TOOLS = frozenset({"turn_head", "gesture", "task", "skill"})
+MOTION_TOOLS = frozenset({"turn_head", "gesture", "skill"})
 
 # Horizontal FOV per detector camera stream. left_wide is idle_behavior's
 # measured 104 deg; left_center is a 1:1 352-px crop of the 800-px eye, so
@@ -35,7 +37,8 @@ def configure(body=None, detect=None, skills=None):
     _skills = skills
     if body is not None:
         # Timers that run a skill go through the same checks as the skill tool.
-        body.skill_runner = lambda name, args: _skill({"name": name, "args": args})
+        body.skill_runner = lambda name, args, origin=None: _skill(
+            {"name": name, "args": args}, origin=origin)
 
 
 def _err(msg):
@@ -153,15 +156,23 @@ def _seconds_until(text):
 def _task(params):
     if (e := _need_body()):
         return e
-    action = str(params.get("action") or "").lower()
-    if action == "stop":
-        return _body.task_stop()
+    action = str(params.get("action") or "").lower().replace(" ", "_")
+    if action in ("stop", "cancel"):
+        stopped = _body.stop_all("stopped when asked")
+        if not stopped:
+            return {"ok": True, "result": "nothing was moving"}
+        return {"ok": True, "stopped": stopped, "result": "stopped " + " and ".join(
+            {"task": "the task", "policy": "the GR00T policy", "head": "the head motion"}[s]
+            for s in stopped)}
     if action == "status":
         return _body.task_status()
-    return _err("action must be status or stop (start one with the skill tool)")
+    if action == "stop_watching":
+        return _body.stop_watching(str(params.get("who") or "").strip() or None)
+    return _err("action must be status or stop, or stop_watching with who "
+                "(start one with the skill tool)")
 
 
-def _skill(params):
+def _skill(params, origin=None):
     if _skills is None:
         return _err("my skills aren't loaded right now.")
     # Tolerate arguments given beside the name instead of inside args.
@@ -174,8 +185,8 @@ def _skill(params):
     if (e := _need_body()):
         return e
     if res["plan"].get("kind") == "errand":
-        return _body.run_errand(res["plan"])
-    return _body.run_skill(res["plan"])
+        return _body.run_errand(res["plan"], origin=origin)
+    return _body.run_skill(res["plan"], origin=origin)
 
 
 _noticed = None      # {"heard": fn(minutes), "where_is": fn(what), "pointing": fn()}
@@ -304,11 +315,16 @@ _TOOLS = [
     },
     {
         "name": "task",
-        "description": "The skill that is running or last ran: action status "
-                       "(stage, rounds done, the last result) or stop.",
+        "description": "What your body is doing, whoever started it (a request, "
+                       "a wave, a timer, an operator): action status (what is "
+                       "running and why, its stage, the last result, holding, "
+                       "watches), stop (stops whatever is moving you: a skill or "
+                       "errand, a GR00T policy run, a head motion) or "
+                       "stop_watching (who: a 'tell me when you see' watch).",
         "parameters": {
             "type": "object",
-            "properties": {"action": {"type": "string"}},
+            "properties": {"action": {"type": "string"},
+                           "who": {"type": "string"}},
             "required": ["action"],
         },
     },
