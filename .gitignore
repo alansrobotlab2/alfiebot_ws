@@ -59,3 +59,6 @@ CATKIN_IGNORE
 
 # Runtime-downloaded model caches (e.g. alfie_room DINOv2 encoder)
 models/
+
+# Backups (e.g. stereo calibration *.yaml.<timestamp>.bak written before a recalibration)
+*.bak
