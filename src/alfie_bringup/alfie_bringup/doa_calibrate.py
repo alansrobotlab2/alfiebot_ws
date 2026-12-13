@@ -15,7 +15,7 @@ speaker is dead ahead) that best explain all readings; idle_behavior reads
 `rel = sign * (raw - offset)`.
 
 The result is set on idle_behavior_node at once (doa_sign, doa_offset_deg are
-runtime parameters); copy the printed values into alfie_bringup.py's
+runtime parameters); copy the printed values into launch/bringup_hw.launch.py's
 idle_behavior parameters to keep them across restarts.
 """
 import argparse
@@ -201,7 +201,7 @@ class DoaCalibrate(Node):
             print('--dry-run: not applied.')
         else:
             self.apply(sign, offset)
-        print(f"\nTo keep it, set in alfie_bringup.py idle_behavior parameters:\n"
+        print(f"\nTo keep it, set in bringup_hw.launch.py idle_behavior parameters:\n"
               f"    'doa_sign': {sign:.1f}, 'doa_offset_deg': {offset:.1f},")
         self.say(f'Done. My hearing is calibrated, to within about {err:.0f} degrees.')
         return 0

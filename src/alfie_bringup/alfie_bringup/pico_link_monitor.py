@@ -70,7 +70,7 @@ from alfie_bringup.spin import spin
 USBDEVFS_RESET = 21780  # _IO('U', 20)
 
 # name -> (udev symlink, state topic, message type). Same boards as the
-# micro-ROS agents in alfie_bringup.py.
+# micro-ROS agents in launch/bringup_hw.launch.py.
 PICOS = {
     'drive': ('/dev/ttyAlfieD', 'low/mecanumstate', MecanumState),
     'back': ('/dev/ttyAlfieB', 'low/backstate', BackState),
