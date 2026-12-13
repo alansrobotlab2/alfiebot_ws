@@ -1,6 +1,8 @@
 """Static checks on the nav configs: no ROS needed."""
 import importlib.util
+import math
 import os
+import sqlite3
 
 import yaml
 
@@ -79,6 +81,96 @@ def test_rtabmap_params_are_strings():
     for key, value in rtab.items():
         if '/' in key:   # RTAB-Map's own parameters must be strings
             assert isinstance(value, str), key
+
+
+def test_map_cells_are_not_occupied_by_a_third_of_their_views():
+    # Each view votes on a 2D map cell. At RTAB-Map's defaults (0.7 / 0.4) one
+    # "obstacle" outweighs two "free", and wrong stereo depth filled the open
+    # floor of the house map (rtabmap.yaml). Free must count for more than half
+    # an obstacle, and not for more than a whole one (that thins real walls).
+    rtab = _yaml('rtabmap.yaml')['/alfie/nav/rtabmap']['ros__parameters']
+
+    def weight(p):
+        return abs(math.log(p / (1.0 - p)))
+    hit = weight(float(rtab['GridGlobal/ProbHit']))
+    miss = weight(float(rtab['GridGlobal/ProbMiss']))
+    assert float(rtab['GridGlobal/ProbHit']) > 0.5 > float(rtab['GridGlobal/ProbMiss'])
+    assert hit / 2 < miss <= hit
+
+
+def _map_db(path, grid=b'grid', view_grids=True):
+    """The parts of an RTAB-Map database that forget_grid looks at."""
+    con = sqlite3.connect(path)
+    con.execute('CREATE TABLE Admin (version TEXT, opt_ids BLOB, opt_map BLOB, opt_map_x_min REAL)')
+    con.execute('CREATE TABLE Data (id INTEGER, image BLOB, ground_cells BLOB, obstacle_cells BLOB)')
+    con.execute('INSERT INTO Admin VALUES (?, ?, ?, ?)', ('0.23.14', b'ids', grid, -2.5))
+    for k in (1, 2):
+        con.execute('INSERT INTO Data VALUES (?, ?, ?, ?)',
+                    (k, b'jpeg', b'floor' if view_grids and k == 2 else None, None))
+    con.commit()
+    con.close()
+
+
+def _map_rows(path):
+    con = sqlite3.connect(path)
+    rows = con.execute('SELECT * FROM Admin').fetchall(), con.execute('SELECT * FROM Data').fetchall()
+    con.close()
+    return rows
+
+
+def test_a_saved_grid_is_dropped_so_the_map_follows_the_config(tmp_path):
+    # RTAB-Map takes a saved 2D grid back as it is, whatever the voting
+    # settings say by then; without one it builds the grid from the views.
+    db = str(tmp_path / 'home.db')
+    _map_db(db)
+    _, views = _map_rows(db)
+    assert 'dropped' in _launch().forget_grid(db)
+    assert _map_rows(db) == ([('0.23.14', b'ids', None, -2.5)], views)   # nothing else touched
+    assert _launch().forget_grid(db) is None                           # nothing left to drop
+
+
+def test_a_saved_grid_stays_when_the_views_have_none_to_build_from(tmp_path):
+    db = str(tmp_path / 'home.db')
+    _map_db(db, view_grids=False)
+    before = _map_rows(db)
+    assert 'kept' in _launch().forget_grid(db)
+    assert _map_rows(db) == before
+
+
+def test_dropping_the_grid_never_stops_the_launch_or_makes_a_file(tmp_path):
+    forget_grid = _launch().forget_grid
+    missing = tmp_path / 'new.db'
+    assert forget_grid(str(missing)) is None and not missing.exists()
+    other = tmp_path / 'notes.db'
+    other.write_bytes(b'not a database, ' * 100)
+    assert 'kept' in forget_grid(str(other))
+    assert other.read_bytes() == b'not a database, ' * 100
+    empty = tmp_path / 'empty.db'
+    sqlite3.connect(str(empty)).close()
+    assert 'kept' in forget_grid(str(empty))        # a database without RTAB-Map's tables
+
+
+def test_a_new_map_is_started_without_looking_for_a_grid(tmp_path, monkeypatch):
+    # fresh:=true deletes the database when RTAB-Map starts; every other start
+    # drops the saved grid first.
+    from launch import LaunchContext
+    mod = _launch()
+    asked = []
+    monkeypatch.setattr(mod, 'MAP_DIR', str(tmp_path))
+    monkeypatch.setattr(mod, 'forget_grid', lambda db: asked.append(db))
+    monkeypatch.setattr(mod, 'nav2_nodes', lambda context: [])
+    (tmp_path / 'home.db').write_bytes(b'')
+
+    def start(**args):
+        context = LaunchContext()
+        context.launch_configurations.update(
+            {'map': 'home', 'mode': 'mapping', 'fresh': 'false', 'use_nav2': 'true', **args})
+        return mod.build(context)
+    start(fresh='true')
+    assert asked == []
+    start()
+    start(mode='localization')
+    assert asked == [str(tmp_path / 'home.db')] * 2
 
 
 def test_velocity_goes_to_the_mux():

@@ -91,3 +91,28 @@
     Grid/NormalsSegmentation: "false"   # stereo normals are too noisy; split by height
     Grid/NoiseFilteringRadius: "0.10"
     Grid/NoiseFilteringMinNeighbors: "5"
+    # --- How the views vote on a cell of the 2D map ---
+    # Each view that saw a cell adds to its score: ProbHit if it saw an
+    # obstacle there, ProbMiss if it saw floor or looked through it. RTAB-Map's
+    # defaults (0.7 / 0.4) let one "obstacle" outweigh two "free", and stereo
+    # depth is wrong often enough for that to fill the open floor: in the
+    # house map of 2026-12-11, 66 % of the occupied cells were seen free by
+    # more views than saw an obstacle (41 % of all obstacle points came from
+    # dark parts of the image, where the net read the dark floor as a surface
+    # at half its distance; the depth filter drops those since 2026-12-12).
+    # With "free" at 0.33 the two weigh nearly the same (0.71 to 0.85).
+    # Measured by letting RTAB-Map assemble that map again at each setting
+    # (2026-12-12; "kept" = cells that at least half their views called an
+    # obstacle; "path" = points Alfie drove through that the planner could
+    # not place him on; "open" = connected floor 0.25 m clear of obstacles):
+    #   ProbMiss  occupied cells  kept   path    open
+    #   0.40      14321           100 %  2.9 %   32 m2   (default)
+    #   0.35       9437           100 %  0.3 %   40 m2
+    #   0.33       7713            99 %  0.1 %   46 m2
+    #   0.31       6432            96 %  0.0 %   54 m2   furniture hollows out
+    # Lower than 0.33 starts to cost real obstacles (0.6 / 0.4, a plain
+    # majority: walls get gaps). The launch drops the grid saved in the
+    # database at every start, so a change here applies to a map already
+    # recorded (nav.launch.py forget_grid).
+    GridGlobal/ProbHit: "0.7"
+    GridGlobal/ProbMiss: "0.33"

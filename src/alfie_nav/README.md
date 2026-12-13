@@ -60,10 +60,11 @@ needs ~40 s to load the map).
 
 ## Building a map
 
-1. Launch with `use_nav2:=false`. Drive slowly (under 0.2 m/s, turn gently) with VR or the joystick, head level and looking forward.
-2. Cover each room from a few positions. Come back through places you have already mapped, so RTAB-Map can close loops. End the drive where it started, facing the same way: a far end that is never driven back from stays tied to the start only by odometry, and nothing corrects it.
-3. Watch `/alfie/nav/info` in Foxglove, or the `rtabmap` log for "loop closure". Each closure snaps the accumulated drift out.
-4. Stop the launch. The database is saved when it exits.
+1. Turn the lights on. The depth filter drops what it cannot trust in dark parts of the image, so a dark floor stays unknown in the map instead of free.
+2. Launch with `use_nav2:=false`. Drive slowly (under 0.2 m/s, turn gently) with VR or the joystick, head level and looking forward.
+3. Cover each room from a few positions. Come back through places you have already mapped, so RTAB-Map can close loops. End the drive where it started, facing the same way: a far end that is never driven back from stays tied to the start only by odometry, and nothing corrects it.
+4. Watch `/alfie/nav/info` in Foxglove, or the `rtabmap` log for "loop closure". Each closure snaps the accumulated drift out.
+5. Stop the launch. The database is saved when it exits.
 
 RTAB-Map adds a view every 10 cm of travel or 6° of turn. It tracks `view_footprint` (published by `view_frame`), which is the camera's heading flattened onto the floor. Turning the head therefore counts as turning: a head sweep from one spot (for example during `learn_room`) adds a view every 6°. Images taken while the head moves fast are blurry and give fewer features, so pausing at each stop helps.
 
@@ -193,9 +194,11 @@ ignore them.
 ## Parameters
 
 - **`config/rtabmap.yaml`** (sensor topics are in the launch)
-  - The grid is built from the depth image at 5 cm cells, out to 3 m.
+  - The grid is built from the depth image at 5 cm cells, out to 2 m.
   - Points below 0.10 m count as floor. This matches nvblox's slice floor and absorbs stereo floor error.
   - Obstacles count up to 1.3 m.
+  - Every view that saw a cell of the 2D map votes on it: "obstacle" weighs 0.85, "free" 0.71 (`GridGlobal/ProbHit` 0.7, `ProbMiss` 0.33). At RTAB-Map's defaults (0.7 / 0.4) one obstacle outweighed two free views, and wrong stereo depth filled the open floor: in the house map of 2026-12-11, two thirds of the occupied cells had been seen free more often than occupied. Assembled again with these values, the same views give 7700 occupied cells instead of 14300, the walls stay, and the floor that is connected and 0.25 m clear of obstacles grows from 32 to 46 m². The table of settings tried is in the file.
+  - The 2D grid is built from the views at every start. RTAB-Map saves its grid on exit and would take it back unchanged, so the launch drops the saved one first (`forget_grid` in `launch/nav.launch.py`). A change to the voting therefore reaches a map that is already recorded, at the next `alfie restart nav`.
   - Odometry comes from TF, with `odom_tf_angular_variance` raised because mecanum wheels slip in yaw.
 - **`config/nav2.yaml`**
   - Nav2 Jazzy, starting from the `nav2_bringup` defaults.

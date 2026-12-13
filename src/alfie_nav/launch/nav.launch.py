@@ -21,11 +21,14 @@ the depth pipeline (`ros2 run alfie_depth depth`) already running.
 
 Maps are RTAB-Map databases in ~/alfie_maps/<map>.db (graph, images, grids).
 Mapping mode keeps adding to the database and localizes in what is there;
-localization mode never changes it.
+localization mode adds nothing to it. The 2D grid is built from the views at
+every start (forget_grid), so it always follows config/rtabmap.yaml.
 """
 
+import contextlib
 import os
 import signal
+import sqlite3
 import threading
 import time
 
@@ -67,6 +70,36 @@ NAV2_NODES = [
 ]
 
 
+def forget_grid(db):
+    """Drop the 2D grid saved in a map, so RTAB-Map builds it again from the
+    views. RTAB-Map saves its grid when it exits and takes it back as it is at
+    the next start, whatever GridGlobal/* (how the views vote on a cell,
+    config/rtabmap.yaml) says by then: with ProbMiss changed, the house map
+    came back cell for cell (2026-12-12). Building it costs no time worth
+    saving: 1086 views, map served 15 s after the start with the saved grid
+    and 15 to 17 s without.
+
+    A map whose views hold no grids of their own keeps the saved one: there is
+    nothing to build another from. Returns what was done, for the log; None
+    when there was no saved grid.
+    """
+    if not os.path.isfile(db):     # connect() would create it
+        return None
+    try:
+        with contextlib.closing(sqlite3.connect(db, timeout=5.0)) as con:
+            if not con.execute(
+                    'SELECT count(*) FROM Admin WHERE opt_map IS NOT NULL').fetchone()[0]:
+                return None
+            if con.execute('SELECT 1 FROM Data WHERE obstacle_cells IS NOT NULL'
+                           ' OR ground_cells IS NOT NULL LIMIT 1').fetchone() is None:
+                return 'saved 2D grid kept: the views hold no grids to build one from'
+            con.execute('UPDATE Admin SET opt_map = NULL')
+            con.commit()
+    except sqlite3.Error as e:
+        return f'saved 2D grid kept, could not drop it: {e}'
+    return 'saved 2D grid dropped, RTAB-Map builds it from the views'
+
+
 def build(context):
     name = LaunchConfiguration('map').perform(context)
     mode = LaunchConfiguration('mode').perform(context)
@@ -99,6 +132,7 @@ def build(context):
         params.append({'Rtabmap/LoopThr': '0.05', 'Vis/MinInliers': '20'})
     args = ['--delete_db_on_start'] if fresh and not localizing else []
     what = 'new map' if args else ('localizing in' if localizing else 'mapping into')
+    grid = None if args else forget_grid(db)
     # The frame RTAB-Map tracks (view_frame: follows the head, so sweeps add
     # views) runs inside nav_helpers with Nav2, on its own without.
     view = [] if nav2_on(context) else [
@@ -106,7 +140,7 @@ def build(context):
              output='screen', emulate_tty=True, respawn=True, respawn_delay=2.0,
              remappings=TF_REMAPS)]
     return nav2_nodes(context) + view + [
-        LogInfo(msg=f'rtabmap: {what} {db}'),
+        LogInfo(msg=f'rtabmap: {what} {db}' + (f' ({grid})' if grid else '')),
         Node(package='rtabmap_slam', executable='rtabmap', name='rtabmap', namespace=NS,
              output='screen', emulate_tty=True, respawn=True, respawn_delay=3.0,
              parameters=params, arguments=args,
