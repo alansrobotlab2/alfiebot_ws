@@ -189,6 +189,7 @@ ignore them.
   - Nav2 Jazzy, starting from the `nav2_bringup` defaults.
   - Footprint is 0.26 × 0.29 m, from the URDF chassis, wheels and tucked shoulders. Arms reaching forward are not covered.
   - Both costmaps take nvblox's ESDF slice through `nvblox::nav2::NvbloxCostmapLayer`. The global costmap adds RTAB-Map's map through the static layer.
+  - Each nvblox layer is told its costmap's frame (`nav2_costmap_global_frame`: `odom` local, `map` global). The layer does not read it from the costmap. Left at its default (`odom`) in the global costmap, the obstacles were drawn as if `map` and `odom` were one frame: right only while Alfie was started where the map began (2026-12-12).
   - Both costmaps add `drop_layer` (the guard's `drops`) and the `keepout_filter`.
 
 ## Cost (measured 2026-12-05, idle)

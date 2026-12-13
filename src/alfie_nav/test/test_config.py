@@ -38,8 +38,21 @@ def test_costmaps_share_footprint_and_obstacle_source():
     local = nav2['/alfie/nav/local_costmap/local_costmap']['ros__parameters']
     glob = nav2['/alfie/nav/global_costmap/global_costmap']['ros__parameters']
     assert local['footprint'] == glob['footprint']
-    assert local['nvblox_layer'] == glob['nvblox_layer']
+    # the same nvblox layer, but for the frame each is told to draw it in
+    frame = 'nav2_costmap_global_frame'
+    assert ({k: v for k, v in local['nvblox_layer'].items() if k != frame}
+            == {k: v for k, v in glob['nvblox_layer'].items() if k != frame})
     assert glob['static_layer']['map_topic'] == '/alfie/nav/map'
+
+
+def test_nvblox_layer_is_told_its_costmap_frame():
+    # The nvblox layer does not read the costmap's global_frame: it has its own
+    # copy (default odom) and puts the slice there. A mismatch draws the
+    # obstacles in the wrong place whenever map and odom differ.
+    nav2 = _yaml('nav2.yaml')
+    for name in ('local_costmap', 'global_costmap'):
+        params = nav2[f'/alfie/nav/{name}/{name}']['ros__parameters']
+        assert params['nvblox_layer']['nav2_costmap_global_frame'] == params['global_frame']
 
 
 def test_frames_agree():
