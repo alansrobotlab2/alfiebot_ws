@@ -1,0 +1,26 @@
+# 8 GB of compressed swap in RAM, as a safety net against OOM kills.
+#
+# JetPack 7 sets up no zram (the old nvzramconfig service is gone) and Alfie had no swap at
+# all, so with the full stack up (~5 GB available) any spike went straight to an OOM kill
+# of the depth container or the LLM server. GPU memory can never be swapped; this only
+# gives the kernel somewhere to park cold CPU-side pages. It is a net, not a budget:
+# sustained swapping stalls the 100 Hz loops. Paired with
+# /etc/sysctl.d/95-alfie-zram-swap.conf (swappiness 10).
+#
+# Install: systemd/zram-swap/install.sh   Remove: install.sh --remove
+# Check:   swapon --show; zramctl
+[Unit]
+Description=Alfie zram swap (compressed swap in RAM)
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=ZRAM_SIZE=8G
+Environment=ZRAM_ALGO=lzo-rle
+ExecStart=/usr/local/sbin/alfie-zram-swap start
+# No ExecStop on purpose: swapoff pulls every swapped page back into RAM, which at
+# shutdown is slow and pointless. `install.sh --remove` does it explicitly.
+
+[Install]
+WantedBy=multi-user.target
