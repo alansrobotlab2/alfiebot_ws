@@ -25,13 +25,24 @@ localization mode never changes it.
 """
 
 import os
+import signal
+import threading
+import time
 
 from ament_index_python.packages import get_package_share_directory
+from composition_interfaces.srv import ListNodes, LoadNode
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
+from launch.actions import (DeclareLaunchArgument, EmitEvent, LogInfo, OpaqueFunction,
+                            RegisterEventHandler)
+from launch.event_handlers import OnProcessExit, OnProcessStart
+from launch.events import matches_action
+from launch.events.process import SignalProcess
+from launch.logging import get_logger
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import ComposableNodeContainer, Node
+from launch_ros.actions.load_composable_nodes import get_composable_node_load_request
 from launch_ros.descriptions import ComposableNode
+from launch_ros.ros_adapters import get_ros_node
 
 NS = 'alfie/nav'
 DEPTH = '/alfie/depth'
@@ -111,16 +122,142 @@ def nav2_on(context):
     return LaunchConfiguration('use_nav2').perform(context).lower() == 'true'
 
 
-def nav2_nodes(context):
-    """The Nav2 servers and their lifecycle manager in one container, and
-    nav_helpers (guard, nav_head, view_frame) beside it (unless use_nav2:=false).
+class Together:
+    """Two processes that are only of use started fresh together: when one
+    exits, should the other be killed so that it starts again too?
 
-    Three processes instead of eleven: measured idle on the Orin, the separate
-    servers were 520 MB and ~55 % of a core, the three Python helpers 285 MB and
-    ~50 % (a TF listener each). The controller stays separate (CONTROLLER)."""
-    if not nav2_on(context):
-        return []
-    nav2_params = os.path.join(get_package_share_directory('alfie_nav'), 'config', 'nav2.yaml')
+    ``started(name)`` and ``exited(name, other)`` are called from the launch
+    events. ``exited`` is True when ``other`` must be killed: it is running
+    and ``name`` went by itself (crashed or was killed by hand). The exit of
+    the process killed for that is not answered by killing its partner back.
+    ``started`` returns the number of that start, for ``is_run``.
+    """
+
+    def __init__(self):
+        self.running = set()
+        self.killed = set()
+        self.starts = {}
+
+    def started(self, name):
+        self.running.add(name)
+        self.starts[name] = self.starts.get(name, 0) + 1
+        return self.starts[name]
+
+    def is_run(self, name, number):
+        """Is ``name`` still running from its start number ``number``?"""
+        return name in self.running and self.starts.get(name) == number
+
+    def exited(self, name, other, shutting_down=False):
+        self.running.discard(name)
+        if name in self.killed:
+            self.killed.discard(name)
+            return False
+        if shutting_down or other not in self.running:
+            return False
+        self.killed.add(other)
+        return True
+
+
+def load_components(list_nodes, load_node, requests, running, log):
+    """Load ``requests`` (LoadNode requests) into a container, each once,
+    when a request may get lost.
+
+    launch_ros's own LoadComposableNodes sends each request once and waits
+    for the answer for ever. That fails for a container that took the place
+    of one that crashed: launch still knows the dead container's services
+    (DDS forgets a killed process after 20 s), so they look ready, and a
+    request sent before the new container has been discovered goes to
+    nobody. Measured 2026-12-12: 0.35 s after the restart, one of two
+    requests was lost, and Nav2 stayed down with an empty container.
+
+    So ask first what is loaded: asking twice does no harm, and an answer
+    can only come from the container that is alive. Load what is missing,
+    and when no answer comes, ask again what is loaded instead of sending
+    the request again blindly (it may have arrived).
+
+    ``list_nodes()`` gives the names loaded, ``load_node(request)`` the
+    container's answer; both give None when no answer came in time.
+    ``running()`` turns False when this container is gone or launch stops.
+    """
+    for request in requests:
+        name = f"{request.node_namespace.rstrip('/')}/{request.node_name}"
+        while running():
+            loaded = list_nodes()
+            if loaded is None:
+                continue
+            if name in loaded:
+                break
+            answer = load_node(request)
+            if answer is None:
+                continue
+            if answer.success:
+                log.info(f"loaded '{answer.full_node_name}'")
+            else:
+                log.error(f"failed to load '{name}': {answer.error_message}")
+            break
+
+
+def container_services(node, container):
+    """``list_nodes`` and ``load_node`` of ``container`` (its full node name)
+    for load_components, called through launch's own ROS ``node``. Both take
+    ``running`` and give up when it turns False."""
+    lister = node.create_client(ListNodes, f'{container}/_container/list_nodes')
+    loader = node.create_client(LoadNode, f'{container}/_container/load_node')
+
+    def ask(client, request, timeout, running):
+        answered = threading.Event()
+        future = client.call_async(request)
+        future.add_done_callback(lambda _: answered.set())
+        end = time.monotonic() + timeout
+        while running() and time.monotonic() < end:
+            if answered.wait(0.1):
+                return future.result()
+        client.remove_pending_request(future)
+        return None
+
+    def list_nodes(running):
+        # Answered in milliseconds once the container is there; nothing else
+        # keeps it busy while it loads for us.
+        answer = ask(lister, ListNodes.Request(), 0.3, running)
+        return None if answer is None else answer.full_node_names
+
+    def load_node(request, running):
+        # A server loads in 0.2 to 1.5 s here.
+        return ask(loader, request, 20.0, running)
+
+    return list_nodes, load_node
+
+
+def nav2_servers(nav2_params):
+    """The Nav2 servers: controller_server in its own process (CONTROLLER),
+    the others and their lifecycle manager in one container, and the event
+    handlers that restart the two together.
+
+    Three processes with nav_helpers instead of eleven: measured idle on the
+    Orin, the separate servers were 520 MB and ~55 % of a core, the three
+    Python helpers 285 MB and ~50 % (a TF listener each).
+
+    Why together. After either process exits, Nav2 does not come back by
+    respawning that one (found 2026-12-12, restarting Nav2 by hand):
+     - launch_ros loads a container's components once, when the launch
+       starts. A respawned container is empty: no servers, no lifecycle
+       manager.
+     - A lifecycle manager brings its servers up from unconfigured. The one
+       in a new container meets a controller_server that is still active, and
+       the old one, after losing a respawned controller_server, takes every
+       server down to configure them all again. Neither works: NVIDIA's
+       nvblox costmap layer cannot be configured twice in one process
+       ("parameter 'nvblox_layer.enabled' has already been declared"), so the
+       costmap of the process that stayed up never configures again and its
+       server fails to activate.
+    So the components are loaded each time the container starts
+    (load_components), and when one of the two processes exits the other is
+    killed (SIGKILL: at shutdown the container outlives SIGINT by more than
+    5 s, and neither holds anything worth saving). Both respawn, and a fresh
+    manager configures fresh servers.
+    About 10 s without Nav2; the mux drops the "nav" velocity 0.5 s after the
+    last command, so a base under way stops.
+    """
     servers = [
         ComposableNode(package=plugin.split('::')[0].replace('behavior_server', 'nav2_behaviors'),
                        plugin=plugin, name=name, namespace=NS,
@@ -135,24 +272,91 @@ def nav2_nodes(context):
                      'bond_timeout': 4.0,
                      'attempt_respawn_reconnection': True}])
     pkg, exe, name, remaps = CONTROLLER
-    return [
-        Node(package=pkg, executable=exe, name=name, namespace=NS, output='screen',
-             emulate_tty=True, respawn=True, respawn_delay=2.0,
-             parameters=[nav2_params], remappings=TF_REMAPS + remaps),
-        # Isolated: each server keeps its own executor thread, as Nav2's own
-        # bringup composes them. A crash respawns the whole container and the
-        # lifecycle manager inside brings the servers back up.
-        ComposableNodeContainer(
-            name='nav2_container', namespace=NS, package='rclcpp_components',
-            executable='component_container_isolated', output='screen', emulate_tty=True,
-            respawn=True, respawn_delay=2.0, remappings=TF_REMAPS,
-            # The params file on the container process itself: the planner's
-            # global costmap is a node the planner creates inside, and it reads
-            # its parameters from the process arguments, not from the planner
-            # component's. Without this it ran on Nav2's defaults (an empty
-            # 5 m square: no map, no nvblox, no no-go zones; found 2026-12-07).
-            parameters=[nav2_params],
-            composable_node_descriptions=servers + [manager]),
+    controller = Node(
+        package=pkg, executable=exe, name=name, namespace=NS, output='screen',
+        emulate_tty=True, respawn=True, respawn_delay=2.0,
+        parameters=[nav2_params], remappings=TF_REMAPS + remaps)
+    # Isolated: each server keeps its own executor thread, as Nav2's own
+    # bringup composes them. No composable_node_descriptions here: those
+    # would be loaded on the first start only (see above).
+    container = ComposableNodeContainer(
+        name='nav2_container', namespace=NS, package='rclcpp_components',
+        executable='component_container_isolated', output='screen', emulate_tty=True,
+        respawn=True, respawn_delay=2.0, remappings=TF_REMAPS,
+        # The params file on the container process itself: the planner's
+        # global costmap is a node the planner creates inside, and it reads
+        # its parameters from the process arguments, not from the planner
+        # component's. Without this it ran on Nav2's defaults (an empty
+        # 5 m square: no map, no nvblox, no no-go zones; found 2026-12-07).
+        parameters=[nav2_params])
+
+    pair = Together()
+    processes = {'controller_server': controller, 'nav2_container': container}
+    log = get_logger('alfie_nav')
+    loading = {}
+
+    def load(context, run):
+        """Load the servers into the container that just started (its start
+        number ``run``), in a thread as launch_ros does."""
+        if not loading:
+            # Once: the requests take 0.3 s to build (the params file, 7 times).
+            list_nodes, load_node = container_services(get_ros_node(context),
+                                                       container.node_name)
+            loading.update(
+                list_nodes=list_nodes, load_node=load_node,
+                requests=[get_composable_node_load_request(description, context)
+                          for description in servers + [manager]])
+
+        def running():
+            return pair.is_run('nav2_container', run) and not context.is_shutdown
+
+        def work():
+            try:
+                load_components(lambda: loading['list_nodes'](running),
+                                lambda request: loading['load_node'](request, running),
+                                loading['requests'], running, log)
+            except Exception as error:      # launch's ROS node goes away at shutdown
+                if running():
+                    log.error(f'loading the Nav2 servers failed: {error!r}')
+
+        context.add_completion_future(context.asyncio_loop.run_in_executor(None, work))
+
+    def on_start(proc):
+        def handler(event, context):
+            run = pair.started(proc)
+            if proc == 'nav2_container':
+                load(context, run)
+        return handler
+
+    def on_exit(proc, other):
+        def handler(event, context):
+            if not pair.exited(proc, other, context.is_shutdown):
+                return None
+            return [LogInfo(msg=f'alfie_nav: {proc} exited; restarting {other} with it'),
+                    EmitEvent(event=SignalProcess(
+                        signal_number=signal.SIGKILL,
+                        process_matcher=matches_action(processes[other])))]
+        return handler
+
+    handlers = []
+    for proc, other in (('controller_server', 'nav2_container'),
+                        ('nav2_container', 'controller_server')):
+        handlers += [
+            RegisterEventHandler(OnProcessStart(target_action=processes[proc],
+                                                on_start=on_start(proc))),
+            RegisterEventHandler(OnProcessExit(target_action=processes[proc],
+                                               on_exit=on_exit(proc, other)))]
+    # The handlers first: they must be there when the processes start.
+    return handlers + [controller, container]
+
+
+def nav2_nodes(context):
+    """Nav2 (nav2_servers) and nav_helpers (guard, nav_head, view_frame)
+    beside it, unless use_nav2:=false."""
+    if not nav2_on(context):
+        return []
+    nav2_params = os.path.join(get_package_share_directory('alfie_nav'), 'config', 'nav2.yaml')
+    return nav2_servers(nav2_params) + [
         # No-go zones, drop-offs and the velocity gate to the mux (guard); the
         # head along the path while a goal runs (nav_head, mux source "nav");
         # the frame RTAB-Map tracks (view_frame). One shared TF buffer.

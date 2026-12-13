@@ -41,9 +41,21 @@ container, MPPI segfaults while it creates its critics, so it runs alone.
 `guard`, `nav_head` and `view_frame` share one Python process (`nav_helpers`)
 with one TF buffer; with `use_nav2:=false` only `view_frame` runs. Measured
 idle on the Orin, that's 0.81 GB and ~1 core over 5 processes, down from
-1.24 GB and ~1.35 cores over 13. Respawn now works per process: a crash in the
-container restarts all the servers inside it, and its lifecycle manager brings
-them back up.
+1.24 GB and ~1.35 cores over 13.
+
+**A Nav2 crash.** `controller_server` and `nav2_container` restart together:
+when either exits (crash, out of memory, killed by hand), the launch kills the
+other, both respawn, the servers are loaded into the new container and its
+lifecycle manager brings everything up. Nav2 is back in about 10 s (8.5 to
+12.5 s over eight kills of either or both, 2026-12-12); the base stops
+meanwhile, because the mux drops the `nav` velocity 0.5 s after the last
+command. A goal that was running is lost: send it again. Restarting only the
+process that died does not work, and neither does resetting Nav2 through its
+lifecycle manager: NVIDIA's nvblox costmap layer cannot be configured twice in
+one process, so the server that stayed up never activates again
+(`nav2_servers` in `launch/nav.launch.py`). To restart Nav2 by hand, kill
+either process, or `alfie restart nav` (that also restarts RTAB-Map, which
+needs ~40 s to load the map).
 - **`fresh:=true`** deletes the map first.
 
 ## Building a map
