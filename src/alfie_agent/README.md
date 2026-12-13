@@ -190,6 +190,16 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 - **No trailing questions.** The spoken rules tell the model to answer and
   stop, and to ask only when it needs the answer. 64% of logged replies ended
   with a question, which kept the long window open most of the time.
+- **Quiet during a GR00T run** (`quiet_during_groot`, default on). The policy
+  gets the GPU; only the hard-wired motion stop ("stop", "Alfie, stop",
+  "halt", "freeze", "let go": CPU ASR, no wake word, no LLM) gets through.
+  Anything else heard is logged (`GR00T run: not answering ...`) and dropped,
+  a wake word opens no conversation (its warm-up is an LLM prefill),
+  announcements and the sign-off wait for the run to end, and so does memory
+  compaction. A reply already running when the run starts (usually the one
+  that started it) ends normally. Depth pauses as well
+  (`alfie_depth` `pause_during_groot`); senses, face and pet recognition were
+  already paused.
 - **Ending a conversation.** See [below](#ending-a-conversation).
 - **Latency.** Each turn logs one line, e.g.
   `[latency] eos->audio 1.30s | speech_end -> asr_done +451ms -> turn_start +1ms -> first_delta +479ms -> first_clause +303ms -> first_audio +56ms -> done +550ms | asr 120ms/1.5s (complete, p=0.50)`.

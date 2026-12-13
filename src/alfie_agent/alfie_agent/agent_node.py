@@ -232,6 +232,15 @@ class AgentNode(Node):
             self.declare_parameter('faithful_history', False).value)
         self.warm_episode = bool(
             self.declare_parameter('warm_episode', False).value)
+        # quiet_during_groot: while a GR00T policy runs it has the GPU. The
+        # hard-wired motion stop still works (CPU ASR, no LLM); nothing else
+        # reaches the LLM or TTS: transcripts and wakes are logged, not
+        # answered; announcements and the sign-off wait for the run to end;
+        # memory compaction and the episode warm-up wait too. A reply already
+        # running when the run starts (usually the one that started it) ends
+        # normally.
+        self.quiet_during_groot = bool(
+            self.declare_parameter('quiet_during_groot', True).value)
         # pin_prefix_only (2026-12-12; needs mlc-llm's
         #   debug_config.system_prompt_prefix_only): pin and warm with the system
         #   prompt alone, cached up to the end of its text, instead of
@@ -539,8 +548,17 @@ class AgentNode(Node):
 
     def on_wake(self, msg):
         phrase = (msg.data or '').strip().lower()
+        if self._groot_quiet():
+            # No conversation (its warm-up is an LLM prefill); a stop word
+            # still stops the run without one (on_asrresult step 0).
+            self.get_logger().info(f"GR00T run: wake '{phrase}' not opening a conversation")
+            return
         # wakeword_node has already flashed the ring and blinked the eyes.
         self._open_conversation(f"wake '{phrase}'", signal=False)
+
+    def _groot_quiet(self):
+        """Return True while a GR00T run has the GPU: no LLM, no TTS (quiet_during_groot)."""
+        return self.quiet_during_groot and self.body.groot_active()
 
     def _signal_listening(self, why):
         """Show that Alfie is listening now, as the wake word does: the ring
@@ -580,7 +598,7 @@ class AgentNode(Node):
                 self._episode_turns = []
                 self._episode_model_groups = []
                 self._episode_system_prompt = episode_prompt
-            if self.warm_episode:
+            if self.warm_episode and not self._groot_quiet():
                 threading.Thread(target=self._warm_episode_prefix,
                                  args=(episode_prompt,), daemon=True).start()
             self._lost = 0
@@ -708,6 +726,12 @@ class AgentNode(Node):
         if text and self.body.wants_reply() and not self._is_echo(text, now):
             self.get_logger().info(f'Errand answer: {text!r}')
             self.body.give_reply(text)
+            return
+
+        # 0c. A GR00T run has the GPU: only the stop above gets through. Not
+        #     answered, not queued: by the time the run ends it is stale.
+        if text and self._groot_quiet():
+            self.get_logger().info(f'GR00T run: not answering {text!r}')
             return
 
         # 1. A paused reply is waiting on exactly this decision.
@@ -939,13 +963,15 @@ class AgentNode(Node):
             self._maybe_greet(now)
         if getattr(self, 'senses', None) is not None:
             self.senses.tick()
+        # A GR00T run holds what is said unprompted until it ends.
+        quiet = self._groot_quiet()
         # The sign-off after a closer; the window stays shut behind it.
         if self._signoff is not None and now >= self._signoff[1] and not (
-                self._turn_running or self._speaking or self._paused):
+                quiet or self._turn_running or self._speaking or self._paused):
             line, self._signoff = self._signoff[0], None
             self._speak_announcement(line, listen=False)
         # Announcements (timers, task timeouts) wait for Alfie to be idle.
-        if self._announcements and not (self._turn_running or self._speaking
+        if self._announcements and not (quiet or self._turn_running or self._speaking
                                         or self._paused):
             self._speak_announcement(self._announcements.pop(0))
         # Fillers: cover silence, never an answer.
@@ -1735,6 +1761,8 @@ class AgentNode(Node):
         """
         self.convlog.maybe_purge()
         now = time.monotonic()
+        if self._groot_quiet():
+            return                          # summarizing is an LLM call: after the run
         with self._lock:
             if self._window_open(now):
                 return                      # window still open / turn running

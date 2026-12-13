@@ -82,6 +82,11 @@ class StereoDecodeNode(Node):
         # groot_busy.py); 0 = rate_hz throughout. Keep it above 1/45 Hz: the
         # depth supervisor restarts a pipeline that is silent for 45 s.
         self.declare_parameter('groot_rate_hz', 0.0)
+        # Publish nothing at all while a GR00T run is in progress, so the
+        # policy has the GPU (depth and nvblox only work on what this sends).
+        # Overrides groot_rate_hz. The supervisor knows GR00T runs too and
+        # does not take the silence for a stall (supervise.py).
+        self.declare_parameter('pause_during_groot', True)
         self.declare_parameter('groot_client', '/alfie/groot_client')
 
         gp = lambda n: self.get_parameter(n).value  # noqa: E731
@@ -96,6 +101,7 @@ class StereoDecodeNode(Node):
                                  if groot_rate > 0 else self._period_ns)
         self._groot = GrootBusy()
         self._was_busy = False
+        self._groot_pause = gp('pause_during_groot')
         self._allow_uncalibrated = gp('allow_uncalibrated')
         self._hfov = gp('uncalibrated_hfov_deg')
         self._baseline = gp('uncalibrated_baseline_m')
@@ -130,7 +136,7 @@ class StereoDecodeNode(Node):
                                  self._on_left, qos_profile_sensor_data)
         self.create_subscription(CompressedImage, gp('right_topic'),
                                  self._on_right, qos_profile_sensor_data)
-        if groot_rate > 0:
+        if groot_rate > 0 or self._groot_pause:
             ctl = QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE)
             client = gp('groot_client')
             self.create_subscription(
@@ -141,7 +147,8 @@ class StereoDecodeNode(Node):
                 lambda m: self._groot.on_status(m.data, self._now_s()), ctl)
         self.get_logger().info(
             f'stereo_decode up at {gp("rate_hz")} Hz'
-            + (f', {groot_rate} Hz during GR00T runs' if groot_rate > 0 else ''))
+            + (', paused during GR00T runs' if self._groot_pause
+               else f', {groot_rate} Hz during GR00T runs' if groot_rate > 0 else ''))
 
     def _load(self, path, frame_id, side):
         if not path or not os.path.isfile(path):
@@ -174,8 +181,12 @@ class StereoDecodeNode(Node):
         busy = self._groot.busy(self._now_s())
         if busy != self._was_busy:
             self._was_busy = busy
-            self.get_logger().info('GR00T run started: depth slowed down' if busy
-                                   else 'GR00T run over: depth back to full rate')
+            self.get_logger().info(
+                ('GR00T run started: depth paused' if self._groot_pause
+                 else 'GR00T run started: depth slowed down') if busy
+                else 'GR00T run over: depth back to full rate')
+        if busy and self._groot_pause:
+            return
         if t_left - self._last_pub_ns < (self._groot_period_ns if busy else self._period_ns):
             return
         self._last_pub_ns = t_left

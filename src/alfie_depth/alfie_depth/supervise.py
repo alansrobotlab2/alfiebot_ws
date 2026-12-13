@@ -15,13 +15,17 @@ after a container crash the new container loaded 3 of its 21 nodes, its
 load_node replies to the launch were lost ("failed to send response ...
 (timeout)"), and the launch waited for them for good: no depth for 3 hours
 with every process alive. Camera frames must be arriving for it to count, so
-a camera outage (USB reset, bringup restarting) restarts nothing.
+a camera outage (USB reset, bringup restarting) restarts nothing. Neither does
+a GR00T run: stereo_decode publishes nothing while one is in progress (the
+policy gets the GPU), and the stall clock starts again when the run ends.
 """
 import signal
 import subprocess
 import sys
 import threading
 import time
+
+from alfie_depth.groot_busy import GrootBusy
 
 RESTART_S = 5.0
 QUICK_S = 60.0          # a run shorter than this counts as failing to start
@@ -39,6 +43,7 @@ MAX_GRACE_S = 900.0     # stalled starts in a row double the grace up to this
 STOP_WAIT_S = 30.0      # after SIGINT, before SIGTERM / SIGKILL
 
 DEPTH_TOPIC = '/alfie/depth/depth'
+GROOT_CLIENT = '/alfie/groot_client'
 CAMERA_TOPIC = '/alfie/stereo_camera/left_{stream}/image_raw/compressed'
 
 
@@ -49,7 +54,9 @@ class Watch:
     arrived without a gap for ``stall_s``, and no depth came in that time.
     Each stalled start in a row doubles the grace (a pipeline that cannot
     work, say a missing engine, is not restarted every two minutes for
-    good); a depth message puts it back."""
+    good); a depth message puts it back. While a GR00T run is in progress
+    (``groot_activate`` / ``groot_status``) depth is paused on purpose: never
+    stalled, and the ``stall_s`` wait starts over when the run ends."""
 
     def __init__(self, grace_s=GRACE_S, stall_s=STALL_S, input_gap_s=INPUT_GAP_S,
                  max_grace_s=MAX_GRACE_S):
@@ -58,6 +65,18 @@ class Watch:
         self.grace_s = grace_s
         self._lock = threading.Lock()
         self.started = self.input_since = self.last_input = self.last_output = None
+        self._groot = GrootBusy()
+        self._groot_over = None    # when the last GR00T run was seen to end
+
+    def groot_activate(self, value, now):
+        """groot_client/activate (Bool)."""
+        with self._lock:
+            self._groot.on_activate(value, now)
+
+    def groot_status(self, text, now):
+        """groot_client/status (JSON String)."""
+        with self._lock:
+            self._groot.on_status(text, now)
 
     def start(self, now):
         """A launch was started."""
@@ -83,11 +102,15 @@ class Watch:
         with self._lock:
             if self.started is None or now - self.started < self.grace_s:
                 return None
+            if self._groot.busy(now):
+                self._groot_over = now                   # paused on purpose
+                return None
             if self.last_input is None or now - self.last_input > self.input_gap_s:
                 return None                              # no camera: not the pipeline's fault
             if now - self.input_since < self.stall_s:
                 return None
-            since = max(self.last_output or self.started, self.started)
+            since = max(self.last_output or self.started, self.started,
+                        self._groot_over or self.started)
             if now - since < self.stall_s:
                 return None
             seen = 'no depth yet' if self.last_output is None \
@@ -118,7 +141,9 @@ def listen(watch, stream):
         from rclpy.executors import SingleThreadedExecutor
         from rclpy.qos import qos_profile_sensor_data
         from rclpy.signals import SignalHandlerOptions
+        from rclpy.qos import QoSProfile, ReliabilityPolicy
         from sensor_msgs.msg import CompressedImage, Image
+        from std_msgs.msg import Bool, String
         context = rclpy.Context()
         rclpy.init(context=context, signal_handler_options=SignalHandlerOptions.NO)
         node = rclpy.create_node('depth_supervisor', namespace='/alfie/depth', context=context)
@@ -132,6 +157,11 @@ def listen(watch, stream):
         node.create_subscription(CompressedImage, CAMERA_TOPIC.format(stream=stream),
                                  lambda m: watch.camera(time.monotonic()),
                                  qos_profile_sensor_data, raw=True)
+        ctl = QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE)
+        node.create_subscription(Bool, f'{GROOT_CLIENT}/activate',
+                                 lambda m: watch.groot_activate(m.data, time.monotonic()), ctl)
+        node.create_subscription(String, f'{GROOT_CLIENT}/status',
+                                 lambda m: watch.groot_status(m.data, time.monotonic()), ctl)
         executor = SingleThreadedExecutor(context=context)
         executor.add_node(node)
     except Exception as e:                               # noqa: BLE001
