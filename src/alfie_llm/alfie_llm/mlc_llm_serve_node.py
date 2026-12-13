@@ -80,7 +80,14 @@ class MLCLLMServeNode(Node):
         #                       prefill the small growing history delta: ~0.3-0.5s
         #                       through several turns — fine for short voice chats.)
         # `max_history_size` sizes the rnn_state history ring (bounds the fork
-        # pop_n). 16 covers the chat-template tail with margin; 8 also works.
+        # pop_n: a ring of N allows N-1 tokens of rollback) and costs GPU memory,
+        # ~61 MB per step for each of the 3 sequence slots: 2.9 GB at 16.
+        # 16 is REQUIRED while the agent pins with [system, 'hi']: a first turn
+        # rolls 13 tokens back out of the pin (Qwen4 template), so under 14 it
+        # silently prefills the whole system prompt cold. 8 does NOT work with
+        # that pin. With the agent's `pin_prefix_only` on, nothing is rolled back
+        # and 4 is enough (measured 2026-12-08: 2.4 GB less memory, ~16 ms less
+        # time to first token). Change the two together, agent first.
         # Do NOT set recycling_seqs=-1 ("infinite"): KV sizes max_num_sequence+N
         # slots, so -1 -> 0 slots and the engine reload deadlocks (never binds).
         self.max_history_size = int(

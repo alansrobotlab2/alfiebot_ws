@@ -232,6 +232,19 @@ class AgentNode(Node):
             self.declare_parameter('faithful_history', False).value)
         self.warm_episode = bool(
             self.declare_parameter('warm_episode', False).value)
+        # pin_prefix_only (2026-12-12; needs mlc-llm's
+        #   debug_config.system_prompt_prefix_only): pin and warm with the system
+        #   prompt alone, cached up to the end of its text, instead of
+        #   [system, 'hi']. Today's dummy 'hi' turn has to be rolled back out of the
+        #   model's recurrent state on every first turn (13 tokens), and that
+        #   rollback is what forces the server's max_history_size to 16. With this
+        #   on nothing is rolled back, so the server can run max_history_size=4:
+        #   2.4 GB less GPU memory and ~16 ms less time to first token (measured
+        #   2026-12-08). Turn this on BEFORE lowering max_history_size: with the
+        #   'hi' pin and a ring under 14 the first turn of every conversation
+        #   silently prefills the whole system prompt cold. Default off.
+        self.pin_prefix_only = bool(
+            self.declare_parameter('pin_prefix_only', False).value)
         self.recent_window_min = int(
             self.declare_parameter('recent_window_min', 30).value)
         self.recent_max_items = int(
@@ -1767,6 +1780,23 @@ class AgentNode(Node):
         # BASE prompt is stable and still resident, so the next wake's first turn
         # forks from it regardless. (The pin outlives summarize's transient sequence.)
 
+    def _cache_system_prompt(self, system_prompt, *, pinned, is_current):
+        """Put a system prompt into the server's prefix cache (one max_tokens=1 request).
+
+        Default: ``[system_prompt, 'hi']``. With ``pin_prefix_only`` the request is
+        the system prompt alone and asks the server to stop at the end of its text
+        (``debug_config.system_prompt_prefix_only``), so later turns continue the
+        cached sequence instead of rolling the 'hi' turn back out of it.
+        """
+        messages = [{"role": "system", "content": system_prompt}]
+        debug_config = {"pinned_system_prompt": True} if pinned else {}
+        if self.pin_prefix_only:
+            debug_config["system_prompt_prefix_only"] = True
+        else:
+            messages.append({"role": "user", "content": "hi"})
+        self.llm.stream_completion(messages, is_current=is_current, max_tokens=1,
+                                   debug_config=debug_config or None)
+
     def _warm_episode_prefix(self, episode_prompt):
         """Prefill the episode prompt at wake, before the user finishes speaking.
 
@@ -1779,10 +1809,8 @@ class AgentNode(Node):
         if episode_prompt == self.system_prompt or self._generating:
             return
         try:
-            self.llm.stream_completion(
-                [{"role": "system", "content": episode_prompt},
-                 {"role": "user", "content": "hi"}],
-                is_current=lambda: True, max_tokens=1)
+            self._cache_system_prompt(episode_prompt, pinned=False,
+                                      is_current=lambda: True)
         except Exception as e:
             self.get_logger().warn(f'episode warm-up failed: {e}')
 
@@ -1807,13 +1835,8 @@ class AgentNode(Node):
         if self._generating:
             return
         try:
-            self.llm.stream_completion(
-                [{"role": "system", "content": self.system_prompt},
-                 {"role": "user", "content": "hi"}],
-                is_current=lambda: not self._generating,
-                max_tokens=1,
-                debug_config={"pinned_system_prompt": True},
-            )
+            self._cache_system_prompt(self.system_prompt, pinned=True,
+                                      is_current=lambda: not self._generating)
             self.get_logger().info('Base system prompt pinned (resident fork parent).')
         except Exception as e:
             self.get_logger().warn(f'prefix pin failed: {e}')

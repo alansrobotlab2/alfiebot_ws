@@ -49,8 +49,13 @@ def generate_launch_description():
             # Prefix-cache settings: a turn continues the previous turn's cached
             # sequence (by fork, so a barge-in does not destroy it). Pairs with
             # the agent's faithful_history / warm_episode; set all four together.
+            # max_history_size 4 (default 16) saves 2.4 GB of GPU memory and is
+            # ONLY valid with the agent's pin_prefix_only below: with the old
+            # [system, 'hi'] pin, anything under 14 silently sends the first
+            # turn of every conversation cold. Change the two together.
             parameters=[{'prefix_cache_recycling_seqs': 1,
-                         'fork_recycled': True}],
+                         'fork_recycled': True,
+                         'max_history_size': 4}],
             # GPU share while other models are busy (alfie_bringup/gpu_priority.py).
             # The node starts the server as a child, which inherits this.
             additional_env=gpu_priority_env('llm'),
@@ -74,7 +79,9 @@ def generate_launch_description():
             # Whose facts a first-person question ("what's my...") loads.
             parameters=[{'primary_user': 'Alan',
                          'faithful_history': True,
-                         'warm_episode': True}],
+                         'warm_episode': True,
+                         # Pairs with the LLM's max_history_size above.
+                         'pin_prefix_only': True}],
             output='screen',
             emulate_tty=True,
             sigterm_timeout='5',  # Wait 5 seconds for graceful shutdown
