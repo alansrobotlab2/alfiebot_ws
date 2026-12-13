@@ -6,11 +6,15 @@
 # key below into the matching --flag, so this file is the single source of
 # truth for how the server is started. Launch args override a key for one run.
 #
-# Current deployment (2026-11-15): checkpoint-v4-40000 + its INT8 RTC
-# full-pipeline engines, fused 8-step action head (129 ms per inference
-# offline -> client latency_skip 3), native N1.7 RTC. Engines verified against
-# PyTorch offline (final-action cosine 0.99995); not yet run on the robot.
-# Previous deployment (robot trials in ~/gr00t_ab/2026-11-13): checkpoint-26000
+# Current deployment (2026-12-12): checkpoint-v4-40000 + its INT8 RTC
+# full-pipeline engines, per-step action-head engines at 8 denoising steps
+# (158 ms per inference offline -> client latency_skip 3, 200 ms), native
+# N1.7 RTC. Per-step instead of the fused 8-step head for GPU memory: see
+# fused_action_head below.
+# 2026-11-15 to 2026-12-12: the same build with its fused 8-step head (129 ms
+# per inference offline; verified against PyTorch offline, final-action cosine
+# 0.99995; not yet run on the robot when that was written).
+# Before that (robot trials in ~/gr00t_ab/2026-11-13): checkpoint-26000
 # with gr00t_trt_deployment/alfie_v2_26k_int8_rtc/engines.
 
 groot_server:
@@ -27,7 +31,8 @@ groot_server:
   device: "cuda:0"
 
   # TensorRT full-pipeline engines built for THIS checkpoint (ViT + LLM +
-  # fused action head). Empty = PyTorch (~390 ms, too slow for the client).
+  # action head, as per-step engines and as a fused 8-step engine). Empty =
+  # PyTorch (~390 ms, too slow for the client).
   # alfie_v4_40k_int8_rtc has ONLY the fused 8-step head (no fused 4-step); for a
   # fused 4-step run, override checkpoint and trt_engine_dir back to the 26k
   # pair (alfie_v2_26k_int8_rtc has fused 4- and 8-step heads).
@@ -35,12 +40,18 @@ groot_server:
 
   # Flow-matching denoising steps (0 = checkpoint default, 4). 8 keeps the
   # head scan and full-rate base turns that 4 averages away (2026-11-12).
-  # Keep 8 with the 40k engines: it is the only fused head in that build.
+  # With the per-step engines the step count is not tied to a fused engine
+  # (the 40k build has a fused head for 8 steps only).
   denoising_steps: 8
-  # The fused 8-step engine holds one copy of the DiT per step: 6.9 GB on the
-  # GPU against ~2.1 GB for the per-step engines, for ~25 ms less RTT (131 vs
-  # ~155 ms; both inside latency_skip 3). false = per-step engines.
-  fused_action_head: true
+  # false = per-step action-head engines. true = the fused 8-step engine, which
+  # holds a copy of the DiT weights for every step. Measured 2026-12-12 on this
+  # build (8 steps, RTC, 12 held-out episodes, stack down, same harness): the
+  # server holds 4.1 GiB of GPU memory per-step against 8.5 GiB fused (about
+  # 4.3 GiB saved), at 158 vs 140 ms per inference offline. On the robot the
+  # round trip was 155 vs 131 ms (~/gr00t_ab/2026-11-12 and -13), both inside
+  # latency_skip 3. Smoothness is the same as fused and PyTorch (head reversals
+  # per 100 steps 3.9 / 3.6 / 3.8, base sign flips 0.45 / 0.45 / 0.50).
+  fused_action_head: false
 
   # Run the VLM image preprocessing on the GPU (~10 ms less CPU per request).
   gpu_image_preprocessing: true
