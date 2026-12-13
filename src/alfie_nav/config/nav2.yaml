@@ -8,9 +8,12 @@
 # (/alfie/nav/map). Velocity goes out on /alfie/cmd/base/nav (command mux
 # source "nav", priority 40: VR, joystick and GR00T all override it).
 #
-# Alfie only sees where his head points (one forward stereo pair, ~100 deg,
-# trusted to 3 m), so he is kept slow and prefers to drive forward rather than
-# strafe or reverse into space he has not looked at.
+# Alfie only sees where his head points (one forward stereo pair, 108 deg,
+# trusted to 3 m), and nvblox forgets what he saw about 40 s later, so to the
+# controller everything beside and behind him is soon free space. He therefore
+# drives like a differential base: turn in place to face the path, look, then
+# drive forward. No strafing, and reversing only in the backup recovery, after
+# the head has looked behind (alfie_nav nav_head + guard, lookahead.py).
 
 /alfie/nav/bt_navigator:
   ros__parameters:
@@ -53,7 +56,26 @@
       xy_goal_tolerance: 0.15
       yaw_goal_tolerance: 0.2
     FollowPath:
-      plugin: "nav2_mppi_controller::MPPIController"
+      # Turn first: whenever the path 0.5 m ahead lies more than
+      # angular_dist_threshold off his heading (a new goal, a replanned path, a
+      # sharp corner), the shim turns him in place until it is within
+      # angular_disengage_threshold, and only then hands over to MPPI. At the
+      # goal it turns him in place to the goal's heading. Until 2026-12-12 MPPI
+      # ran alone with the Omni model: it strafed and backed up to 0.10 m/s
+      # into space the camera was not pointed at.
+      plugin: "nav2_rotation_shim_controller::RotationShimController"
+      primary_controller: "nav2_mppi_controller::MPPIController"
+      angular_dist_threshold: 0.4
+      angular_disengage_threshold: 0.15
+      forward_sampling_distance: 0.5
+      # Under depth_filter's 1 rad/s motion gate, so nvblox keeps getting
+      # frames while he turns.
+      rotate_to_heading_angular_vel: 0.6
+      max_angular_accel: 2.0
+      simulate_ahead_time: 1.0
+      rotate_to_goal_heading: true
+      rotate_to_heading_once: false
+      # --- MPPI (the shim's primary controller reads the same namespace) ---
       time_steps: 56
       model_dt: 0.05
       batch_size: 1000          # half the default: shares the CPU with the LLM/GR00T stack
@@ -66,15 +88,15 @@
       vy_std: 0.1
       wz_std: 0.4
       vx_max: 0.25
-      vx_min: -0.10
-      vy_max: 0.10
+      vx_min: 0.0               # never backwards: he cannot see there
+      vy_max: 0.0               # never sideways (DiffDrive does not sample vy)
       wz_max: 0.8
       iteration_count: 1
       prune_distance: 1.5
       transform_tolerance: 0.3  # depth/TF arrive ~0.1-0.2 s late
       temperature: 0.3
       gamma: 0.015
-      motion_model: "Omni"
+      motion_model: "DiffDrive"  # the mecanum base could strafe; the camera could not follow
       visualize: false
       regenerate_noises: true
       TrajectoryVisualizer:
@@ -85,7 +107,7 @@
       critics: [
         "ConstraintCritic", "CostCritic", "GoalCritic",
         "GoalAngleCritic", "PathAlignCritic", "PathFollowCritic",
-        "PathAngleCritic", "PreferForwardCritic", "TwirlingCritic"]
+        "PathAngleCritic"]   # no PreferForward / Twirling: nothing left for them to weigh
       ConstraintCritic:
         enabled: true
         cost_power: 1
@@ -100,15 +122,6 @@
         cost_power: 1
         cost_weight: 3.0
         threshold_to_consider: 0.5
-      PreferForwardCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 5.0
-        threshold_to_consider: 0.5
-      TwirlingCritic:
-        enabled: true
-        twirling_cost_power: 1
-        twirling_cost_weight: 10.0
       CostCritic:
         enabled: true
         cost_power: 1
@@ -319,8 +332,11 @@
     stamp_smoothed_velocity_with_smoothing_time: False
     scale_velocities: False
     feedback: "OPEN_LOOP"
-    max_velocity: [0.25, 0.10, 0.8]
-    min_velocity: [-0.10, -0.10, -0.8]
+    # Reverse is left open for the behavior server's backup recovery only (the
+    # controller never asks for it); the guard holds it until the head has
+    # looked behind.
+    max_velocity: [0.25, 0.0, 0.8]
+    min_velocity: [-0.10, 0.0, -0.8]
     max_accel: [1.0, 1.0, 2.0]
     max_decel: [-1.0, -1.0, -2.0]
     odom_topic: /alfie/odom

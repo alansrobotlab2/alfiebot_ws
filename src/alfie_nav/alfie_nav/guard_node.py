@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-guard: keeps Nav2 out of no-go zones and away from drop-offs.
+guard: keeps Nav2 out of no-go zones, away from drop-offs, and from driving
+where Alfie has not looked.
 
   * Keepout — publishes the no-go zones of the map (keepout.py,
     ``~/alfie_maps/<map>.keepout.json``) as a mask for Nav2's KeepoutFilter
@@ -12,12 +13,23 @@ guard: keeps Nav2 out of no-go zones and away from drop-offs.
   * Drop-offs — looks for floor that falls away in the depth image (drops.py)
     and publishes those cells on ``drops`` (PointCloud2, an obstacle source of
     both costmaps).
+  * Look before driving (lookahead.py) — every depth frame is kept for a few
+    seconds as where the camera looked and what stood there. A translation
+    passes only along a direction the camera has just looked at, floor
+    included, and slows, then stops, in front of anything the live depth
+    shows in the way. ``path_check`` (std_msgs/String) says which.
   * Velocity gate — sits between Nav2's velocity smoother
     (``cmd_vel_smoothed``) and the command mux (``/alfie/cmd/base/nav``):
     translation toward a drop seen in the last ``drop_memory_s`` within 0.8 m
-    is zeroed, turning in place still passes. If this node dies, Nav2 cannot
-    drive: it fails safe.
+    is zeroed, and so is one the look-ahead does not clear; turning in place
+    always passes. If this node dies, Nav2 cannot drive: it fails safe.
+  * Localization log — when RTAB-Map's map -> odom correction moves Alfie on
+    the map by more than a step (a relocalization after he was carried, or a
+    wrong match), one line says how far and where to, so the journal has the
+    time it happened.
 """
+from collections import deque
+import math
 import threading
 import time
 
@@ -33,12 +45,41 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profi
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image, PointCloud2
 from sensor_msgs_py import point_cloud2
-from std_msgs.msg import Header
+from std_msgs.msg import Bool, Header, String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from alfie_nav import drops as dr
 from alfie_nav import keepout as ko
+from alfie_nav import lookahead as la
+
+YIELD_S = 1.0       # as nav_head: a head_yield lends the head this long
+
+
+MAP_SHIFT_M, MAP_SHIFT_RAD = 0.3, 0.2    # a relocalization, not a loop closure's nudge
+
+
+def _pose2d(tf):
+    t, q = tf.transform.translation, tf.transform.rotation
+    return t.x, t.y, math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+
+
+def on_map(fix, odom_pose):
+    """Where a robot at ``odom_pose`` (x, y, yaw in odom) is on the map under
+    the map -> odom correction ``fix`` (x, y, yaw)."""
+    fx, fy, fa = fix
+    x, y, a = odom_pose
+    return (fx + x * math.cos(fa) - y * math.sin(fa),
+            fy + x * math.sin(fa) + y * math.cos(fa),
+            math.remainder(fa + a, 2 * math.pi))
+
+
+def map_shift(old, new, odom_pose):
+    """How far (m, rad) a change of the map -> odom correction moves a robot
+    standing at ``odom_pose``. A turn of the correction far from odom's origin
+    moves him a long way, so the corrections are compared where he is."""
+    a, b = on_map(old, odom_pose), on_map(new, odom_pose)
+    return math.hypot(b[0] - a[0], b[1] - a[1]), abs(math.remainder(b[2] - a[2], 2 * math.pi))
 
 
 def _tf_matrix(tf):
@@ -56,7 +97,11 @@ class Guard(Node):
         self.drops_on = bool(p('drops_enabled', True).value)
         self.stride = int(p('depth_stride', 4).value)
         self.memory_s = float(p('drop_memory_s', 10.0).value)
-        rate = float(p('drop_rate_hz', 5.0).value)
+        # The depth arrives at ~7.5 Hz; the timer takes the latest frame, so
+        # at 10 Hz every frame is looked at.
+        rate = float(p('drop_rate_hz', 10.0).value)
+        self.look_on = bool(p('look_enabled', True).value)
+        self.look_stride = int(p('look_stride', 2).value)
 
         # nav_helpers passes one TF buffer for all three nodes: in Python each
         # listener costs ~10 % of a core deserializing /alfie/tf.
@@ -95,7 +140,7 @@ class Guard(Node):
         self.tracker = dr.DropTracker(memory_s=self.memory_s)
         self.blocked = False
         self.drop_pub = self.create_publisher(PointCloud2, 'drops', 10)
-        if self.drops_on:
+        if self.drops_on or self.look_on:
             self.create_subscription(CameraInfo, '/alfie/depth/left/camera_info_resize',
                                      self._on_info, qos_profile_sensor_data)
             # Reliable: best-effort loses most 2.2 MB depth frames between processes.
@@ -103,13 +148,26 @@ class Guard(Node):
                                      QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))
             self.create_timer(1.0 / rate, self._process)
 
+        # --- look before driving ---
+        self.frames = deque(maxlen=32)   # la.Frame, DOWN_FRESH_S of them at 7.5 Hz is 19
+        self.yield_until = 0.0
+        self.held = None                 # why the look-ahead holds the base back, if it does
+        self.check_pub = self.create_publisher(String, 'path_check', 10)
+        self.check_sent = (None, 0.0)
+        self.create_subscription(Bool, 'head_yield', self._on_yield, 10)
+
         # --- velocity gate ---
         cmd_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.cmd_pub = self.create_publisher(Twist, '/alfie/cmd/base/nav', cmd_qos)
         self.create_subscription(Twist, 'cmd_vel_smoothed', self._on_cmd, 10)
+        # --- localization log ---
+        self.map_fix = None
+        self.create_timer(1.0, self._check_map_fix)
+
         self.get_logger().info(
             f'guard: {len(self.zones.zones())} no-go zone(s) on map {self.map_name!r}; '
-            f'drop-off guard {"on" if self.drops_on else "off"}')
+            f'drop-off guard {"on" if self.drops_on else "off"}, '
+            f'look before driving {"on" if self.look_on else "off"}')
 
     # --- keepout ------------------------------------------------------------------------
 
@@ -183,13 +241,17 @@ class Guard(Node):
         except TransformException:
             return
         img = np.frombuffer(msg.data, np.float32).reshape(msg.height, msg.width)
-        pts = dr.depth_points(img, self.k, self.stride)
         r, t = _tf_matrix(to_base)
-        cells = dr.find_drops(pts @ r.T + t)
+        ro, to = _tf_matrix(to_odom)
         now = time.monotonic()
+        if self.look_on:
+            self._look(img, msg.header.frame_id, stamp, r, t, ro, to, now)
+        if not self.drops_on:
+            return
+        pts = dr.depth_points(img, self.k, self.stride)
+        cells = dr.find_drops(pts @ r.T + t)
         with self._lock:
             if len(cells):
-                ro, to = _tf_matrix(to_odom)
                 self.tracker.add((np.c_[cells, np.zeros(len(cells))] @ ro.T + to)[:, :2], now)
             confirmed = self.tracker.confirmed(now)
         if len(confirmed):
@@ -212,6 +274,93 @@ class Guard(Node):
         r, t = _tf_matrix(tf)
         return (np.c_[xy, np.zeros(len(xy))] @ r.T + t)[:, :2]
 
+    # --- localization log ---------------------------------------------------------------
+
+    def _check_map_fix(self):
+        try:
+            fix = _pose2d(self.buffer.lookup_transform('map', self.odom, Time()))
+            odom_pose = _pose2d(self.buffer.lookup_transform(self.odom, self.base, Time()))
+        except TransformException:
+            return
+        old, self.map_fix = self.map_fix, fix
+        x, y, yaw = on_map(fix, odom_pose)
+        where = f'({x:.2f}, {y:.2f}, {math.degrees(yaw):.0f} deg)'
+        if old is None:
+            self.get_logger().info(f'localization: on the map at {where}')
+            return
+        dist, turn = map_shift(old, fix, odom_pose)
+        if dist > MAP_SHIFT_M or turn > MAP_SHIFT_RAD:
+            self.get_logger().warn(
+                f'localization: RTAB-Map moved Alfie {dist:.2f} m, {math.degrees(turn):.0f} deg '
+                f'on the map, to {where}')
+
+    # --- look before driving ------------------------------------------------------------
+
+    def _on_yield(self, msg):
+        if msg.data:
+            self.yield_until = time.monotonic() + YIELD_S
+
+    def _camera_rate(self, frame, stamp):
+        """The camera's rotation rate (rad/s, head and base together) over the
+        0.1 s before ``stamp``; None if TF cannot say."""
+        try:
+            a = self.buffer.lookup_transform(self.odom, frame, stamp - Duration(seconds=0.1))
+            b = self.buffer.lookup_transform(self.odom, frame, stamp)
+        except TransformException:
+            return None
+        qa, qb = a.transform.rotation, b.transform.rotation
+        dot = abs(qa.x * qb.x + qa.y * qb.y + qa.z * qb.z + qa.w * qb.w)
+        return 2.0 * math.acos(min(1.0, dot)) / 0.1
+
+    def _look(self, img, frame, stamp, r, t, ro, to, now):
+        """Keep one depth frame: where the camera looked, and the obstacle
+        cells it showed (odom). ``r, t`` take the camera to the base, ``ro,
+        to`` the base to odom, both at the frame's stamp."""
+        pts = dr.depth_points(img, self.k, self.look_stride) @ r.T + t
+        cells = la.obstacle_cells(pts)
+        if len(cells):
+            cells = (np.c_[cells, np.zeros(len(cells))] @ ro.T + to)[:, :2]
+        yaw, pitch = la.camera_gaze((ro @ r)[:, 2])
+        rate = self._camera_rate(frame, stamp)
+        self.frames.append(la.Frame(now, yaw, rate is not None and rate <= la.MAX_RATE,
+                                    pitch >= la.DOWN_MIN, cells))
+
+    def _look_gate(self, vx, vy):
+        """(vx, vy) as far as the live depth clears them, and why they were
+        cut (None if they were not)."""
+        speed = math.hypot(vx, vy)
+        if speed < 0.01:
+            return vx, vy, None
+        try:
+            tf = self.buffer.lookup_transform(self.odom, self.base, Time())
+        except TransformException:
+            return 0.0, 0.0, 'no odometry'
+        q, p = tf.transform.rotation, tf.transform.translation
+        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        now = time.monotonic()
+        free, why = la.check(self.frames, now, (p.x, p.y), yaw + math.atan2(vy, vx),
+                             need_gaze=now >= self.yield_until)
+        scale = la.allowed(speed, free) / speed
+        if scale >= 1.0:
+            return vx, vy, None
+        return vx * scale, vy * scale, why or f'obstacle {free:.2f} m ahead'
+
+    def _report(self, why):
+        """Log when the look-ahead starts or stops holding the base back, and
+        say so on path_check (on change, and once a second)."""
+        kind = None if why is None else why.split(' ')[0]
+        if kind != self.held:
+            self.held = kind
+            if why is None:
+                self.get_logger().info('look-ahead: way clear')
+            else:
+                self.get_logger().info(f'look-ahead: holding Nav2 back ({why})')
+        now = time.monotonic()
+        text = why or 'clear'
+        if text.split(' ')[0] != self.check_sent[0] or now - self.check_sent[1] > 1.0:
+            self.check_sent = (text.split(' ')[0], now)
+            self.check_pub.publish(String(data=text))
+
     # --- velocity gate ------------------------------------------------------------------
 
     def _on_cmd(self, msg):
@@ -219,8 +368,17 @@ class Guard(Node):
                                       self._drops_in_base())
         if blocked != self.blocked:
             self.blocked = blocked
-            (self.get_logger().warn if blocked else self.get_logger().info)(
-                'drop-off ahead: holding Nav2 back' if blocked else 'way clear again')
+            # Two statements: rclpy refuses one call site that logs at two
+            # severities, and that exception took all of nav_helpers down the
+            # first time a drop cleared (2026-12-12).
+            if blocked:
+                self.get_logger().warn('drop-off ahead: holding Nav2 back')
+            else:
+                self.get_logger().info('drop-off: way clear again')
+        if self.look_on and not blocked:
+            vx, vy, why = self._look_gate(vx, vy)
+            if math.hypot(msg.linear.x, msg.linear.y) >= 0.01:
+                self._report(why)
         out = Twist()
         out.linear.x, out.linear.y, out.angular.z = float(vx), float(vy), float(wz)
         self.cmd_pub.publish(out)

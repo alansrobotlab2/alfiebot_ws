@@ -99,3 +99,22 @@ def test_tracker_needs_repeat_sightings_and_forgets():
     tr.add(cell, 25.0)
     tr.add(cell, 28.0)                         # spread out: not confirmed
     assert len(tr.confirmed(28.1)) == 0
+
+
+def test_map_shift_is_measured_where_the_robot_stands():
+    from alfie_nav.guard_node import map_shift, on_map
+    here = (2.5, 5.2, -0.2)                           # odom pose
+    assert map_shift((0.5, 0.3, 0.07), (0.5, 0.3, 0.07), here) == (0.0, 0.0)
+    # a loop closure's nudge
+    dist, turn = map_shift((0.5, 0.3, 0.07), (0.52, 0.28, 0.08), here)
+    assert dist < 0.1 and turn < 0.02
+    # the relocalization of 2026-12-12: 5.8 m at once
+    old, new = (0.5, 0.28, 0.068), (-1.29, -5.43, 0.145)
+    dist, _ = map_shift(old, new, here)
+    assert 5.0 < dist < 6.5
+    x, y, _ = on_map(new, here)
+    assert abs(x - 0.44) < 0.2 and abs(y - 0.08) < 0.2
+    # the same small turn of the correction moves him more the farther he is from odom's origin
+    near, _ = map_shift((0, 0, 0), (0, 0, 0.1), (0.5, 0.0, 0.0))
+    far, turn = map_shift((0, 0, 0), (0, 0, 0.1), (6.0, 0.0, 0.0))
+    assert near < 0.1 < far and abs(turn - 0.1) < 1e-9

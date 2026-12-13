@@ -119,11 +119,29 @@ ros2 action send_goal /alfie/nav/navigate_to_pose nav2_msgs/action/NavigateToPos
   "{pose: {header: {frame_id: map}, pose: {position: {x: 1.0, y: 0.0}, orientation: {w: 1.0}}}}"
 ```
 
-Speeds are kept low because Alfie sees only where the head points:
+Alfie sees only where the head points, and nvblox forgets what he saw about
+40 s later (see "Known limits"), so he drives the way he looks:
 
-- 0.25 m/s forward, 0.10 m/s sideways or backwards, 0.8 rad/s.
-- The MPPI controller (Omni model) prefers driving forward.
+- **Turn, look, then drive.** With a new goal (or a replanned path that leads
+  off more than 0.4 rad) the base turns in place to face the path
+  (`RotationShimController`), then MPPI drives it forward. At the goal it turns
+  in place to the goal's heading.
+- **Forward only.** MPPI runs the DiffDrive model with `vx_min` 0: no strafing,
+  no reversing. Up to 0.25 m/s and 0.8 rad/s (0.6 rad/s for turns in place).
+  Only Nav2's backup recovery reverses (0.10 m/s), after the head has looked
+  behind.
+- **The head leads** (`nav_head`). Standing or turning, it looks level along
+  the path, as far round as the neck goes, so it is on the new direction before
+  the base is. Driving, it looks where the base moves, 23° down (the floor
+  shows from 0.5 m ahead), with a level glance of 0.8 s every 4 s.
+- **The guard checks the live depth** before any translation passes (see
+  "Safety"). So setting off takes about a second after the turn: the head tips
+  down, two frames show the floor ahead, then he goes.
 - VR, joystick and GR00T all outrank `nav` in the mux. Taking the controls stops Nav2 driving, and the mux's e-stop gate applies as usual.
+
+Until 2026-12-12 MPPI ran the Omni model: it strafed and reversed at up to
+0.10 m/s toward wherever the path led, with the head (limited to ±0.8 rad)
+unable to follow, and over 8 goals the recoveries ran 12 backups and 15 spins.
 
 To cancel, cancel the action, or drive with VR or the joystick (the mux takes over immediately).
 
@@ -143,6 +161,30 @@ spots per kind with height and nearest place, written by alfie_senses'
 objects_node and read by the agent's `where_is` and `find_object`. Spoken
 names map onto the stored ones ("car keys" -> keys, "the tv remote" -> remote).
 
+### After carrying him
+
+Carried, the wheels do not turn: odometry says he never moved, so the map keeps
+him where he was picked up until RTAB-Map recognizes the new place.
+
+- It checks one view a second and takes the new place only after two matches
+  that agree (the first logs "Localization was good, but waiting for another
+  one"). Standing still with a fixed gaze it tries the same view over and
+  over: 2026-12-12, the same candidate failed with 0 inliers every second
+  until the head moved.
+- A look-around gives it views all round, without driving: 12 matches in 41 s
+  (2026-12-12).
+
+  ```bash
+  ros2 run alfie_nav explore --ros-args -p mode:=look_around -p label_rooms:=false \
+    -r /tf:=/alfie/tf -r /tf_static:=/alfie/tf_static
+  ```
+- The guard logs the jump when it happens, a line like
+  `localization: RTAB-Map moved Alfie 5.82 m, 3 deg on the map, to (0.44, 0.03, -2 deg)`.
+  A jump with nobody having carried him is a wrong match, or odometry that
+  slipped.
+- `alfie restart nav` leaves him without a map position for about 35 s while
+  RTAB-Map loads; it then starts from the last position it had.
+
 ## Visualizing (Foxglove)
 
 | What | Topic | Frame |
@@ -161,7 +203,7 @@ Set the 3D panel's display frame to `map`.
 
 ## Safety: no-go zones, drop-offs, blocked ways
 
-`guard` (started by nav.launch.py) does three things:
+`guard` (started by nav.launch.py) does four things:
 
 - **No-go zones**: polygons in `~/alfie_maps/<map>.keepout.json`
   (`keepout.py`), published as the mask for Nav2's KeepoutFilter on both
@@ -174,9 +216,29 @@ Set the 3D panel's display frame to `map`.
   0.3-1.6 m away, at least 6 per 10 cm cell, seen in 3 frames within 2 s, are
   drops. They are published on `drops` (an obstacle source in both costmaps,
   remembered 10 s) and gate the velocity.
+- **Look before driving** (`lookahead.py`): every depth frame (7.5 Hz) is kept
+  for 2.5 s as where the camera looked and which 5 cm cells held something
+  0.10-1.25 m tall within 1.5 m. A translation passes only if
+  - a steady frame (camera turning under 1 rad/s) in the last 0.8 s looked
+    within 40° of the direction of travel,
+  - two such frames in the last 2.5 s were pitched at least 0.2 rad down, so
+    the floor ahead was in the image,
+  - and the strip the base sweeps (0.36 m wide) is empty. With something in
+    it the speed allowed is (distance - 0.10 m) per second: he slows from
+    0.35 m and stops 0.10 m short.
+
+  `/alfie/nav/path_check` says `clear`, `not looking`, `not looked down`,
+  `no depth` or `obstacle 0.42 m ahead`, and the guard logs each change. While
+  the agent has the head (`head_yield`, follow-me) nothing is asked of where
+  it looks; what the frames show still stops him. `look_enabled:=false` turns
+  the check off. Checked on the robot 2026-12-12 with the base held by the mux:
+  head level, forward was refused; head down, forward passed and reverse and
+  strafe were refused; head turned back and down, reverse passed. It costs
+  6 ms a frame.
 - **Velocity gate**: Nav2's smoothed velocity (`cmd_vel_smoothed`) goes
   through the guard to `/alfie/cmd/base/nav`. Translation toward a drop within
-  0.8 m is zeroed; turning in place passes. If the guard dies Nav2 can't drive.
+  0.8 m is zeroed, and so is one the look-ahead does not clear; turning in
+  place always passes. If the guard dies Nav2 can't drive.
 
 A goal that fails (a closed door, a blocked hallway) is reported by the agent
 as "the way was blocked, maybe a closed door, or I got stuck", and errands try
@@ -206,6 +268,7 @@ ignore them.
   - Both costmaps take nvblox's ESDF slice through `nvblox::nav2::NvbloxCostmapLayer`. The global costmap adds RTAB-Map's map through the static layer.
   - Each nvblox layer is told its costmap's frame (`nav2_costmap_global_frame`: `odom` local, `map` global). The layer does not read it from the costmap. Left at its default (`odom`) in the global costmap, the obstacles were drawn as if `map` and `odom` were one frame: right only while Alfie was started where the map began (2026-12-12).
   - Both costmaps add `drop_layer` (the guard's `drops`) and the `keepout_filter`.
+  - The controller is `RotationShimController` around MPPI (DiffDrive, forward only); see "Navigating". The velocity smoother allows no sideways motion and 0.10 m/s in reverse, for the backup recovery.
 
 ## Cost (measured 2026-12-05, idle)
 
@@ -216,8 +279,9 @@ ignore them.
 
 ## Known limits
 
-- **One forward camera.** Obstacles behind or beside Alfie are only known from earlier views (nvblox keeps 5 m around him). Behaviors that reverse (backup) rely on that memory.
-- **The head must look ahead while driving.** Other nodes (idle behavior, room sweeps) can steer the head away. The map stays correct because the TF follows the head, but the robot is blind ahead.
+- **One forward camera, and a short memory.** nvblox keeps 5 m around Alfie, but its map decays: a spot is forgotten about 40 s after it was last seen (measured 2026-12-12: a look behind put 2055 lethal cells in the local costmap, all there after 28 s, none after 43 s). The local costmap has no other source, so to the controller everything he has not looked at lately is free; only the planner also has RTAB-Map's saved map. That is why the base only moves where the camera points.
+- **The head must look where the base goes.** The guard enforces it for Nav2: no translation along a direction the camera has not just looked at. If another node holds the head elsewhere (GR00T, VR, or the agent without `head_yield`), Nav2 turns but does not drive.
+- **Low things close in.** With the head down the floor shows from 0.5 m ahead of the base. Something under 0.10 m tall, or thinner than about 3 pixels (a chair leg), is not seen by the depth at all.
 - **Head pitch alone adds nothing.** Only the heading counts. Looking up or down from the same heading does not trigger a new view, and looking within about 17° of straight up or down holds the last heading.
 - **Odometry.** The bringup fuses the wheels with the BNO085 gyro by default (`use_ekf`, alfie_bringup README "Odometry"): yaw from the gyro, distance from the wheels (calibrated to about 1-2 %; strafing not measured). RTAB-Map corrects the remaining drift visually between nodes and at loop closures.
 - **Dark parts of the view are not seen.** Where the image is nearly black (a dark floor in a room lit by monitors, under a desk at night) the stereo network invents surfaces. The depth filter drops depth there unless the two eyes confirm it (alfie_depth `depth_filter`, dark filter), so nvblox and the costmaps get nothing from those parts: neither phantom obstacles nor real ones. Light the room to navigate.

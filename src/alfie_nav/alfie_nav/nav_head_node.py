@@ -1,16 +1,30 @@
 #!/usr/bin/env python3
 """
-nav_head: eyes on the path while Nav2 drives.
+nav_head: eyes where Alfie is going while Nav2 drives.
 
 Alfie's only depth sensor is the stereo pair in his head. Looking level, the
-lowest ray (44 deg down) meets the floor 1 m ahead, so anything low closer than
+lowest ray (45 deg down) meets the floor 1 m ahead, so anything low closer than
 that is invisible; and the idle behavior turns the head toward faces and sounds.
 While a NavigateToPose / NavigateThroughPoses goal is executing, this node takes
-the head (command mux source "nav", above the agent and idle, below GR00T/VR):
+the head (command mux source "nav", above the agent and idle, below GR00T/VR)
+and points it where the base is about to go. The guard lets the base translate
+only where the camera has just looked (lookahead.py), so the two belong
+together.
 
-    pitch: look_down_rad down (0.4 rad = 23 deg, the head's travel), so the floor
-           shows from ~0.4 m ahead and fills the image where depth is accurate
-    yaw:   toward the planned path lookahead_m ahead, within +-max_yaw_rad
+    standing or turning in place: level, along the planned path lookahead_m
+        ahead, as far round as the neck goes (turn_yaw_rad). The head gets
+        there before the base does, and holds the view still while the base
+        turns under it.
+    driving: along the direction the base is asked to move (forward, or
+        backward for Nav2's backup recovery), at most drive_yaw_rad into the
+        path's bend, so the strip ahead stays in the image. Pitched
+        look_down_rad down (0.4 rad = 23 deg, the head's travel: the floor
+        shows from ~0.5 m ahead), with a level glance of glance_s every
+        glance_every_s for what stands farther off and for the features
+        RTAB-Map localizes with (the floor has few).
+
+"Asked to move" is Nav2's smoothed velocity (cmd_vel_smoothed), before the
+guard: the base only starts once the head has looked.
 
 When no goal is active it publishes nothing and the mux hands the head back.
 It also stands aside while ``head_yield`` (std_msgs/Bool, true) keeps arriving,
@@ -33,12 +47,15 @@ from nav_msgs.msg import Path
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
+from geometry_msgs.msg import Twist
 from std_msgs.msg import Bool
 from tf2_ros import Buffer, TransformException, TransformListener
 
 YAW_SIGN = -1.0
 ACTIVE = (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING)
 YIELD_S = 1.0       # a head_yield holds the head off this long
+MOVING = 0.02       # m/s asked of the base: above this he is driving
+DRIVE_HOLD_S = 1.0  # ... and stays "driving" this long after (MPPI pauses to turn)
 
 
 def path_bearing(points, x, y, yaw, lookahead):
@@ -60,12 +77,47 @@ def path_bearing(points, x, y, yaw, lookahead):
     return math.remainder(math.atan2(dy, dx) - yaw, 2 * math.pi)
 
 
+def gaze_bearing(path, travel, last, drive_yaw, turn_yaw):
+    """Bearing (rad, + = left of the base's heading) to look along.
+
+    ``path``: bearing of the path ahead, None without a plan. ``travel``:
+    direction the base is asked to translate in (0 forward, pi backward), None
+    while it stands or turns in place. ``last``: the bearing looked along so
+    far, which decides the side when the target is right behind (the neck
+    stops at +-turn_yaw and does not go round)."""
+    if travel is None:
+        want = 0.0 if path is None else path
+    else:
+        bend = 0.0 if path is None else math.remainder(path - travel, 2 * math.pi)
+        want = math.remainder(travel + max(-drive_yaw, min(drive_yaw, bend)), 2 * math.pi)
+    if abs(want) > turn_yaw:
+        side = last if abs(last) > math.pi / 2 else want
+        want = math.copysign(turn_yaw, side)
+    return want
+
+
+def gaze_pitch(driving_s, look_down, glance_every, glance_s):
+    """Head pitch (rad, + = down) after ``driving_s`` of driving (None: not
+    driving). Level while he stands or turns; down while he drives, with a
+    level glance at the end of every ``glance_every`` seconds."""
+    if driving_s is None:
+        return 0.0
+    if glance_s > 0.0 and driving_s % glance_every >= glance_every - glance_s:
+        return 0.0
+    return look_down
+
+
 class NavHead(Node):
     def __init__(self, buffer=None):
         super().__init__('nav_head')
         p = self.declare_parameter
         self.look_down = float(p('look_down_rad', 0.4).value)
-        self.max_yaw = float(p('max_yaw_rad', 0.8).value)
+        # 0.45 rad either side of the travel direction keeps the strip the
+        # base sweeps inside the 108 deg image (guard: within 40 deg).
+        self.drive_yaw = float(p('drive_yaw_rad', 0.45).value)
+        self.turn_yaw = float(p('turn_yaw_rad', 3.0).value)
+        self.glance_every = float(p('glance_every_s', 4.0).value)
+        self.glance_s = float(p('glance_s', 0.8).value)
         self.lookahead = float(p('lookahead_m', 1.0).value)
         self.speed = float(p('speed', 1.5).value)
         self.always = bool(p('always', False).value)
@@ -82,6 +134,9 @@ class NavHead(Node):
         self.goals = {}             # action name -> any goal active
         self.path = None            # (frame, [(x, y)])
         self.yaw_cmd = 0.0
+        self.travel = None          # direction asked of the base, None when not translating
+        self.asked_t = 0.0          # when a translation was last asked for
+        self.driving_since = None
         self.was_active = False
         self.yield_until = 0.0
         self.was_yielding = False
@@ -92,12 +147,14 @@ class NavHead(Node):
                 lambda m, a=action: self._on_status(a, m), 10)
         self.create_subscription(Path, 'plan', self._on_plan, 10)
         self.create_subscription(Bool, 'head_yield', self._on_yield, 10)
+        self.create_subscription(Twist, 'cmd_vel_smoothed', self._on_cmd, 10)
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.pub = self.create_publisher(HeadCmd, '/alfie/cmd/head/nav', qos)
         self.create_timer(1.0 / rate, self._tick)
         self.get_logger().info(
-            f'nav_head: look {math.degrees(self.look_down):.0f} deg down along the path '
-            f'while navigating{" (always)" if self.always else ""}')
+            f'nav_head: eyes where the base is going while navigating, '
+            f'{math.degrees(self.look_down):.0f} deg down while it drives'
+            f'{" (always)" if self.always else ""}')
 
     def _on_status(self, action, msg):
         self.goals[action] = any(s.status in ACTIVE for s in msg.status_list)
@@ -106,13 +163,19 @@ class NavHead(Node):
         if msg.data:
             self.yield_until = time.monotonic() + YIELD_S
 
+    def _on_cmd(self, msg):
+        if math.hypot(msg.linear.x, msg.linear.y) > MOVING:
+            self.travel = math.atan2(msg.linear.y, msg.linear.x)
+            self.asked_t = time.monotonic()
+
     def _on_plan(self, msg):
         self.path = (msg.header.frame_id, [(ps.pose.position.x, ps.pose.position.y)
                                            for ps in msg.poses])
 
     def _bearing(self):
+        """Bearing of the path ahead, None without a plan."""
         if self.path is None or not self.path[1]:
-            return 0.0
+            return None
         frame, points = self.path
         try:
             tf = self.buffer.lookup_transform(frame, self.base, Time())
@@ -120,8 +183,7 @@ class NavHead(Node):
             return self.yaw_cmd * YAW_SIGN   # keep looking where we were
         t, q = tf.transform.translation, tf.transform.rotation
         yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
-        b = path_bearing(points, t.x, t.y, yaw, self.lookahead)
-        return 0.0 if b is None else b
+        return path_bearing(points, t.x, t.y, yaw, self.lookahead)
 
     def _tick(self):
         active = self.always or any(self.goals.values())
@@ -131,6 +193,7 @@ class NavHead(Node):
             self.was_active = active
             if not active:
                 self.path = None
+                self.driving_since = None
         if not active:
             return
         yielding = time.monotonic() < self.yield_until
@@ -140,10 +203,18 @@ class NavHead(Node):
             self.was_yielding = yielding
         if yielding:
             return
-        bearing = max(-self.max_yaw, min(self.max_yaw, self._bearing()))
+        now = time.monotonic()
+        if now - self.asked_t > DRIVE_HOLD_S:
+            self.travel = self.driving_since = None
+        elif self.driving_since is None:
+            self.driving_since = now
+        bearing = gaze_bearing(self._bearing(), self.travel, self.yaw_cmd * YAW_SIGN,
+                               self.drive_yaw, self.turn_yaw)
+        pitch = gaze_pitch(None if self.driving_since is None else now - self.driving_since,
+                           self.look_down, self.glance_every, self.glance_s)
         self.yaw_cmd = YAW_SIGN * bearing
         cmd = HeadCmd()
-        for i, target in enumerate((self.yaw_cmd, self.look_down, 0.0)):
+        for i, target in enumerate((self.yaw_cmd, pitch, 0.0)):
             s = ServoCmd()
             s.enabled = True
             s.target_location = float(target)

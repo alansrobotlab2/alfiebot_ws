@@ -73,7 +73,42 @@ def test_velocity_limits_match_controller():
     mppi = nav2['/alfie/nav/controller_server']['ros__parameters']['FollowPath']
     smoother = nav2['/alfie/nav/velocity_smoother']['ros__parameters']
     assert smoother['max_velocity'] == [mppi['vx_max'], mppi['vy_max'], mppi['wz_max']]
-    assert smoother['min_velocity'][0] == mppi['vx_min']
+    # Only the backup recovery reverses, slowly; nothing moves sideways.
+    assert -0.10 <= smoother['min_velocity'][0] < 0.0
+    assert smoother['min_velocity'][1] == smoother['max_velocity'][1] == 0.0
+
+
+def test_controller_turns_first_and_only_drives_forward():
+    # One forward camera: the base turns in place to face the path
+    # (RotationShimController), then MPPI drives it forward. Strafing or
+    # reversing goes where the camera is not pointed.
+    nav2 = _yaml('nav2.yaml')
+    follow = nav2['/alfie/nav/controller_server']['ros__parameters']['FollowPath']
+    assert follow['plugin'] == 'nav2_rotation_shim_controller::RotationShimController'
+    assert follow['primary_controller'] == 'nav2_mppi_controller::MPPIController'
+    assert follow['motion_model'] == 'DiffDrive'
+    assert follow['vx_min'] == 0.0 and follow['vy_max'] == 0.0
+    assert follow['rotate_to_goal_heading'] is True
+    assert 0.0 < follow['angular_disengage_threshold'] < follow['angular_dist_threshold']
+    # nvblox is given no frame taken while the camera turns faster than 1 rad/s
+    assert follow['rotate_to_heading_angular_vel'] < 1.0
+    assert follow['rotate_to_heading_angular_vel'] <= follow['wz_max']
+    for critic in follow['critics']:
+        assert critic in follow, critic
+
+
+def test_head_keeps_the_strip_ahead_in_view():
+    # nav_head turns the head at most drive_yaw into a bend while driving; the
+    # guard only passes a translation the camera looked along (GAZE_HALF).
+    import inspect
+    import re
+    from alfie_nav import lookahead, nav_head_node
+    drive_yaw = float(re.search(r"'drive_yaw_rad', ([0-9.]+)",
+                                inspect.getsource(nav_head_node)).group(1))
+    assert drive_yaw < lookahead.GAZE_HALF - 0.1
+    look_down = float(re.search(r"'look_down_rad', ([0-9.]+)",
+                                inspect.getsource(nav_head_node)).group(1))
+    assert look_down > lookahead.DOWN_MIN + 0.1
 
 
 def test_rtabmap_params_are_strings():
