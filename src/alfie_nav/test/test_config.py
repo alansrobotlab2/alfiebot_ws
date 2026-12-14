@@ -391,3 +391,20 @@ def test_nav2_container_loads_its_servers_on_every_start():
     assert not container[0]._ComposableNodeContainer__composable_node_descriptions
     kinds = [type(h.event_handler) for h in handlers]
     assert kinds.count(OnProcessStart) == 2 and kinds.count(OnProcessExit) == 2
+
+
+def test_recoveries_do_not_spin():
+    """Alfie's behavior trees: the stock recoveries without Spin, and the
+    launch file hands both to bt_navigator."""
+    import xml.etree.ElementTree as ET
+    here = os.path.join(os.path.dirname(__file__), '..')
+    launch = open(os.path.join(here, 'launch', 'nav.launch.py')).read()
+    for name in ('alfie_navigate_to_pose_w_replanning_and_recovery.xml',
+                 'alfie_navigate_through_poses_w_replanning_and_recovery.xml'):
+        root = ET.parse(os.path.join(here, 'behavior_trees', name)).getroot()
+        tags = [e.tag for e in root.iter()]
+        assert 'Spin' not in tags, name
+        assert 'Wait' in tags and 'BackUp' in tags and 'ClearEntireCostmap' in tags
+        backup = next(root.iter('BackUp'))
+        assert float(backup.get('backup_speed')) <= 0.10   # velocity smoother's reverse cap
+        assert name in launch

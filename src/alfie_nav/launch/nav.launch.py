@@ -70,6 +70,18 @@ NAV2_NODES = [
 ]
 
 
+# Alfie's behavior trees: Nav2's stock ones with Spin taken out of the
+# recoveries (behavior_trees/, see the comment in each). Paths are absolute,
+# so they are set here rather than in nav2.yaml.
+_BT = os.path.join(get_package_share_directory('alfie_nav'), 'behavior_trees')
+BT_XML = {'bt_navigator': [{
+    'default_nav_to_pose_bt_xml':
+        os.path.join(_BT, 'alfie_navigate_to_pose_w_replanning_and_recovery.xml'),
+    'default_nav_through_poses_bt_xml':
+        os.path.join(_BT, 'alfie_navigate_through_poses_w_replanning_and_recovery.xml'),
+}]}
+
+
 def forget_grid(db):
     """Drop the 2D grid saved in a map, so RTAB-Map builds it again from the
     views. RTAB-Map saves its grid when it exits and takes it back as it is at
@@ -295,7 +307,8 @@ def nav2_servers(nav2_params):
     servers = [
         ComposableNode(package=plugin.split('::')[0].replace('behavior_server', 'nav2_behaviors'),
                        plugin=plugin, name=name, namespace=NS,
-                       parameters=[nav2_params], remappings=TF_REMAPS + remaps)
+                       parameters=[nav2_params] + BT_XML.get(name, []),
+                       remappings=TF_REMAPS + remaps)
         for plugin, name, remaps in NAV2_NODES
     ]
     manager = ComposableNode(
