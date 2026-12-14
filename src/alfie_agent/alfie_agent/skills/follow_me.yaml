@@ -1,0 +1,14 @@
+name: follow_me
+title: follow you
+kind: errand
+description: >-
+  Follow whoever is talking to you, staying about a metre behind, until
+  they tell you to halt or you lose sight of them. For "follow me", "come with me".
+triggers: [follow, with]
+limit_s: 660
+steps:
+  - follow: true
+say:
+  done: "I've been following you for ten minutes, so I stopped."
+  lost: "I lost sight of you, so I stopped."
+  failed: "I couldn't follow you: {why}."

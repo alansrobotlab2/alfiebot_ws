@@ -135,8 +135,10 @@ source install/setup.bash
 
 ### 2. Start the data recorder
 
-The recorder is started by `alfie_bringup.py` (`launch_recorder:=true` is the
-default). To run it on its own:
+The recorder runs in the `alfie@groot` bringup service, with the GR00T client,
+episode manager and VR teleop (`alfie restart groot`). To run it on its own,
+stop that service first (`alfie stop groot`, which also stops VR teleop), or
+two recorders answer the same start/stop:
 
 **Terminal 1: Launch data recorder**
 ```bash

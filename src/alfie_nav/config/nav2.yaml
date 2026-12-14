@@ -1,0 +1,352 @@
+# Nav2 (Jazzy 1.3) for Alfie's mecanum base. Starts from
+# nav2_bringup/params/nav2_params.yaml; only what differs for Alfie is commented.
+#
+# Every node lives in /alfie/nav, so the keys are fully qualified.
+# Frames: map (RTAB-Map) -> odom (wheel odometry, or the EKF with use_ekf) -> base_footprint.
+# Odometry topic: /alfie/odom (either way; bringup).
+# Obstacles come from nvblox (/alfie/depth), the static map from RTAB-Map
+# (/alfie/nav/map). Velocity goes out on /alfie/cmd/base/nav (command mux
+# source "nav", priority 40: VR, joystick and GR00T all override it).
+#
+# Alfie only sees where his head points (one forward stereo pair, 108 deg,
+# trusted to 3 m), and nvblox forgets what he saw about 40 s later, so to the
+# controller everything beside and behind him is soon free space. He therefore
+# drives like a differential base: turn in place to face the path, look, then
+# drive forward. No strafing, and reversing only in the backup recovery, after
+# the head has looked behind (alfie_nav nav_head + guard, lookahead.py).
+
+/alfie/nav/bt_navigator:
+  ros__parameters:
+    global_frame: map
+    robot_base_frame: base_footprint
+    odom_topic: /alfie/odom
+    bt_loop_duration: 10
+    default_server_timeout: 20
+    wait_for_service_timeout: 1000
+    action_server_result_timeout: 900.0
+    navigators: ["navigate_to_pose", "navigate_through_poses"]
+    navigate_to_pose:
+      plugin: "nav2_bt_navigator::NavigateToPoseNavigator"
+    navigate_through_poses:
+      plugin: "nav2_bt_navigator::NavigateThroughPosesNavigator"
+    error_code_names:
+      - compute_path_error_code
+      - follow_path_error_code
+
+/alfie/nav/controller_server:
+  ros__parameters:
+    controller_frequency: 20.0
+    costmap_update_timeout: 0.30
+    odom_topic: /alfie/odom
+    min_x_velocity_threshold: 0.001
+    min_y_velocity_threshold: 0.001   # holonomic: vy is real
+    min_theta_velocity_threshold: 0.001
+    failure_tolerance: 0.3
+    progress_checker_plugins: ["progress_checker"]
+    goal_checker_plugins: ["general_goal_checker"]
+    controller_plugins: ["FollowPath"]
+    use_realtime_priority: false
+    progress_checker:
+      plugin: "nav2_controller::SimpleProgressChecker"
+      required_movement_radius: 0.3
+      movement_time_allowance: 15.0
+    general_goal_checker:
+      stateful: True
+      plugin: "nav2_controller::SimpleGoalChecker"
+      xy_goal_tolerance: 0.15
+      yaw_goal_tolerance: 0.2
+    FollowPath:
+      # Turn first: whenever the path 0.5 m ahead lies more than
+      # angular_dist_threshold off his heading (a new goal, a replanned path, a
+      # sharp corner), the shim turns him in place until it is within
+      # angular_disengage_threshold, and only then hands over to MPPI. At the
+      # goal it turns him in place to the goal's heading. Until 2026-12-12 MPPI
+      # ran alone with the Omni model: it strafed and backed up to 0.10 m/s
+      # into space the camera was not pointed at.
+      plugin: "nav2_rotation_shim_controller::RotationShimController"
+      primary_controller: "nav2_mppi_controller::MPPIController"
+      angular_dist_threshold: 0.4
+      angular_disengage_threshold: 0.15
+      forward_sampling_distance: 0.5
+      # Under depth_filter's 1 rad/s motion gate, so nvblox keeps getting
+      # frames while he turns.
+      rotate_to_heading_angular_vel: 0.6
+      max_angular_accel: 2.0
+      simulate_ahead_time: 1.0
+      rotate_to_goal_heading: true
+      rotate_to_heading_once: false
+      # --- MPPI (the shim's primary controller reads the same namespace) ---
+      time_steps: 56
+      model_dt: 0.05
+      batch_size: 1000          # half the default: shares the CPU with the LLM/GR00T stack
+      ax_max: 1.0               # command mux slews at 1.0 m/s^2 / 3.0 rad/s^2 anyway
+      ax_min: -1.0
+      ay_max: 1.0
+      ay_min: -1.0
+      az_max: 2.0
+      vx_std: 0.2
+      vy_std: 0.1
+      wz_std: 0.4
+      vx_max: 0.25
+      vx_min: 0.0               # never backwards: he cannot see there
+      vy_max: 0.0               # never sideways (DiffDrive does not sample vy)
+      wz_max: 0.8
+      iteration_count: 1
+      prune_distance: 1.5
+      transform_tolerance: 0.3  # depth/TF arrive ~0.1-0.2 s late
+      temperature: 0.3
+      gamma: 0.015
+      motion_model: "DiffDrive"  # the mecanum base could strafe; the camera could not follow
+      visualize: false
+      regenerate_noises: true
+      TrajectoryVisualizer:
+        trajectory_step: 5
+        time_step: 3
+      AckermannConstraints:
+        min_turning_r: 0.2
+      critics: [
+        "ConstraintCritic", "CostCritic", "GoalCritic",
+        "GoalAngleCritic", "PathAlignCritic", "PathFollowCritic",
+        "PathAngleCritic"]   # no PreferForward / Twirling: nothing left for them to weigh
+      ConstraintCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 4.0
+      GoalCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 5.0
+        threshold_to_consider: 1.4
+      GoalAngleCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 3.0
+        threshold_to_consider: 0.5
+      CostCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 3.81
+        near_collision_cost: 253
+        critical_cost: 300.0
+        consider_footprint: true   # rectangular base, not a circle
+        collision_cost: 1000000.0
+        near_goal_distance: 1.0
+        trajectory_point_step: 2
+      PathAlignCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 14.0
+        max_path_occupancy_ratio: 0.05
+        trajectory_point_step: 4
+        threshold_to_consider: 0.5
+        offset_from_furthest: 20
+        use_path_orientations: false
+      PathFollowCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 5.0
+        offset_from_furthest: 5
+        threshold_to_consider: 1.4
+      PathAngleCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 2.0
+        offset_from_furthest: 4
+        threshold_to_consider: 0.5
+        max_angle_to_furthest: 1.0
+        mode: 0
+
+# Base footprint from the URDF meshes (base_footprint frame, x forward):
+# chassis + wheels +-0.124 x +-0.116 m, shoulders of the tucked arms +-0.138 m.
+# Arms reaching forward are NOT covered: navigate with the arms tucked.
+
+/alfie/nav/local_costmap/local_costmap:
+  ros__parameters:
+    update_frequency: 5.0
+    publish_frequency: 2.0
+    global_frame: odom
+    robot_base_frame: base_footprint
+    transform_tolerance: 0.3
+    rolling_window: true
+    width: 4
+    height: 4
+    resolution: 0.05
+    footprint: "[[0.13, 0.145], [0.13, -0.145], [-0.13, -0.145], [-0.13, 0.145]]"
+    footprint_padding: 0.02
+    plugins: ["nvblox_layer", "drop_layer", "inflation_layer"]
+    filters: ["keepout_filter"]
+    drop_layer:                         # alfie_nav guard: floor that falls away
+      plugin: "nav2_costmap_2d::ObstacleLayer"
+      enabled: true
+      footprint_clearing_enabled: false
+      observation_sources: drops
+      drops:
+        topic: /alfie/nav/drops
+        data_type: PointCloud2
+        marking: true
+        clearing: false
+        min_obstacle_height: 0.0
+        max_obstacle_height: 0.5
+        obstacle_max_range: 3.0
+        obstacle_min_range: 0.0
+        expected_update_rate: 0.0
+    keepout_filter:                     # alfie_nav guard: no-go zones
+      plugin: "nav2_costmap_2d::KeepoutFilter"
+      enabled: true
+      filter_info_topic: /alfie/nav/costmap_filter_info
+    nvblox_layer:
+      plugin: "nvblox::nav2::NvbloxCostmapLayer"
+      enabled: true
+      nvblox_map_slice_topic: /alfie/depth/nvblox_node/static_map_slice
+      # This costmap's own global_frame. The layer does not ask the costmap:
+      # it moves the slice (nvblox's frame, odom) into THIS frame and
+      # defaults to odom. See the global costmap.
+      nav2_costmap_global_frame: odom
+      max_obstacle_distance: 1.0
+      # Cells this close to an nvblox obstacle are INSCRIBED, which the
+      # planner treats as a wall and the recoveries as a collision. Matches
+      # the footprint's inscribed radius (0.145 + 0.02 padding); the
+      # inflation layer keeps him clear beyond it. At 0.3, Alfie standing
+      # within ~0.25 m of anything could not plan at all (2026-12-11).
+      inflation_distance: 0.15
+    inflation_layer:
+      plugin: "nav2_costmap_2d::InflationLayer"
+      cost_scaling_factor: 4.0
+      inflation_radius: 0.45
+    always_send_full_costmap: True
+
+/alfie/nav/global_costmap/global_costmap:
+  ros__parameters:
+    update_frequency: 1.0
+    publish_frequency: 1.0
+    global_frame: map
+    robot_base_frame: base_footprint
+    transform_tolerance: 0.3
+    resolution: 0.05
+    track_unknown_space: true
+    footprint: "[[0.13, 0.145], [0.13, -0.145], [-0.13, -0.145], [-0.13, 0.145]]"
+    footprint_padding: 0.02
+    plugins: ["static_layer", "nvblox_layer", "drop_layer", "inflation_layer"]
+    filters: ["keepout_filter"]
+    drop_layer:                         # alfie_nav guard: floor that falls away
+      plugin: "nav2_costmap_2d::ObstacleLayer"
+      enabled: true
+      footprint_clearing_enabled: false
+      observation_sources: drops
+      drops:
+        topic: /alfie/nav/drops
+        data_type: PointCloud2
+        marking: true
+        clearing: false
+        min_obstacle_height: 0.0
+        max_obstacle_height: 0.5
+        obstacle_max_range: 3.0
+        obstacle_min_range: 0.0
+        expected_update_rate: 0.0
+    keepout_filter:                     # alfie_nav guard: no-go zones
+      plugin: "nav2_costmap_2d::KeepoutFilter"
+      enabled: true
+      filter_info_topic: /alfie/nav/costmap_filter_info
+    static_layer:
+      plugin: "nav2_costmap_2d::StaticLayer"
+      map_topic: /alfie/nav/map         # RTAB-Map's 2D grid
+      map_subscribe_transient_local: True
+    nvblox_layer:
+      plugin: "nvblox::nav2::NvbloxCostmapLayer"
+      enabled: true
+      nvblox_map_slice_topic: /alfie/depth/nvblox_node/static_map_slice
+      # Must be this costmap's global_frame. Left at the default (odom), the
+      # layer copied the odom-frame slice into the map as if map and odom
+      # were the same frame: right only while Alfie had been started where
+      # the map began. Started facing 146 deg off, the obstacles he saw to
+      # his front-left were marked lethal 1-2.5 m to his other side, over
+      # free floor, and what he really faced was left clear (2026-12-12).
+      nav2_costmap_global_frame: map
+      max_obstacle_distance: 1.0
+      inflation_distance: 0.15  # see the local costmap
+    inflation_layer:
+      plugin: "nav2_costmap_2d::InflationLayer"
+      cost_scaling_factor: 4.0
+      inflation_radius: 0.45
+    always_send_full_costmap: True
+
+/alfie/nav/planner_server:
+  ros__parameters:
+    expected_planner_frequency: 20.0
+    planner_plugins: ["GridBased"]
+    costmap_update_timeout: 1.0
+    GridBased:
+      plugin: "nav2_navfn_planner::NavfnPlanner"
+      tolerance: 0.3
+      use_astar: false
+      allow_unknown: true   # the stereo map has holes; the local costmap catches what is really there
+
+/alfie/nav/smoother_server:
+  ros__parameters:
+    smoother_plugins: ["simple_smoother"]
+    simple_smoother:
+      plugin: "nav2_smoother::SimpleSmoother"
+      tolerance: 1.0e-10
+      max_its: 1000
+      do_refinement: True
+
+/alfie/nav/behavior_server:
+  ros__parameters:
+    local_costmap_topic: local_costmap/costmap_raw
+    global_costmap_topic: global_costmap/costmap_raw
+    local_footprint_topic: local_costmap/published_footprint
+    global_footprint_topic: global_costmap/published_footprint
+    cycle_frequency: 10.0
+    behavior_plugins: ["spin", "backup", "drive_on_heading", "wait"]
+    spin:
+      plugin: "nav2_behaviors::Spin"
+    backup:
+      plugin: "nav2_behaviors::BackUp"
+    drive_on_heading:
+      plugin: "nav2_behaviors::DriveOnHeading"
+    wait:
+      plugin: "nav2_behaviors::Wait"
+    local_frame: odom
+    global_frame: map
+    robot_base_frame: base_footprint
+    transform_tolerance: 0.3
+    simulate_ahead_time: 2.0
+    max_rotational_vel: 0.8
+    min_rotational_vel: 0.3
+    rotational_acc_lim: 2.0
+
+/alfie/nav/waypoint_follower:
+  ros__parameters:
+    loop_rate: 20
+    stop_on_failure: false
+    action_server_result_timeout: 900.0
+    waypoint_task_executor_plugin: "wait_at_waypoint"
+    wait_at_waypoint:
+      plugin: "nav2_waypoint_follower::WaitAtWaypoint"
+      enabled: True
+      waypoint_pause_duration: 200
+
+/alfie/nav/velocity_smoother:
+  ros__parameters:
+    smoothing_frequency: 20.0
+    stamp_smoothed_velocity_with_smoothing_time: False
+    scale_velocities: False
+    feedback: "OPEN_LOOP"
+    # Reverse is left open for the behavior server's backup recovery only (the
+    # controller never asks for it); the guard holds it until the head has
+    # looked behind.
+    max_velocity: [0.25, 0.0, 0.8]
+    min_velocity: [-0.10, 0.0, -0.8]
+    max_accel: [1.0, 1.0, 2.0]
+    max_decel: [-1.0, -1.0, -2.0]
+    odom_topic: /alfie/odom
+    odom_duration: 0.1
+    deadband_velocity: [0.0, 0.0, 0.0]
+    velocity_timeout: 1.0
+
+/alfie/nav/map_saver:
+  ros__parameters:
+    save_map_timeout: 5.0
+    free_thresh_default: 0.25
+    occupied_thresh_default: 0.65
+    map_subscribe_transient_local: True

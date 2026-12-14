@@ -131,8 +131,8 @@ class AlfieTeleopVRNode(Node):
         self.head_pitch_sign = param('head_pitch_sign', -1.0, '+1: headset pitch passes through unchanged')
         self.head_roll_sign = param('head_roll_sign', -1.0, '+1: headset roll passes through unchanged')
         # Joystick velocity scaling (acceleration limiting is done by command_mux)
-        self.max_linear_vel = param('max_linear_vel', 0.15, 'Max joystick linear speed (m/s)')
-        self.max_angular_vel = param('max_angular_vel', 0.5, 'Max joystick rotation speed (rad/s)')
+        self.max_linear_vel = param('max_linear_vel', 0.30, 'Max joystick linear speed (m/s)')
+        self.max_angular_vel = param('max_angular_vel', 1.0, 'Max joystick rotation speed (rad/s)')
         self.groot_takeover = bool(param(
             'groot_takeover', True,
             'While a GR00T run is active, release VR control (observe) and take over '
@@ -816,7 +816,14 @@ def main():
 
     ok = rclpy.ok() and node.initialize_controllers()
 
-    executor = MultiThreadedExecutor(num_threads=3)
+    # The events executor (see alfie_bringup/spin.py). No callback here blocks
+    # (the VR server has its own thread), so nothing needed the three threads,
+    # and the MultiThreadedExecutor cost ~30% of a core with no headset on.
+    try:
+        from rclpy.experimental import EventsExecutor
+        executor = EventsExecutor()
+    except ImportError:
+        executor = MultiThreadedExecutor(num_threads=3)
     executor.add_node(node)
     try:
         if ok:

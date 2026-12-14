@@ -1,0 +1,19 @@
+# Only what GR00T was trained to pick (soda cans) for now.
+name: bring_that
+title: bring that soda can
+kind: errand
+description: >-
+  Fetch the soda can someone is pointing at: drive there, pick it up, bring
+  it back and hand it over. For "bring me that" while pointing at a can.
+triggers: [bring, that, pointing, fetch, can]
+limit_s: 900
+steps:
+  - go: pointed
+  - task: pick_up_soda_can
+  - hold: true
+  - return: start
+  - hand_over: "Here you go. Take it and say thanks, and I'll let go."
+say:
+  done: "There you go."
+  kept: "I'll keep holding it. Say 'let go' when you want it."
+  failed: "I couldn't bring it: {why}."

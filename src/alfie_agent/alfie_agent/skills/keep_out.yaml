@@ -1,0 +1,17 @@
+# A no-go zone just ahead of Alfie (alfie_nav guard draws it into Nav2's
+# keepout filter): say it standing in the doorway, facing in.
+name: keep_out
+title: keep out of here
+kind: errand
+description: >-
+  Never drive past the spot right in front of you (a doorway, the top of the
+  stairs). For "don't go past here", "stay out of this room", "don't go in
+  there". Name it after the place if the user says one.
+triggers: [stay, out, past, keep, never, block]
+params:
+  name: {type: string, default: "no-go zone", description: "what to call it, e.g. 'office door'"}
+steps:
+  - block: "{name}"
+say:
+  done: "OK, I won't go past here."
+  failed: "I couldn't mark that: {why}."

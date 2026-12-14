@@ -1,0 +1,16 @@
+name: tell_everyone
+title: tell everyone
+kind: errand
+description: >-
+  Go room to room saying something to everyone, then come back. For "tell
+  everyone dinner is ready", "let the whole house know we're leaving".
+triggers: [everyone, everybody, whole, house, all]
+limit_s: 1200
+params:
+  message: {type: string, description: "what to say in each room, e.g. 'Dinner is ready!'"}
+steps:
+  - tour: "{message}"
+  - return: start
+say:
+  done: "I told everyone: I went to the {visited}."
+  failed: "I couldn't tell everyone: {why}."

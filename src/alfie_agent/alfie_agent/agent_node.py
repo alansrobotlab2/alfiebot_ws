@@ -67,6 +67,7 @@ The voice behaviour is ported from lloyd's 2026-09/10 voice rework
 """
 import dataclasses
 import json
+import math
 import threading
 import time
 from datetime import datetime, timezone
@@ -81,7 +82,7 @@ from alfie_msgs.srv import Detect, EnrollFace, EnrollSpeaker, RenamePerson
 from std_srvs.srv import Trigger
 
 from alfie_agent import conversation as convo
-from alfie_agent import harness, memory, prompt_builder, tools
+from alfie_agent import activity, harness, head_motion, memory, prompt_builder, tools
 from alfie_agent.ambient import Ambient, where as where_in_view
 from alfie_agent.attention import Attention, FaceObs
 from alfie_agent.body import Body
@@ -121,6 +122,11 @@ OPEN_HEARTBEAT_S = 1.0
 # `wakeword/detection` key for a closed conversation (led_behavior: red flash;
 # idle_behavior: eye blink).
 CLOSED_DETECTION = 'closed'
+# ... and for a conversation opened without the wake word: a wave, a greeting
+# or announcement that leaves him listening, a question he asks, an attention
+# or transcript wake (led_behavior: green flash; idle_behavior: eye blink, the
+# same signs the wake word gets from wakeword_node).
+LISTENING_DETECTION = 'listening'
 
 
 class AgentNode(Node):
@@ -226,6 +232,28 @@ class AgentNode(Node):
             self.declare_parameter('faithful_history', False).value)
         self.warm_episode = bool(
             self.declare_parameter('warm_episode', False).value)
+        # quiet_during_groot: while a GR00T policy runs it has the GPU. The
+        # hard-wired motion stop still works (CPU ASR, no LLM); nothing else
+        # reaches the LLM or TTS: transcripts and wakes are logged, not
+        # answered; announcements and the sign-off wait for the run to end;
+        # memory compaction and the episode warm-up wait too. A reply already
+        # running when the run starts (usually the one that started it) ends
+        # normally.
+        self.quiet_during_groot = bool(
+            self.declare_parameter('quiet_during_groot', True).value)
+        # pin_prefix_only (2026-12-12; needs mlc-llm's
+        #   debug_config.system_prompt_prefix_only): pin and warm with the system
+        #   prompt alone, cached up to the end of its text, instead of
+        #   [system, 'hi']. Today's dummy 'hi' turn has to be rolled back out of the
+        #   model's recurrent state on every first turn (13 tokens), and that
+        #   rollback is what forces the server's max_history_size to 16. With this
+        #   on nothing is rolled back, so the server can run max_history_size=4:
+        #   2.4 GB less GPU memory and ~16 ms less time to first token (measured
+        #   2026-12-08). Turn this on BEFORE lowering max_history_size: with the
+        #   'hi' pin and a ring under 14 the first turn of every conversation
+        #   silently prefills the whole system prompt cold. Default off.
+        self.pin_prefix_only = bool(
+            self.declare_parameter('pin_prefix_only', False).value)
         self.recent_window_min = int(
             self.declare_parameter('recent_window_min', 30).value)
         self.recent_max_items = int(
@@ -350,7 +378,10 @@ class AgentNode(Node):
         self._announcements = []
         self.body = Body(self, announce=self._announce,
                          estopped=lambda: self._estopped,
-                         head_enabled=head_enabled)
+                         head_enabled=head_enabled,
+                         speech_busy=lambda: bool(self._announcements) or self._speaking)
+        self.body.on_event = self._on_body_event
+        self._attach_navigation()
 
         # --- brain: tools, system prompt, LLM client ---
         tools.configure(self.vault_root, qmd_url=qmd_url,
@@ -517,13 +548,34 @@ class AgentNode(Node):
 
     def on_wake(self, msg):
         phrase = (msg.data or '').strip().lower()
-        self._open_conversation(f"wake '{phrase}'")
+        if self._groot_quiet():
+            # No conversation (its warm-up is an LLM prefill); a stop word
+            # still stops the run without one (on_asrresult step 0).
+            self.get_logger().info(f"GR00T run: wake '{phrase}' not opening a conversation")
+            return
+        # wakeword_node has already flashed the ring and blinked the eyes.
+        self._open_conversation(f"wake '{phrase}'", signal=False)
 
-    def _open_conversation(self, why):
+    def _groot_quiet(self):
+        """Return True while a GR00T run has the GPU: no LLM, no TTS (quiet_during_groot)."""
+        return self.quiet_during_groot and self.body.groot_active()
+
+    def _signal_listening(self, why):
+        """Show that Alfie is listening now, as the wake word does: the ring
+        flashes green and the eyes blink (any thread)."""
+        d = String()
+        d.data = LISTENING_DETECTION
+        self.detection_pub.publish(d)
+        self.get_logger().info(f'Listening ({why}).')
+
+    def _open_conversation(self, why, signal=True):
         """Open (or extend) the listening window; a closed window starts a new
-        episode with the recent-memory window folded into its system prompt."""
+        episode with the recent-memory window folded into its system prompt.
+        ``signal``: show a newly opened window on the ring and the eyes."""
         now = time.monotonic()
         fresh = not self._window_open(now)
+        if fresh and signal:
+            self._signal_listening(why)
         self._listen_until = max(self._listen_until, now + self.followup_window_s)
         self._wake_time = now
         self._wake_fresh = fresh
@@ -546,7 +598,7 @@ class AgentNode(Node):
                 self._episode_turns = []
                 self._episode_model_groups = []
                 self._episode_system_prompt = episode_prompt
-            if self.warm_episode:
+            if self.warm_episode and not self._groot_quiet():
                 threading.Thread(target=self._warm_episode_prefix,
                                  args=(episode_prompt,), daemon=True).start()
             self._lost = 0
@@ -667,6 +719,19 @@ class AgentNode(Node):
             self._paused = False
             self._cancel_active('motion stop')
             self._announce('Stopped.')
+            return
+
+        # 0b. An errand asked someone a question and is waiting for the answer
+        #     (no wake word; his own question echoing back doesn't count).
+        if text and self.body.wants_reply() and not self._is_echo(text, now):
+            self.get_logger().info(f'Errand answer: {text!r}')
+            self.body.give_reply(text)
+            return
+
+        # 0c. A GR00T run has the GPU: only the stop above gets through. Not
+        #     answered, not queued: by the time the run ends it is stale.
+        if text and self._groot_quiet():
+            self.get_logger().info(f'GR00T run: not answering {text!r}')
             return
 
         # 1. A paused reply is waiting on exactly this decision.
@@ -896,13 +961,17 @@ class AgentNode(Node):
                 self._resume('pause cap')
         if self._greet is not None:
             self._maybe_greet(now)
+        if getattr(self, 'senses', None) is not None:
+            self.senses.tick()
+        # A GR00T run holds what is said unprompted until it ends.
+        quiet = self._groot_quiet()
         # The sign-off after a closer; the window stays shut behind it.
         if self._signoff is not None and now >= self._signoff[1] and not (
-                self._turn_running or self._speaking or self._paused):
+                quiet or self._turn_running or self._speaking or self._paused):
             line, self._signoff = self._signoff[0], None
             self._speak_announcement(line, listen=False)
         # Announcements (timers, task timeouts) wait for Alfie to be idle.
-        if self._announcements and not (self._turn_running or self._speaking
+        if self._announcements and not (quiet or self._turn_running or self._speaking
                                         or self._paused):
             self._speak_announcement(self._announcements.pop(0))
         # Fillers: cover silence, never an answer.
@@ -1053,6 +1122,8 @@ class AgentNode(Node):
         now = time.monotonic()
         if not listen or now < self._quiet_until:
             return
+        if not self._window_open(now):
+            self._signal_listening('announcement')
         self._closed = False
         self._listen_until = max(self._listen_until, now + self.followup_window_s)
 
@@ -1105,6 +1176,15 @@ class AgentNode(Node):
         around = self.ambient.line() if self.ambient_enabled else ''
         if around:
             model_text = f'{around}\n{model_text}'
+        # What the body is doing, whoever started it (a wave, a timer, an
+        # operator), and what ended lately: the model has no other way to know.
+        try:
+            doing = activity.describe(self.body.activity())
+        except Exception as e:  # noqa: BLE001 - best effort, like the prefetch
+            self.get_logger().warn(f'activity line failed: {e}')
+            doing = ''
+        if doing:
+            model_text = f'{doing}\n{model_text}'
         if context:
             model_text = f'{context}\n\n{model_text}'
         self.convlog.event('turn', turn=my_turn, heard=text,
@@ -1283,6 +1363,7 @@ class AgentNode(Node):
         d = resp.detections
         return {
             "prompt": d.prompt,
+            "stamp": d.header.stamp.sec + d.header.stamp.nanosec * 1e-9,
             "source_topic": d.source_topic,
             "width": d.image_width,
             "height": d.image_height,
@@ -1309,6 +1390,158 @@ class AgentNode(Node):
         if resp is None:
             return {"error": f"{what} call failed."}
         return resp
+
+    def _attach_navigation(self):
+        """Errands (errand.py): named places on the house map, Nav2 goals and
+        who is where. Needs alfie_nav; errands refuse to start without it."""
+        if not bool(self.declare_parameter('errands_enabled', True).value):
+            return
+        nav_map = str(self.declare_parameter('nav_map', 'home').value)
+        try:
+            from alfie_agent.navigation import Eyes, Navigation
+            from alfie_nav import keepout
+            from alfie_nav.places import PlaceStore, map_path
+        except ImportError as e:
+            self.get_logger().warn(f'errands disabled: {e}')
+            return
+        from alfie_nav import objects
+        places = PlaceStore(map_path(nav_map))
+        nav = Navigation(self, places, zones=keepout.ZoneStore(keepout.map_path(nav_map)),
+                         objects=objects.ObjectStore(objects.map_path(nav_map)))
+        backend = self._people_backend()
+        eyes = Eyes(self, nav, backend['list_faces'], backend['list_pets'],
+                    head_yaw=lambda: (self.body.head_pose() or [None])[0])
+        self.body.attach_navigation(nav, eyes, caller=self._caller_hint,
+                                    detect=self._nanoowl_detect)
+        self._attach_senses(nav, eyes)
+        self.get_logger().info(f'Errands: map {nav_map!r}, places '
+                               f'{", ".join(places.names()) or "none yet"}')
+
+    def _attach_senses(self, nav, eyes):
+        """Reactions to alfie_senses: sounds, waves, someone lying down (senses.py),
+        and the ``noticed`` tool."""
+        from alfie_agent import senses as senses_mod
+        from alfie_agent.tools import robot as robot_tool
+        self.notify_url = str(self.declare_parameter('notify_url', '').value)
+        wave = str(self.declare_parameter('wave_action', 'come').value)
+
+        def where():
+            if not nav.localized():
+                return None
+            pose = nav.pose()
+            if pose is None:
+                return None
+            return (pose, {n: nav.places.poses(n) for n in nav.places.names()},
+                    nav.places.nearest(pose[0], pose[1])[0])
+
+        def come(caller):
+            if nav.ready():
+                return {'error': 'no navigation'}
+            res = self.skills.resolve('come_here', {}) if self.skills else {}
+            if 'plan' not in res:
+                return {'error': 'no come_here skill'}
+            who = caller.get('name') or 'someone'
+            res = self.body.run_errand(res['plan'], caller_override=caller,
+                                       origin=f'{who} waved at you')
+            if res.get('ok'):
+                # The wave ack already flashed "listening": make it true, so
+                # "no, stay there" needs no wake word (the stop word never did).
+                self._open_conversation(f'wave from {who}', signal=False)
+            return res
+
+        def look(bearing):
+            if not self.body.task_running():
+                self.body.look(math.degrees(bearing), None, relative=False, hold_s=3.0)
+
+        self.senses = senses_mod.Senses(
+            announce=self._senses_say, idle=self._senses_idle, look=look, where=where,
+            come=come, ask=self.body.ask_person, notify=self._notify,
+            log=lambda m: self.get_logger().info(m), wave_action=wave,
+            ack=lambda: self._signal_listening('wave'))
+        eyes.on_bodies = self.senses.on_bodies
+        from alfie_msgs.msg import SoundEvent
+        self.create_subscription(
+            SoundEvent, 'sound_events',
+            lambda m: self.senses.on_sound(m.label, m.score,
+                                           m.bearing if m.has_bearing else None), 10)
+
+        def where_is(what):
+            from alfie_nav.objects import canonical
+            spots = nav.objects.where(what)
+            if not spots:
+                return {'seen': False, 'what': canonical(what),
+                        'note': "not seen yet; the find_object skill searches the house"}
+            now = time.time()
+            return {'seen': True, 'what': canonical(what), 'spots': [
+                {'place': sp.get('place') or 'no named place nearby',
+                 'height_m': round(sp.get('z', 0.0), 1),
+                 'ago_min': round((now - sp.get('t', now)) / 60)} for sp in spots]}
+
+        def pointing():
+            got = eyes.pointed()
+            if got is None:
+                return {'pointing': False, 'note': "I didn't see anyone point in the last 20 s"}
+            x, y, name = got
+            near = nav.places.nearest(x, y)[0]
+            return {'pointing': True, 'who': name or 'someone',
+                    'near': near or 'no named place', 'skill': 'go_there or bring_that'}
+
+        robot_tool.configure_noticed({'heard': self.senses.heard, 'where_is': where_is,
+                                      'pointing': pointing})
+
+    def _on_body_event(self, text):
+        """Something the body did or that happened to it (Body._event, any
+        thread): logged, and kept in the open conversation's record."""
+        self.get_logger().info(f'activity: {text}')
+        if self.convlog.path is not None:
+            self.convlog.event('activity', text=text)
+
+    def _senses_idle(self):
+        return not (not self._llm_ready or self._turn_running or self._speaking
+                    or self._paused or self._vad_speech or self._announcements
+                    or self._estopped or self.body.task_running()
+                    or self.body.groot_active() or time.monotonic() < self._quiet_until)
+
+    def _senses_say(self, text, listen=False, urgent=False):
+        """Announce for senses.py: urgent ones go first and cut off a reply."""
+        if urgent:
+            self._announcements.insert(0, text)
+            if self._turn_running or self._speaking:
+                self.tts_stop_pub.publish(Empty())
+                self._cancel_active('urgent: ' + text)
+        else:
+            self._announcements.append(text)
+
+    def _notify(self, text):
+        """Push an urgent message off the robot: a POST of {"title", "message"}
+        to ``notify_url`` (ntfy, a home-automation webhook...), when set."""
+        self.get_logger().warn(f'NOTIFY: {text}')
+        url = self.notify_url
+        if not url:
+            return
+
+        def post():
+            import json
+            import urllib.request
+            try:
+                req = urllib.request.Request(
+                    url, data=json.dumps({'title': 'Alfie', 'message': text}).encode(),
+                    headers={'Content-Type': 'application/json'})
+                urllib.request.urlopen(req, timeout=5).read()
+            except Exception as e:   # noqa: BLE001 - best effort
+                self.get_logger().warn(f'notify failed: {e}')
+        threading.Thread(target=post, daemon=True).start()
+
+    def _caller_hint(self):
+        """Who made the request being handled and where their voice came from
+        (body frame, rad CCW+), for "come here" / "follow me"."""
+        name = '' if self._heard_speaker in ('', UNKNOWN_VOICE) else self._heard_speaker
+        bearing = None
+        utt = self._heard_utt
+        if utt is not None and utt.bearing is not None:
+            head = self.body.head_pose()
+            bearing = utt.bearing + (head_motion.YAW_SIGN * head[0] if head else 0.0)
+        return {'name': name, 'bearing': bearing}
 
     def _people_backend(self):
         """Service calls behind tools/people.py (voices: alfie_asr; faces: alfie_face)."""
@@ -1528,6 +1761,8 @@ class AgentNode(Node):
         """
         self.convlog.maybe_purge()
         now = time.monotonic()
+        if self._groot_quiet():
+            return                          # summarizing is an LLM call: after the run
         with self._lock:
             if self._window_open(now):
                 return                      # window still open / turn running
@@ -1573,6 +1808,23 @@ class AgentNode(Node):
         # BASE prompt is stable and still resident, so the next wake's first turn
         # forks from it regardless. (The pin outlives summarize's transient sequence.)
 
+    def _cache_system_prompt(self, system_prompt, *, pinned, is_current):
+        """Put a system prompt into the server's prefix cache (one max_tokens=1 request).
+
+        Default: ``[system_prompt, 'hi']``. With ``pin_prefix_only`` the request is
+        the system prompt alone and asks the server to stop at the end of its text
+        (``debug_config.system_prompt_prefix_only``), so later turns continue the
+        cached sequence instead of rolling the 'hi' turn back out of it.
+        """
+        messages = [{"role": "system", "content": system_prompt}]
+        debug_config = {"pinned_system_prompt": True} if pinned else {}
+        if self.pin_prefix_only:
+            debug_config["system_prompt_prefix_only"] = True
+        else:
+            messages.append({"role": "user", "content": "hi"})
+        self.llm.stream_completion(messages, is_current=is_current, max_tokens=1,
+                                   debug_config=debug_config or None)
+
     def _warm_episode_prefix(self, episode_prompt):
         """Prefill the episode prompt at wake, before the user finishes speaking.
 
@@ -1585,10 +1837,8 @@ class AgentNode(Node):
         if episode_prompt == self.system_prompt or self._generating:
             return
         try:
-            self.llm.stream_completion(
-                [{"role": "system", "content": episode_prompt},
-                 {"role": "user", "content": "hi"}],
-                is_current=lambda: True, max_tokens=1)
+            self._cache_system_prompt(episode_prompt, pinned=False,
+                                      is_current=lambda: True)
         except Exception as e:
             self.get_logger().warn(f'episode warm-up failed: {e}')
 
@@ -1613,13 +1863,8 @@ class AgentNode(Node):
         if self._generating:
             return
         try:
-            self.llm.stream_completion(
-                [{"role": "system", "content": self.system_prompt},
-                 {"role": "user", "content": "hi"}],
-                is_current=lambda: not self._generating,
-                max_tokens=1,
-                debug_config={"pinned_system_prompt": True},
-            )
+            self._cache_system_prompt(self.system_prompt, pinned=True,
+                                      is_current=lambda: not self._generating)
             self.get_logger().info('Base system prompt pinned (resident fork parent).')
         except Exception as e:
             self.get_logger().warn(f'prefix pin failed: {e}')
@@ -1628,8 +1873,19 @@ class AgentNode(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = AgentNode()
+    # The events executor (see alfie_bringup/spin.py): with ~60 subscriptions,
+    # clients and timers, rclpy's default executor spent ~45% of a core
+    # rebuilding its wait set on every state message. Still one thread: tool
+    # workers keep using call_async and wait on the future.
     try:
-        rclpy.spin(node)
+        from rclpy.experimental import EventsExecutor
+        executor = EventsExecutor()
+    except ImportError:
+        from rclpy.executors import SingleThreadedExecutor
+        executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    try:
+        executor.spin()
     except KeyboardInterrupt:
         pass
     finally:

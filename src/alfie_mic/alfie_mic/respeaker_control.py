@@ -5,6 +5,17 @@ Responsibilities:
   * Apply DSP tuning (AGC / echo suppression) once at startup.
   * Poll direction-of-arrival and publish it on /respeaker/doa.
   * Drive the 12-LED ring from /respeaker/led_command.
+  * With `stop_button` (default on) the mute button is Alfie's stop button
+    (stop_button.py). The red mute LED means "stopped":
+      - pressed while running: engages the command_mux e-stop, cuts speech,
+        and holds respeaker/stop_button (latched Bool) true, which keeps TTS
+        quiet until it is pressed again;
+      - an e-stop from anywhere else (tilt, servo fault, joystick) lights the
+        LED too, by setting the board's mute line from here;
+      - pressed while the LED is lit: clears the e-stop, whoever engaged it.
+    The mute line cuts the mic in hardware, so Alfie is deaf while stopped.
+    A press is read from the mute line and from the button itself; why both
+    is in stop_button.py.
 
 This is the *single* owner of the pyusb control handle. Audio capture
 (audio_publisher) goes through ALSA and does not touch USB control, so the two
@@ -14,15 +25,18 @@ import errno
 import math
 import re
 import subprocess
+import time
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rcl_interfaces.msg import SetParametersResult
 
-from std_msgs.msg import Float32MultiArray, Header, UInt32MultiArray
+from std_msgs.msg import Bool, Empty, Float32MultiArray, Header, UInt32MultiArray
+from std_srvs.srv import Trigger
 from alfie_msgs.msg import Doa, LedCommand
 
+from alfie_mic import stop_button
 from alfie_mic.xvf3800 import respeaker as xvf3800
 
 # Fixed DSP tuning applied once at startup. See xvf3800/respeaker.py.
@@ -57,6 +71,20 @@ XVF3800_PCM_CONTROLS = ("PCM,0", "PCM,1")
 XVF3800_PCM_MAX = 60
 
 DOA_POLL_HZ = 10.0
+
+# Stop button (the board's mute button). Its own, fast poll: two transfers,
+# under 2 ms. A press the board does not latch on its mute line is only seen
+# while the button is down (130-260 ms for a deliberate press, measured).
+BUTTON_POLL_HZ = 50.0
+MUTE_GPO_INDEX = 1      # GPO_READ_VALUES order: X0D11, X0D30 (mute line), ...
+BUTTON_GPI_INDEX = 0    # GPI_READ_VALUES order: X1D09 (the button, low while held), ...
+MUTE_PIN = 30           # GPO_WRITE_VALUE [pin, level]
+# Say so when two polls are further apart than this: a press that fell wholly
+# inside such a gap can go unseen.
+POLL_STALL_S = 0.1
+# After the button asks for the clear, keep asking command_mux for the reset
+# this long (it may be restarting), then give up and say so.
+RESET_RETRY_S = 5.0
 
 # The board re-enumerates on a power blip or replug, which invalidates the pyusb
 # handle permanently: every transfer then fails with ENODEV and the node would
@@ -104,6 +132,28 @@ class ReSpeakerControl(Node):
         self.doa_colors_sub = self.create_subscription(
             UInt32MultiArray, 'respeaker/led_doa_colors', self._on_doa_colors, 10)
 
+        # Stop button (the board's mute button; see the module docstring).
+        self._latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                                   durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self._stop = stop_button.StopButton()
+        self._pressed_sent = None    # what respeaker/stop_button last said
+        self._estop_sent = False     # our latched `estop` sample is out there
+        self._reset_deadline = None  # a reset is owed to command_mux until then
+        self._last_poll = None
+        self.stop_button = bool(self.declare_parameter('stop_button', True).value)
+        if self.stop_button:
+            self.pressed_pub = self.create_publisher(
+                Bool, 'respeaker/stop_button', self._latched)
+            self.estop_pub = self.create_publisher(Empty, 'estop', self._latched)
+            # The same hard stop as the spoken "stop": TTS cuts off, the agent
+            # drops its turn and stops its task.
+            self.barge_pub = self.create_publisher(
+                Empty, 'barge_in',
+                QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT))
+            self.reset_cli = self.create_client(Trigger, 'estop_reset')
+            self.create_subscription(Bool, 'estop_state', self._on_estop_state,
+                                     self._latched)
+
         if not self._connect():
             self.get_logger().error(
                 'reSpeaker XVF3800 not found on USB (2886:001a). '
@@ -114,6 +164,7 @@ class ReSpeakerControl(Node):
             self._apply_playback_gain()
 
         self.create_timer(1.0 / DOA_POLL_HZ, self._poll_doa)
+        self.create_timer(1.0 / BUTTON_POLL_HZ, self._poll_button)
         self.create_timer(RECONNECT_PERIOD_S, self._reconnect)
 
     # ------------------------------------------------------------------
@@ -133,6 +184,7 @@ class ReSpeakerControl(Node):
         self.mic = mic
         self._usb_fails = 0
         self._led_last = {}
+        self._stop.reset()      # the board forgets the mute on re-enumeration
         try:
             version = '.'.join(str(v) for v in self.mic.read("VERSION"))
             self.get_logger().info(f'reSpeaker XVF3800 found, firmware {version}')
@@ -282,6 +334,102 @@ class ReSpeakerControl(Node):
         out.data = ([float(math.degrees(a)) for a in az] + [float(e) for e in en]
                     + [float(math.degrees(a)) for a in sel])
         self.beams_pub.publish(out)
+
+    # ------------------------------------------------------------------
+    # stop button
+    # ------------------------------------------------------------------
+    def _poll_button(self):
+        if not self.stop_button:
+            return
+        # Before the reading: a reset asked for on one poll goes out on the
+        # next, so TTS has unmuted before command_mux's "E-stop cleared".
+        self._send_owed_reset()
+        if self.mic is None:
+            self._last_poll = None
+            return
+        try:
+            line = bool(self.mic.read("GPO_READ_VALUES")[MUTE_GPO_INDEX])
+            down = not self.mic.read("GPI_READ_VALUES")[BUTTON_GPI_INDEX]
+        except Exception as e:
+            self._note_usb_error('stop button read', e)
+            self._last_poll = None
+            return
+        now = time.monotonic()
+        if self._last_poll is not None and now - self._last_poll > POLL_STALL_S:
+            self.get_logger().warn(
+                f'stop button poll stalled {1000 * (now - self._last_poll):.0f} ms',
+                throttle_duration_sec=30.0)
+        self._last_poll = now
+        self._act(self._stop.reading(line, down, now), now)
+
+    def _on_estop_state(self, msg: Bool):
+        now = time.monotonic()
+        self._act(self._stop.estop_state(msg.data, now), now)
+
+    def _act(self, action, now):
+        """Carry out what stop_button.StopButton decided, then set the LED."""
+        if action == stop_button.HOLD:
+            self._reset_deadline = None
+            self._publish_pressed()     # first: TTS mutes, the reason is known
+            self._engage('stop button pressed')
+            self.barge_pub.publish(Empty())
+        elif action == stop_button.CLEAR:
+            self.get_logger().warn('stop button pressed: clearing the e-stop')
+            self._reset_deadline = now + RESET_RETRY_S
+        elif action == stop_button.REENGAGE:
+            # A pressed stop button can't be reset from elsewhere (joystick,
+            # voice, a restarted command_mux).
+            self._engage('e-stop reset while the stop button holds it')
+        self._publish_pressed()
+        want = self._stop.line_wanted(now, self._reset_deadline is not None)
+        if want is not None and want != self._stop.line and self.mic is not None:
+            self._write_mute(want)
+
+    def _publish_pressed(self):
+        pressed = self._stop.pressed
+        if pressed is None or pressed == self._pressed_sent:
+            return
+        self._pressed_sent = pressed
+        self.pressed_pub.publish(Bool(data=pressed))
+        if not pressed and self._estop_sent:
+            self._forget_estop()
+
+    def _engage(self, why):
+        self.get_logger().warn(f'{why}: e-stop engaged')
+        self.estop_pub.publish(Empty())
+        self._estop_sent = True
+
+    def _forget_estop(self):
+        """Drop our latched `estop` sample by starting a new publisher.
+
+        A latched publisher replays its last sample to every late subscriber:
+        left alone, a command_mux restarted hours after the button was released
+        would come up stopped by that old press.
+        """
+        self.destroy_publisher(self.estop_pub)
+        self.estop_pub = self.create_publisher(Empty, 'estop', self._latched)
+        self._estop_sent = False
+
+    def _send_owed_reset(self):
+        if self._reset_deadline is None:
+            return
+        if self.reset_cli.service_is_ready():
+            self.reset_cli.call_async(Trigger.Request())
+            self._reset_deadline = None
+        elif time.monotonic() > self._reset_deadline:
+            self.get_logger().error(
+                'estop_reset service not available (is command_mux up?); '
+                'the e-stop was not cleared')
+            self._reset_deadline = None
+
+    def _write_mute(self, muted):
+        """Set the board's mute line (red LED, mic cut) ourselves."""
+        try:
+            self.mic.write("GPO_WRITE_VALUE", [MUTE_PIN, int(muted)])
+        except Exception as e:
+            self._note_usb_error(f'mute line write {int(muted)}', e)
+            return
+        self._stop.wrote(muted, time.monotonic())
 
     def _on_led_command(self, msg: LedCommand):
         if self.mic is None:

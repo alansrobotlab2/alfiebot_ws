@@ -67,24 +67,33 @@ cd alfiebot_ws
 # Install dependencies
 rosdep install --from-paths src --ignore-src -r -y
 
-# Build the workspace
-colcon build --symlink-install
+# Build the workspace (plain build; --symlink-install breaks respawning launches)
+colcon build
 
-# Source the workspace
-source install/setup.zsh
+# ROS 2 Jazzy, the workspace and Alfie's shared ROS settings, in one script
+echo 'source ~/alfiebot_ws/alfie_env.sh' >> ~/.zshrc && source ~/.zshrc
+
+# Install the bringup services (start at boot, no sudo)
+systemd/install.sh
 ```
 
 ### Running Alfiebot
 
-```bash
-# Launch the complete system
-ros2 launch alfie_bringup alfiebot.launch.py
+Alfie starts by himself at boot: bringup runs as twelve user services, one
+per group of nodes (body, camera, depth, nav, agent, GR00T, ...), so any group
+can be restarted without taking the robot down.
 
-# Or launch individual components as needed
-ros2 run alfie_asr asr_node
-ros2 run alfie_llm llm_node
-ros2 run alfie_tts tts_node
+```bash
+alfie status            # every group and its state
+alfie restart depth     # one group; the rest keeps running
+alfie stop agent        # free the LLM's ~25 GB for GR00T or depth work
+alfie logs camera       # follow a group's log
+alfie stop / alfie start
 ```
+
+Groups and details: [systemd/README.md](systemd/README.md). For a run in a
+terminal instead, `alfie stop` first, then
+`ros2 launch alfie_bringup alfie_bringup.py`.
 
 ---
 

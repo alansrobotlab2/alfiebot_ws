@@ -1,0 +1,11 @@
+name: let_go
+title: let go
+kind: errand
+description: >-
+  Open the gripper and let go of what you're holding. For "let go", "drop
+  it", "you can let go now".
+triggers: [let, go, release, drop]
+steps:
+  - release: true
+say:
+  done: "OK, I let go."

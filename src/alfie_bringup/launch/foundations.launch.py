@@ -64,7 +64,7 @@ def generate_launch_description():
     odom_tf = Node(
         package='alfie_bringup', executable='odom_tf_broadcaster',
         name='odom_tf_broadcaster', output='screen',
-        parameters=[{'base_frame': 'base_footprint'}],
+        parameters=[{'base_frame': 'base_footprint', 'republish_topic': 'odom'}],
         remappings=tf_remaps,
         condition=UnlessCondition(use_ekf),
     )
@@ -76,7 +76,7 @@ def generate_launch_description():
     ekf = Node(
         package='robot_localization', executable='ekf_node', name='ekf_filter_node',
         output='screen', parameters=[ekf_yaml],
-        remappings=tf_remaps,
+        remappings=tf_remaps + [('odometry/filtered', 'odom')],
         condition=IfCondition(use_ekf),
     )
 

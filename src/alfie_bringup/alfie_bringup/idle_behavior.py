@@ -54,6 +54,7 @@ import types
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+from alfie_bringup.spin import spin
 from rcl_interfaces.msg import SetParametersResult
 
 from std_msgs.msg import Bool, Empty, Float32, Float32MultiArray, String
@@ -211,7 +212,8 @@ class IdleBehaviorNode(Node):
         self.declare_parameter('nod_refractory_sec', 0.35)  # min time between beats
         self.declare_parameter('nod_onset_ratio', 0.5)     # beat when env > ratio * recent peak
         self.declare_parameter('nod_min_level', 0.01)      # RMS floor (ignore near-silence)
-        self.declare_parameter('higher_head_sources', ['init', 'tool', 'vr', 'groot', 'agent'])
+        self.declare_parameter('higher_head_sources',
+                               ['init', 'tool', 'vr', 'groot', 'nav', 'agent'])
         self.declare_parameter('higher_source_timeout', 0.5)
 
         g = self.get_parameter
@@ -310,7 +312,9 @@ class IdleBehaviorNode(Node):
         self.eye_ack_until = 0.0
         self.eye_ack_timer = None
         if self.eyes_enabled and self.eye_ack_sec > 0.0:
-            # wakeword/detection carries wake, cancel ("stop") and energy barge-in;
+            # wakeword/detection carries wake, cancel ("stop") and energy barge-in,
+            # and the agent's "closed" and "listening" (a conversation it opened
+            # without the wake word: a wave, a greeting, a question of its own);
             # barge_in[/soft] also catches interrupts raised by other nodes.
             self.create_subscription(
                 String, 'wakeword/detection', lambda _m: self._eye_ack(), 10)
@@ -1050,7 +1054,7 @@ def main(args=None):
     rclpy.init(args=args)
     node = IdleBehaviorNode()
     try:
-        rclpy.spin(node)
+        spin(node)               # the events executor: 44% -> 26% of a core
     except KeyboardInterrupt:
         pass
     finally:

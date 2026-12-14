@@ -100,13 +100,35 @@ def test_yaml_loads_as_camera_info(views, tmp_path):
 
 def test_coverage_finishes_and_asks_for_what_is_missing(views):
     cov = cc.Coverage(sb.SIZE, sb.PITCH, sb.PITCH, min_views=10)
-    assert 'Board to the' in cov.next_request()
+    assert cov.goal() == ('cell', (2, 1))
     cov.add(views[0][0], views[1][0])
     assert not cov.is_new(views[0][0])
     cov.cells[:] = 99
-    assert 'Tilt' in cov.next_request()
+    assert cov.goal() == ('tilt', 'left') and cov.remaining(cov.goal()) == cov.TILT_MIN
     cov.tilt = dict.fromkeys(cov.tilt, 9)
+    assert cov.goal() == ('near', None)
     cov.near = cov.far = 9
-    assert 'Keep going' in cov.next_request()
+    assert cov.goal() == ('any', None) and cov.remaining(cov.goal()) == 9
     cov.views = cov.views * 10
-    assert cov.next_request() is None
+    assert cov.goal() is None
+
+
+def test_scale_yaml_round_trip_and_baseline():
+    d = {'image_width': 352, 'image_height': 256, 'camera_name': 'right_wide',
+         'camera_matrix': {'rows': 3, 'cols': 3, 'data': [131.5, 0, 174.4, 0, 131.4, 120.0, 0, 0, 1]},
+         'distortion_model': 'plumb_bob',
+         'distortion_coefficients': {'rows': 1, 'cols': 5, 'data': [0.01, -0.03, 0, 0, 0.005]},
+         'rectification_matrix': {'rows': 3, 'cols': 3, 'data': [1, 0, 0, 0, 1, 0, 0, 0, 1]},
+         'projection_matrix': {'rows': 3, 'cols': 4,
+                               'data': [132.8, 0, 173.8, -7.9, 0, 132.8, 116.9, 0, 0, 0, 1, 0]}}
+    big = cc.scale_yaml(d, 800, 582)
+    assert big['camera_name'] == 'right_full'
+    p = big['projection_matrix']['data']
+    # Baseline (-P[3] / P[0]) is metric and must not change.
+    assert abs(-p[3] / p[0] - 7.9 / 132.8) < 1e-12
+    assert big['distortion_coefficients'] == d['distortion_coefficients']
+    back = cc.scale_yaml(big, 352, 256)
+    for a, b in zip(back['camera_matrix']['data'], d['camera_matrix']['data']):
+        assert abs(a - b) < 1e-9
+    assert cc.yaml_name('left', (800, 582)) == 'left_full.yaml'
+    assert cc.yaml_name('left', (352, 256)) == 'left.yaml'

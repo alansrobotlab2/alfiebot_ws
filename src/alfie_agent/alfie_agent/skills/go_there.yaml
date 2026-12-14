@@ -1,0 +1,12 @@
+name: go_there
+title: go where you pointed
+kind: errand
+description: >-
+  Drive to the spot someone is pointing at. For "go over there" or "go there"
+  said while pointing.
+triggers: [there, over, pointing, point]
+steps:
+  - go: pointed
+say:
+  done: "Here?"
+  failed: "I couldn't go there: {why}."

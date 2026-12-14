@@ -26,6 +26,7 @@ setup(
     entry_points={
         'console_scripts': [
             'wakeword_node = alfie_wakeword.wakeword_node:main',
+            'wakeword_recorder = alfie_wakeword.wakeword_recorder:main',
         ],
     },
 )

@@ -1,34 +1,54 @@
 #!/usr/bin/env python3
 """
-Stereo depth + occupancy mapping (Isaac ROS 4.6 light ESS + nvblox).
+Stereo depth + occupancy mapping (C-Fast-FoundationStereo or Isaac ROS 4.6 ESS + nvblox).
 
-    stereo_camera/{left,right}_wide (JPEG, 352x256 @ 30 fps)
-      -> stereo_decode   (pair, throttle to rate_hz, decode, calibrated CameraInfo)
+    stereo_camera/{left,right}_full (JPEG, 800x582 @ 30 fps)      stream:=full (default)
+    stereo_camera/{left,right}_wide (JPEG, 352x256 @ 30 fps)      stream:=wide
+      -> stereo_decode   (pair, throttle to rate_hz, or groot_rate_hz during a GR00T
+                          run; decode; calibrated CameraInfo)
       -> RectifyNode x2  (GPU)
-      -> light ESS       (format -> resize 480x288 -> normalize -> TensorRT -> decoder)
-      -> DisparityToDepth
-      -> nvblox          (TSDF in odom -> floor-plan grid on /alfie/depth/occupancy_grid)
+      -> stereo network  (format -> resize -> normalize -> TensorRT -> decoder)
+                         model:=fast_foundationstereo (default): C-Fast-FoundationStereo
+                         at 480x288, full stream only, no confidence output;
+                         model:=ess: ESS at 960x576 (full) or light ESS at 480x288 (wide)
+      -> DisparityToDepth (depth_raw)
+      -> depth_filter    (dark + edge + self filters -> depth, points; + motion gate
+                          -> depth_mapped)
+      -> nvblox          (depth_mapped; TSDF in odom -> floor-plan grid on /alfie/depth/occupancy_grid)
 
 Everything lives under /alfie/depth. Layers on top of the running bringup, which
 provides the camera streams, odom -> base_footprint and the robot TF (/alfie/tf).
 
-    ros2 run alfie_depth depth                 # supervised: restarts after a crash
+    ros2 run alfie_depth depth                 # supervised: restarts after a crash or a stall
     ros2 launch alfie_depth depth.launch.py    # one run; ends if the container dies
+    ros2 launch alfie_depth depth.launch.py stream:=wide      # the 352x256 GR00T stream
     ros2 launch alfie_depth depth.launch.py allow_uncalibrated:=true   # smoke test
+    ros2 launch alfie_depth depth.launch.py model:=ess    # the old network; see MODELS
 
-A container crash dumps core (apport, /var/crash) and ends the launch; the
-`depth` supervisor starts it again (~20 s to depth, the nvblox map restarts).
+A container crash dumps core (apport: every core in /var/lib/apport/coredump,
+a report in /var/crash only while no earlier one of the same program is
+there) and ends the launch; the `depth` supervisor starts it again (~10-20 s to depth, the nvblox map restarts). It also
+restarts a launch that is up without producing depth while camera frames
+arrive (supervise.py).
 
-The resize to 480x288 does not keep the 352:256 aspect; ResizeNode scales fx and fy
-separately so the depth stays metric, the network just sees a slightly stretched
-image. The GR00T server shares the GPU: keep rate_hz modest and check its RTT.
+Why full: depth error grows as z^2 / (f * baseline) per pixel of disparity error.
+On the 352-wide stream (f ~ 130 px, 6 cm baseline) 2 m is only ~4 px of disparity,
+and the floor measured 0.2 m high there (2026-12-05); the full eyes have 2.3x the
+focal length in pixels. Each stream has its own calibration YAMLs (left_full.yaml /
+left.yaml in alfie_bringup/config/stereo_calibration).
+
+The resize to the model size does not keep the image aspect; ResizeNode scales fx and
+fy separately so the depth stays metric, the network just sees a slightly stretched
+image. The GR00T server shares the GPU: keep rate_hz modest and check its RTT
+(groot_busy.py has the measurements).
 """
 
 import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, EmitEvent, LogInfo, RegisterEventHandler
+from launch.actions import (DeclareLaunchArgument, EmitEvent, LogInfo, OpaqueFunction,
+                            RegisterEventHandler)
 from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch.conditions import IfCondition
@@ -37,33 +57,91 @@ from launch_ros.actions import ComposableNodeContainer, LoadComposableNodes, Nod
 from launch_ros.descriptions import ComposableNode, ParameterValue
 
 NS = '/alfie/depth'
-IMAGE_W, IMAGE_H = 352, 256          # camera wide streams (GR00T size)
-MODEL_W, MODEL_H = 480, 288          # light ESS input
 ESS_DIR = os.path.expanduser(
     '~/isaac_ros/isaac_ros_assets/models/dnn_stereo_disparity/'
     'dnn_stereo_disparity_v4.1.0_onnx_trt10.16')
+FFS_DIR = os.path.expanduser('~/isaac_ros/isaac_ros_assets/models/fast_foundationstereo')
 TF_REMAPS = [('/tf', '/alfie/tf'), ('/tf_static', '/alfie/tf_static')]
+
+# stream: camera image size, ESS model, model input size, calibration YAML suffix
+STREAMS = {
+    'full': {'image': (800, 582), 'model': 'ess', 'model_size': (960, 576), 'yaml': '_full'},
+    'wide': {'image': (352, 256), 'model': 'light_ess', 'model_size': (480, 288), 'yaml': ''},
+}
+
+# The stereo network. ESS: its file depends on the stream (STREAMS 'model'),
+# emits disparity + confidence and needs NVIDIA's plugin library.
+# C-Fast-FoundationStereo (setup/install_fast_foundationstereo.sh; NVIDIA Open
+# Model Agreement): engines built from the dynamic-size ONNX at a fixed size
+# ('model_size' overrides the stream's), ImageNet normalisation done by
+# ImageNormalizeNode (not in the graph), disparity only, so there is no
+# confidence threshold. Its rate_hz default is what it keeps up with on the Orin.
+# Measured on the same 30 recorded pairs (2026-12-11; per-pixel std over 30
+# frames at 1-1.5 / 1.5-2 / 2-3 m): ESS 960x576 2.9 / 6.6 / 11.3 cm, floor RMS
+# 1.5 cm; Fast-FS 480x288 1.4 / 2.1 / 6.4 cm, floor RMS 0.3 cm, 61 ms a pair
+# with the GPU to itself; Fast-FS 960x576 0.7 / 1.3 / 6.7 cm but 225 ms a pair,
+# and it failed on a far hallway at this source resolution.
+MODELS = {
+    'ess': {
+        'dir': ESS_DIR, 'plugin': 'plugins/aarch64/ess_plugins.so',
+        'mean': [127.5, 127.5, 127.5], 'stddev': [127.5, 127.5, 127.5],
+        'inputs': ['input_left', 'input_right'],
+        'outputs': ['output_left', 'output_conf'],
+        'rate_hz': 10.0,
+        # Unchanged during GR00T runs; it adds ~40 ms to a GR00T round trip
+        # (131 -> 170 ms median). groot_rate_hz:=0.1 would take that back.
+        'groot_rate_hz': 0.0,
+    },
+    'fast_foundationstereo': {
+        'dir': FFS_DIR, 'plugin': None, 'file': 'fast_foundationstereo_288x480',
+        'model_size': (480, 288),
+        # The engine is prebuilt from the dynamic-size ONNX at this size; the
+        # TensorRT node only reads the ONNX if the engine is missing.
+        'onnx': 'c_fast_foundationstereo_bp2_dynhw.onnx',
+        'mean': [123.675, 116.28, 103.53], 'stddev': [58.395, 57.12, 57.375],
+        'inputs': ['left_image', 'right_image'],
+        'outputs': ['disparity'],
+        'rate_hz': 8.0,
+        # A frame every 10 s while GR00T drives: at even 1 Hz one GR00T request
+        # in five overlapped a frame and came back ~100 ms late (groot_busy.py).
+        'groot_rate_hz': 0.1,
+        'streams': ('full',),
+    },
+}
+MODELS['fast_foundationstereo_960'] = {
+    **MODELS['fast_foundationstereo'],
+    'file': 'fast_foundationstereo_576x960', 'model_size': (960, 576), 'rate_hz': 2.0}
 
 # Isaac ROS 4.x nodes each preallocate an output pool, by default 40 blocks of
 # 9.2 MB (a 1920x1200 RGBA frame): 369 MB per node, ~3 GB for this pipeline
-# (measured 2026-12-05). Size each block to what the node really emits, but
-# keep the default count: nvblox and the point cloud hold on to images and
-# depth while they integrate them, and 10 blocks ran out on the live cameras
-# ("CUDAMemoryPool exhausted", the container aborts).
-POOL_BLOCKS = 40
-RGB_BYTES = MODEL_W * MODEL_H * 3               # resized rgb8 image
-TENSOR_BYTES = MODEL_W * MODEL_H * 3 * 4        # float32 CHW tensor
-DEPTH_BYTES = MODEL_W * MODEL_H * 4             # float32 depth
+# (measured 2026-12-05). Size each block to what the node really emits.
+# HELD: outputs that nvblox, the point cloud and rtabmap keep while they
+# integrate (the resized colour image, the depth). 10 blocks for everything ran
+# out on the live cameras within 27 s ("CUDAMemoryPool exhausted", the container
+# aborts), so those keep NVIDIA's 40. PASSED: tensors the next node consumes
+# right away; at 960x576 a 40-block tensor pool is 330 MB, so they get fewer.
+HELD_BLOCKS = 40
+PASSED_BLOCKS = 12
 
 
-def pool(nbytes):
+def pool(nbytes, blocks):
     """Pool parameters for a node whose largest output is ``nbytes``."""
     return {'memory_pool_block_size': int(nbytes * 1.25),
-            'memory_pool_num_blocks': POOL_BLOCKS}
+            'memory_pool_num_blocks': blocks}
 
 
-def ess_side(side):
+def frame_bytes(model_size):
+    w, h = model_size
+    return {'rgb': w * h * 3,              # resized rgb8 image
+            'tensor': w * h * 3 * 4,       # float32 CHW tensor
+            'depth': w * h * 4}            # float32 depth / disparity
+
+
+def ess_side(side, image, model_size, net):
     """Format -> resize -> normalize -> tensor -> planar -> reshape for one eye."""
+    (img_w, img_h), (mw, mh) = image, model_size
+    b = frame_bytes(model_size)
+
     def node(name, package, plugin, parameters, remappings):
         return ComposableNode(name=f'{side}_{name}', namespace=NS, package=package,
                               plugin=plugin, parameters=[parameters], remappings=remappings)
@@ -71,73 +149,101 @@ def ess_side(side):
     return [
         node('format', 'isaac_ros_image_proc',
              'nvidia::isaac_ros::image_proc::ImageFormatConverterNode',
-             {'image_width': IMAGE_W, 'image_height': IMAGE_H, 'encoding_desired': 'rgb8'},
+             {'image_width': img_w, 'image_height': img_h, 'encoding_desired': 'rgb8'},
              [('image_raw', f'{side}/image_rect'), ('image', f'{side}/image_rgb')]),
         node('resize', 'isaac_ros_image_proc', 'nvidia::isaac_ros::image_proc::ResizeNode',
-             {'output_width': MODEL_W, 'output_height': MODEL_H, 'keep_aspect_ratio': False,
-              **pool(RGB_BYTES)},
+             {'output_width': mw, 'output_height': mh, 'keep_aspect_ratio': False,
+              **pool(b['rgb'], HELD_BLOCKS)},
              [('image', f'{side}/image_rgb'), ('camera_info', f'{side}/camera_info_rect'),
               ('resize/image', f'{side}/image_resize'),
               ('resize/camera_info', f'{side}/camera_info_resize')]),
         node('normalize', 'isaac_ros_image_proc',
              'nvidia::isaac_ros::image_proc::ImageNormalizeNode',
-             {'mean': [127.5, 127.5, 127.5], 'stddev': [127.5, 127.5, 127.5],
-              **pool(TENSOR_BYTES)},
+             {'mean': net['mean'], 'stddev': net['stddev'],
+              **pool(b['tensor'], PASSED_BLOCKS)},
              [('image', f'{side}/image_resize'), ('normalized_image', f'{side}/image_normalize')]),
         node('tensor', 'isaac_ros_tensor_proc',
              'nvidia::isaac_ros::dnn_inference::ImageToTensorNode',
-             {'scale': False, 'tensor_name': f'{side}_image', **pool(TENSOR_BYTES)},
+             {'scale': False, 'tensor_name': f'{side}_image', **pool(b['tensor'], PASSED_BLOCKS)},
              [('image', f'{side}/image_normalize'), ('tensor', f'{side}/tensor')]),
         node('planar', 'isaac_ros_tensor_proc',
              'nvidia::isaac_ros::dnn_inference::InterleavedToPlanarNode',
-             {'input_tensor_shape': [MODEL_H, MODEL_W, 3], 'output_tensor_name': f'{side}_image',
-              **pool(TENSOR_BYTES)},
+             {'input_tensor_shape': [mh, mw, 3], 'output_tensor_name': f'{side}_image',
+              **pool(b['tensor'], PASSED_BLOCKS)},
              [('interleaved_tensor', f'{side}/tensor'), ('planar_tensor', f'{side}/tensor_planar')]),
         node('reshape', 'isaac_ros_tensor_proc', 'nvidia::isaac_ros::dnn_inference::ReshapeNode',
              {'output_tensor_name': f'{side}_image',
-              'input_tensor_shape': [3, MODEL_H, MODEL_W],
-              'output_tensor_shape': [1, 3, MODEL_H, MODEL_W], **pool(TENSOR_BYTES)},
+              'input_tensor_shape': [3, mh, mw],
+              'output_tensor_shape': [1, 3, mh, mw], **pool(b['tensor'], PASSED_BLOCKS)},
              [('tensor', f'{side}/tensor_planar'), ('reshaped_tensor', f'{side}/tensor_reshape')]),
     ]
 
 
-def generate_launch_description():
+def build(context):
+    stream = LaunchConfiguration('stream').perform(context)
+    if stream not in STREAMS:
+        raise RuntimeError(f"stream must be one of {sorted(STREAMS)}, not {stream!r}")
+    cfg = STREAMS[stream]
+    model = LaunchConfiguration('model').perform(context)
+    if model not in MODELS:
+        raise RuntimeError(f"model must be one of {sorted(MODELS)}, not {model!r}")
+    net = MODELS[model]
+    if stream not in net.get('streams', STREAMS):
+        raise RuntimeError(f'{model} runs on the {"/".join(net["streams"])} stream only')
+    model_file = os.path.join(net['dir'], net.get('file', cfg['model']))
+    image, model_size = cfg['image'], net.get('model_size', cfg['model_size'])
+    b = frame_bytes(model_size)
+
     calib_dir = os.path.join(
         get_package_share_directory('alfie_bringup'), 'config', 'stereo_calibration')
     nvblox_config = os.path.join(
         get_package_share_directory('alfie_depth'), 'config', 'nvblox.yaml')
 
-    rate_hz = LaunchConfiguration('rate_hz')
+    rate_hz = LaunchConfiguration('rate_hz').perform(context) or str(net['rate_hz'])
+    groot_rate_hz = (LaunchConfiguration('groot_rate_hz').perform(context)
+                     or str(net['groot_rate_hz']))
     allow_uncalibrated = LaunchConfiguration('allow_uncalibrated')
     threshold = LaunchConfiguration('threshold')
     use_nvblox = LaunchConfiguration('use_nvblox')
-    use_points = LaunchConfiguration('use_points')
-    points_leaf = ParameterValue(LaunchConfiguration('points_leaf_m'), value_type=float)
-
-    args = [
-        DeclareLaunchArgument('rate_hz', default_value='10.0',
-                              description='Stereo pairs per second into ESS/nvblox.'),
-        DeclareLaunchArgument('allow_uncalibrated', default_value='false',
-                              description='Fabricate CameraInfo when the calibration '
-                                          'YAMLs are missing (NOT metric).'),
-        DeclareLaunchArgument('threshold', default_value='0.4',
-                              description='ESS confidence threshold; below -> invalid.'),
-        DeclareLaunchArgument('use_nvblox', default_value='true'),
-        DeclareLaunchArgument('use_points', default_value='true',
-                              description='Publish the live colored point cloud.'),
-        DeclareLaunchArgument('points_leaf_m', default_value='0.03',
-                              description='Point cloud voxel size (m); smaller = '
-                                          'denser and more bandwidth.'),
-    ]
+    param = lambda name, kind: ParameterValue(LaunchConfiguration(name),  # noqa: E731
+                                              value_type=kind)
 
     stereo_decode = Node(
         package='alfie_depth', executable='stereo_decode', name='stereo_decode',
         namespace=NS, output='screen', emulate_tty=True,
         parameters=[{
-            'left_yaml': os.path.join(calib_dir, 'left.yaml'),
-            'right_yaml': os.path.join(calib_dir, 'right.yaml'),
-            'rate_hz': rate_hz,
+            'left_topic': f'/alfie/stereo_camera/left_{stream}/image_raw/compressed',
+            'right_topic': f'/alfie/stereo_camera/right_{stream}/image_raw/compressed',
+            'left_yaml': os.path.join(calib_dir, f"left{cfg['yaml']}.yaml"),
+            'right_yaml': os.path.join(calib_dir, f"right{cfg['yaml']}.yaml"),
+            'rate_hz': float(rate_hz),
+            'groot_rate_hz': float(groot_rate_hz),
             'allow_uncalibrated': allow_uncalibrated,
+            'stamp_offset_s': ParameterValue(LaunchConfiguration('stamp_offset_s'),
+                                             value_type=float),
+        }],
+    )
+
+    depth_filter = Node(
+        package='alfie_depth', executable='depth_filter', name='depth_filter',
+        namespace=NS, output='screen', emulate_tty=True, remappings=TF_REMAPS,
+        parameters=[{
+            'dark_filter': param('dark_filter', bool),
+            'dark_below': param('dark_below', float),
+            'dark_min_match': param('dark_min_match', float),
+            'edge_filter': param('edge_filter', bool),
+            'edge_rel': param('edge_rel', float),
+            'motion_gate': param('motion_gate', bool),
+            'max_map_rate': param('max_map_rate', float),
+            # Live colored cloud of the current stereo frame (Foxglove/RViz),
+            # from the filtered depth: one point per points_leaf_m cube, nothing
+            # past the trusted range. The full 480x288 cloud was 1.8 MB x 10 Hz =
+            # 18 MB/s, which backed up the Foxglove websocket until every panel,
+            # the camera feeds included, ran seconds behind (2026-12-05); 3 cm
+            # cubes on the full-resolution depth were still 4.5 MB/s over WiFi
+            # (stutter again), hence 5 cm by default.
+            'points': param('use_points', bool),
+            'points_leaf_m': param('points_leaf_m', float),
         }],
     )
 
@@ -145,7 +251,7 @@ def generate_launch_description():
         ComposableNode(
             name=f'rectify_{side}', namespace=NS, package='isaac_ros_image_proc',
             plugin='nvidia::isaac_ros::image_proc::RectifyNode',
-            parameters=[{'output_width': IMAGE_W, 'output_height': IMAGE_H}],
+            parameters=[{'output_width': image[0], 'output_height': image[1]}],
             remappings=[('image_raw', f'{side}/image_raw'),
                         ('camera_info', f'{side}/camera_info'),
                         ('image_rect', f'{side}/image_rect'),
@@ -153,39 +259,47 @@ def generate_launch_description():
         for side in ('left', 'right')
     ]
 
-    ess = ess_side('left') + ess_side('right') + [
+    if model == 'ess':
+        decoder = {'disparity_tensor_name': 'output_left',
+                   'confidence_tensor_name': 'output_conf',
+                   'confidence_threshold': threshold}
+    else:
+        decoder = {'disparity_tensor_name': 'disparity'}
+    trt_plugin = ({'custom_plugin_lib': os.path.join(net['dir'], net['plugin'])}
+                  if net['plugin'] else {})
+
+    ess = ess_side('left', image, model_size, net) + ess_side('right', image, model_size, net) + [
         ComposableNode(
             name='tensor_pair_sync', namespace=NS, package='isaac_ros_tensor_proc',
             plugin='nvidia::isaac_ros::dnn_inference::TensorPairSyncNode',
             parameters=[{'input_tensor1_name': 'left_image',
                          'input_tensor2_name': 'right_image',
-                         'output_tensor1_name': 'input_left',
-                         'output_tensor2_name': 'input_right',
-                         **pool(2 * TENSOR_BYTES)}],
+                         'output_tensor1_name': net['inputs'][0],
+                         'output_tensor2_name': net['inputs'][1],
+                         **pool(2 * b['tensor'], PASSED_BLOCKS)}],
             remappings=[('tensor1', 'left/tensor_reshape'),
                         ('tensor2', 'right/tensor_reshape')]),
         ComposableNode(
             name='tensor_rt', namespace=NS, package='isaac_ros_tensor_rt',
             plugin='nvidia::isaac_ros::dnn_inference::TensorRTNode',
             parameters=[{
-                'model_file_path': os.path.join(ESS_DIR, 'light_ess.onnx'),
-                'engine_file_path': os.path.join(ESS_DIR, 'light_ess.engine'),
-                'custom_plugin_lib': os.path.join(ESS_DIR, 'plugins/aarch64/ess_plugins.so'),
-                'input_tensor_names': ['input_left', 'input_right'],
-                'input_binding_names': ['input_left', 'input_right'],
-                'output_tensor_names': ['output_left', 'output_conf'],
-                'output_binding_names': ['output_left', 'output_conf'],
+                'model_file_path': (os.path.join(net['dir'], net['onnx']) if 'onnx' in net
+                                    else f'{model_file}.onnx'),
+                'engine_file_path': f'{model_file}.engine',
+                **trt_plugin,
+                'input_tensor_names': net['inputs'],
+                'input_binding_names': net['inputs'],
+                'output_tensor_names': net['outputs'],
+                'output_binding_names': net['outputs'],
                 'force_engine_update': False,
-                # Output: disparity + confidence, one float32 plane each.
-                **pool(2 * DEPTH_BYTES),
+                # Output: disparity (+ confidence for ESS), one float32 plane each.
+                **pool(2 * b['depth'], PASSED_BLOCKS),
                 'verbose': False,
             }]),
         ComposableNode(
             name='dnn_stereo_decoder', namespace=NS, package='isaac_ros_dnn_stereo_decoder',
             plugin='nvidia::isaac_ros::dnn_stereo_depth::DNNStereoDecoderNode',
-            parameters=[{'disparity_tensor_name': 'output_left',
-                         'confidence_tensor_name': 'output_conf',
-                         'confidence_threshold': threshold,
+            parameters=[{**decoder,
                          'min_disparity': 0.0,
                          'max_disparity': 10000.0,
                          'cache_camera_info': True}],
@@ -193,40 +307,9 @@ def generate_launch_description():
         ComposableNode(
             name='disparity_to_depth', namespace=NS, package='isaac_ros_stereo_image_proc',
             plugin='nvidia::isaac_ros::stereo_image_proc::DisparityToDepthNode',
-            parameters=[pool(DEPTH_BYTES)]),
+            parameters=[pool(b['depth'], HELD_BLOCKS)],
+            remappings=[('depth', 'depth_raw')]),
     ]
-
-    # Live colored cloud of the current stereo frame (Foxglove/RViz).
-    # PointCloudNode emits an organized cloud (2.2 MB, NaN for every
-    # low-confidence pixel). The VoxelGrid drops the NaNs and anything past the
-    # trusted range and keeps one point per points_leaf_m cube, publishing
-    # `points`: ~0.1 MB a message at 3 cm. Without the downsampling it was
-    # 1.8 MB x 10 Hz = 18 MB/s, which backed up the Foxglove websocket until
-    # every panel, the camera feeds included, ran seconds behind (2026-12-05).
-    # View `points`, not `points_organized`.
-    points = LoadComposableNodes(
-        target_container=f'{NS}/depth_container',
-        condition=IfCondition(use_points),
-        composable_node_descriptions=[
-            ComposableNode(
-                name='point_cloud', namespace=NS, package='isaac_ros_stereo_image_proc',
-                plugin='nvidia::isaac_ros::stereo_image_proc::PointCloudNode',
-                parameters=[{'use_color': True, 'unit_scaling': 1.0,
-                             'memory_pool_block_size': MODEL_W * MODEL_H * 4 * 4}],
-                remappings=[('left/image_rect_color', 'left/image_resize'),
-                            ('left/camera_info', 'left/camera_info_resize'),
-                            ('right/camera_info', 'right/camera_info_resize'),
-                            ('points2', 'points_organized')]),
-            ComposableNode(
-                name='points_filter', namespace=NS, package='pcl_ros',
-                plugin='pcl_ros::VoxelGrid',
-                parameters=[{'filter_field_name': 'z',  # optical frame: z = range
-                             'filter_limit_min': 0.1,
-                             'filter_limit_max': 3.0,
-                             'leaf_size': points_leaf}],
-                remappings=[('input', 'points_organized'), ('output', 'points')]),
-        ],
-    )
 
     # TF remaps on the container process, not the component: nvblox's
     # TransformListener spins its own internal node, which ignores per-component
@@ -244,6 +327,14 @@ def generate_launch_description():
         # ("malloc_consolidate(): unaligned fastbin chunk detected"); a 30 min
         # replay of recorded frames did not reproduce it.
         prefix='prlimit --core=unlimited choom -n 1000 --',
+        # nvblox_ros ships its CUDA kernels for sm_75 only, so the driver
+        # compiles them for the Orin's sm_87 at load and caches the result.
+        # The shared cache (~/.nv/ComputeCache) was full (1.1 GB: torch,
+        # TensorRT, MLC), the kernels kept being evicted, and every start spent
+        # 59-86 s compiling with the whole container blocked behind it
+        # (2026-12-11; 0.3 s when cached). Its own cache keeps them.
+        additional_env={'CUDA_CACHE_PATH': os.path.expanduser('~/.nv/ComputeCache_depth'),
+                        'CUDA_CACHE_MAXSIZE': str(2 * 1024 ** 3)},
         composable_node_descriptions=rectify + ess,
     )
 
@@ -255,7 +346,8 @@ def generate_launch_description():
             plugin='nvblox::NvbloxNode',
             parameters=[nvblox_config],
             remappings=[
-                ('camera_0/depth/image', 'depth'),
+                # Edge-filtered and without the frames taken mid-turn (depth_filter)
+                ('camera_0/depth/image', 'depth_mapped'),
                 ('camera_0/depth/camera_info', 'left/camera_info_resize'),
                 ('camera_0/color/image', 'left/image_resize'),
                 ('camera_0/color/camera_info', 'left/camera_info_resize'),
@@ -272,5 +364,72 @@ def generate_launch_description():
         on_exit=[LogInfo(msg='depth container exited; shutting the depth launch down'),
                  EmitEvent(event=Shutdown(reason='depth container exited'))]))
 
-    return LaunchDescription(args + [stereo_decode, container, points, nvblox,
-                                     on_container_exit])
+    return [LogInfo(msg=f"depth: {stream} stream {image[0]}x{image[1]} -> "
+                        f"{os.path.basename(model_file)} {model_size[0]}x{model_size[1]} "
+                        f"at {rate_hz} Hz"
+                        + (f", {groot_rate_hz} Hz during GR00T runs"
+                           if float(groot_rate_hz) > 0 else "")),
+            stereo_decode, depth_filter, container, nvblox, on_container_exit]
+
+
+def generate_launch_description():
+    args = [
+        DeclareLaunchArgument('stream', default_value='full',
+                              description='full: 800x582 eyes + ESS 960x576 (default); '
+                                          'wide: 352x256 GR00T stream + light ESS 480x288'),
+        # Fast-FS by default (2026-12-11): 2-3x less depth noise than ESS, and
+        # with ESS the floor came out rolled 5-6 deg and 2-5 cm high in TF; with
+        # Fast-FS within ~1.3 deg and 2 cm. ~6 Hz live against ESS's ~10.
+        DeclareLaunchArgument('model', default_value='fast_foundationstereo',
+                              description='Stereo network: fast_foundationstereo (480x288, '
+                                          'default), fast_foundationstereo_960, or ess '
+                                          '(Fast-FS: full stream only).'),
+        DeclareLaunchArgument('rate_hz', default_value='',
+                              description='Stereo pairs per second into the network/nvblox '
+                                          '(default: the model\'s: ESS 10, Fast-FS 8, Fast-FS 960 2).'),
+        DeclareLaunchArgument('groot_rate_hz', default_value='',
+                              description='Stereo pairs per second while a GR00T run is '
+                                          'in progress; 0 = rate_hz (default: the '
+                                          'model\'s: ESS 0, Fast-FS 0.1).'),
+        DeclareLaunchArgument('allow_uncalibrated', default_value='false',
+                              description='Fabricate CameraInfo when the calibration '
+                                          'YAMLs are missing (NOT metric).'),
+        DeclareLaunchArgument('threshold', default_value='0.4',
+                              description='ESS confidence threshold; below -> invalid.'),
+        # Head-pan bags, scripts/camera_lag.py, 2026-12-11: 3200x1200 mode
+        # +28 / +30 ms, 1600x600 mode +10 ms (the bigger USB frames).
+        DeclareLaunchArgument('stamp_offset_s', default_value='0.03',
+                              description='Stamp depth this much earlier than the camera '
+                                          'stamps it (camera latency vs joint states).'),
+        # Fast-FS has no confidence output, and in the dark it invents surfaces
+        # (depth_filter_node.py, 2026-12-12).
+        DeclareLaunchArgument('dark_filter', default_value='true',
+                              description='Drop depth in dark parts of the image '
+                                          'unless the two eyes confirm it.'),
+        DeclareLaunchArgument('dark_below', default_value='40.0',
+                              description='Dark filter: image brightness (window mean, '
+                                          'of 255) below which depth must be confirmed.'),
+        DeclareLaunchArgument('dark_min_match', default_value='0.6',
+                              description='Dark filter: left/right window correlation '
+                                          '(ZNCC) that confirms a depth.'),
+        DeclareLaunchArgument('edge_filter', default_value='true',
+                              description='Drop depth pixels on depth jumps.'),
+        DeclareLaunchArgument('edge_rel', default_value='0.05',
+                              description='Edge filter: max depth change to a neighbour '
+                                          'pixel, as a fraction of the depth.'),
+        DeclareLaunchArgument('motion_gate', default_value='true',
+                              description='Keep frames taken while turning out of nvblox.'),
+        # 1.0: frames taken at up to 1 rad/s land as close to the still map as
+        # slower ones (head pans, 2026-12-11), so only faster turns are dropped.
+        DeclareLaunchArgument('max_map_rate', default_value='1.0',
+                              description='Motion gate: camera rotation rate (rad/s) above '
+                                          'which a frame is not mapped.'),
+        DeclareLaunchArgument('use_nvblox', default_value='true'),
+        DeclareLaunchArgument('use_points', default_value='true',
+                              description='Publish the live colored point cloud '
+                                          '(of the filtered depth).'),
+        DeclareLaunchArgument('points_leaf_m', default_value='0.05',
+                              description='Point cloud voxel size (m); smaller = '
+                                          'denser and more bandwidth.'),
+    ]
+    return LaunchDescription(args + [OpaqueFunction(function=build)])

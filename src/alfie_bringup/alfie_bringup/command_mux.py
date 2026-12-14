@@ -41,6 +41,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import (QoSProfile, ReliabilityPolicy, DurabilityPolicy,
                        HistoryPolicy)
+from alfie_bringup.spin import spin
 
 from alfie_msgs.msg import ArmCmd, HeadCmd, BackCmd, EyeCmd, ServoCmd, RobotLowState
 from geometry_msgs.msg import Twist
@@ -96,21 +97,25 @@ DEFAULT_SOURCES: Dict[str, Dict[str, dict]] = {
     'left_arm': {'init': {'priority': 120, 'timeout': 0.5},
                  'tool': {'priority': 110, 'timeout': 0.5},
                  'vr': {'priority': 100, 'timeout': 0.2},
-                 'groot': {'priority': 50, 'timeout': 0.2}},
+                 'groot': {'priority': 50, 'timeout': 0.2},
+                 'hold': {'priority': 60, 'timeout': 0.5}},
     'right_arm': {'init': {'priority': 120, 'timeout': 0.5},
                   'tool': {'priority': 110, 'timeout': 0.5},
                   'vr': {'priority': 100, 'timeout': 0.2},
-                  'groot': {'priority': 50, 'timeout': 0.2}},
+                  'groot': {'priority': 50, 'timeout': 0.2},
+                  'hold': {'priority': 60, 'timeout': 0.5}},
     'head': {'init': {'priority': 120, 'timeout': 0.5},
              'tool': {'priority': 110, 'timeout': 0.5},
              'vr': {'priority': 100, 'timeout': 0.2},
              'groot': {'priority': 50, 'timeout': 0.2},
+             'nav': {'priority': 40, 'timeout': 0.5},
              'agent': {'priority': 30, 'timeout': 0.5},
              'idle': {'priority': 10, 'timeout': 0.5}},
     'back': {'init': {'priority': 120, 'timeout': 0.5},
              'tool': {'priority': 110, 'timeout': 0.5},
              'vr': {'priority': 100, 'timeout': 0.2},
              'groot': {'priority': 50, 'timeout': 0.2},
+             'hold': {'priority': 60, 'timeout': 0.5},
              'idle': {'priority': 10, 'timeout': 0.5}},
     'base': {'vr': {'priority': 100, 'timeout': 0.2},
              'joy': {'priority': 90, 'timeout': 0.2},
@@ -156,10 +161,10 @@ class CommandMuxNode(Node):
         self.resume_fence = bool(self._p('resume_fence', True))
 
         # Base velocity / acceleration limits (<= 0 disables that limit)
-        self.base_max_linear_vel = float(self._p('base_max_linear_vel', 0.7))
-        self.base_max_angular_vel = float(self._p('base_max_angular_vel', 1.5))
-        self.base_max_linear_accel = float(self._p('base_max_linear_accel', 1.0))
-        self.base_max_angular_accel = float(self._p('base_max_angular_accel', 3.0))
+        self.base_max_linear_vel = float(self._p('base_max_linear_vel', 0.6))
+        self.base_max_angular_vel = float(self._p('base_max_angular_vel', 3.0))
+        self.base_max_linear_accel = float(self._p('base_max_linear_accel', 2.0))
+        self.base_max_angular_accel = float(self._p('base_max_angular_accel', 6.0))
         self.base_current = Twist()   # rate-limited velocity actually being sent
         self.base_last_ns = 0         # 0 = slew state reset (base was starved)
 
@@ -520,7 +525,7 @@ def main(args=None):
     rclpy.init(args=args)
     node = CommandMuxNode()
     try:
-        rclpy.spin(node)
+        spin(node)
     except KeyboardInterrupt:
         pass
     finally:

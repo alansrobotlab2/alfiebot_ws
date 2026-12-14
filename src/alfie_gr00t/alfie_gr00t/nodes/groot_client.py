@@ -54,6 +54,8 @@ from ..utils.safety import SafetyMonitor
 COMMAND_RATE_HZ = 100
 # Published (latched) by alfie_teleop_vr when the VR operator takes over a run.
 TAKEOVER_TOPIC = '/alfie/groot/takeover'
+# command_mux's e-stop latch (latched Bool): stop button, joystick, fault trips
+ESTOP_STATE_TOPIC = '/alfie/estop_state'
 
 # Training data collection rate (Hz) - action horizon step period
 
@@ -384,6 +386,22 @@ class GrootClientNode(Node):
             '~/estop',
             self._estop_callback,
             qos_control,
+        )
+
+        # The robot's e-stop (command_mux). While it is latched the mux drops
+        # our commands anyway; stopping here keeps a run from carrying on the
+        # moment the latch is cleared.
+        self._robot_estopped = False
+        self.robot_estop_sub = self.create_subscription(
+            Bool,
+            ESTOP_STATE_TOPIC,
+            self._robot_estop_callback,
+            QoSProfile(
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                history=HistoryPolicy.KEEP_LAST,
+                depth=1,
+            ),
         )
 
         # Task description subscription (dynamic updates)
@@ -779,11 +797,11 @@ class GrootClientNode(Node):
         self.declare_parameter('deadband_base_angular', 0.0)
 
         # Base velocity limits (BEHAVIOR R1Pro-inspired)
-        self.declare_parameter('max_base_linear_x', 0.15)
-        self.declare_parameter('max_base_linear_y', 0.15)
-        self.declare_parameter('max_base_angular_z', 0.8)
-        self.declare_parameter('max_base_linear_accel', 0.3)
-        self.declare_parameter('max_base_angular_accel', 1.5)
+        self.declare_parameter('max_base_linear_x', 0.30)
+        self.declare_parameter('max_base_linear_y', 0.30)
+        self.declare_parameter('max_base_angular_z', 1.6)
+        self.declare_parameter('max_base_linear_accel', 0.6)
+        self.declare_parameter('max_base_angular_accel', 3.0)
 
         # Per-group servo configuration
         self.declare_parameter('servo_speed_arms', 2.0)
@@ -809,6 +827,15 @@ class GrootClientNode(Node):
             return   # also ignores the latched event replayed on (re)subscribe
         self.get_logger().warn(f'VR takeover: stopping inference ({msg.data})')
         self._deactivate(send_stop=False, reason='takeover')
+
+    def _robot_estop_callback(self, msg: Bool):
+        """The robot's e-stop latched or cleared: a run ends when it latches."""
+        self._robot_estopped = bool(msg.data)
+        if self._robot_estopped and self._state not in (ClientState.IDLE,
+                                                        ClientState.E_STOP):
+            self.get_logger().warn('Robot e-stop engaged: stopping inference')
+            # No servo-disable: the mux is holding the pose (and a held can).
+            self._deactivate(send_stop=False, reason='estop')
 
     def _estop_callback(self, msg: Bool):
         """Handle E-stop signals."""
@@ -837,6 +864,9 @@ class GrootClientNode(Node):
         """Activate inference loop."""
         if self._state == ClientState.E_STOP:
             self.get_logger().warn('Cannot activate while E-stop is active')
+            return
+        if self._robot_estopped:
+            self.get_logger().warn("Cannot activate while the robot's e-stop is engaged")
             return
 
         if self._state == ClientState.ACTIVE:
@@ -1850,8 +1880,19 @@ def main(args=None):
 
     node = GrootClientNode()
 
+    # The events executor (see alfie_bringup/spin.py): the 100 Hz command timer
+    # and ~170 messages a second no longer rebuild a wait set each. (The node's
+    # own spin_once calls in _initialize_back run before this, on rclpy's
+    # default executor, and release the node again.)
     try:
-        rclpy.spin(node)
+        from rclpy.experimental import EventsExecutor
+        executor = EventsExecutor()
+    except ImportError:
+        from rclpy.executors import SingleThreadedExecutor
+        executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    try:
+        executor.spin()
     except KeyboardInterrupt:
         pass
     finally:

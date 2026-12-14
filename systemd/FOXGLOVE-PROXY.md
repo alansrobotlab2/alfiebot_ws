@@ -267,7 +267,7 @@ sudo systemctl reload nginx
 ## Related Files
 
 - `foxglove-proxy.conf` - nginx site configuration
-- `alfiebot.service` - Main robot service (launches foxglove_bridge via bringup)
+- `user/alfie@.service` - bringup services; foxglove_bridge runs in `alfie@foxglove` (`alfie restart foxglove`)
 - SSL certificates in `src/alfie_vr/alfie_vr/`
 
 ## See Also

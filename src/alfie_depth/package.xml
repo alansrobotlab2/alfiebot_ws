@@ -17,6 +17,8 @@
   <exec_depend>alfie_urdf</exec_depend>
   <exec_depend>alfie_msgs</exec_depend>
   <exec_depend>std_srvs</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>rclcpp_components</exec_depend>
   <exec_depend>isaac_ros_image_proc</exec_depend>
@@ -27,7 +29,6 @@
   <exec_depend>isaac_ros_ess</exec_depend>
   <exec_depend>nvblox_ros</exec_depend>
   <exec_depend>nvblox_nav2</exec_depend>
-  <exec_depend>pcl_ros</exec_depend>
 
   <export>
     <build_type>ament_python</build_type>

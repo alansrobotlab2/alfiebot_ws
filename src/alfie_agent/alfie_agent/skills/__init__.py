@@ -2,7 +2,7 @@
 skills — what Alfie can be asked to do, as data.
 
 A skill is a named, described capability the LLM starts with the ``skill`` tool.
-Three kinds:
+Four kinds:
 
   * ``task``      one trained GR00T task. Never written by hand: every entry of
                   the task registry (alfie_gr00t config/tasks.yaml) that has a
@@ -12,6 +12,10 @@ Three kinds:
                   picks it and its arguments.
   * ``prompt``    instructions handed back to the LLM as the tool result, to be
                   carried out with its other tools. Moves nothing by itself.
+  * ``errand``    go / find / say / return / mark steps on the house map
+                  (errand.py), e.g. ``deliver_message``. Runs in
+                  ``Body.run_errand``; its title and texts take the params as
+                  {name} fields.
 
 Skill files are YAML, one per skill, in this directory (or ``skills_dir``):
 
@@ -43,15 +47,16 @@ from pathlib import Path
 
 import yaml
 
+from alfie_agent.errand import STEP_KINDS
 from alfie_agent.prefetch import stems
 from alfie_gr00t import task_registry
 
 SKILL_DIR = Path(__file__).resolve().parent
-_KINDS = ("sequence", "prompt")
+_KINDS = ("sequence", "prompt", "errand")
 _TYPES = {"integer": int, "number": (int, float), "string": str, "boolean": bool}
 _ABBR = {"integer": "int", "number": "num", "string": "str", "boolean": "bool"}
 _KEYS = {"name", "title", "kind", "description", "triggers", "params", "repeat",
-         "steps", "say", "instructions"}
+         "steps", "say", "instructions", "limit_s"}
 
 
 class SkillError(ValueError):
@@ -90,6 +95,8 @@ def _build(raw, tasks, source):
             raise SkillError(f"skill {name}: a prompt skill needs instructions")
         skill["instructions"] = str(raw["instructions"]).strip()
         return skill
+    if skill["kind"] == "errand":
+        return _errand(skill, raw)
     steps = []
     for entry in raw.get("steps") or ():
         entry = {"task": entry} if isinstance(entry, str) else dict(entry or {})
@@ -105,6 +112,24 @@ def _build(raw, tasks, source):
     elif not isinstance(repeat, int) or repeat < 1:
         raise SkillError(f"skill {name}: repeat must be a param name or a number >= 1")
     skill.update(steps=steps, repeat=repeat, say=dict(raw.get("say") or {}))
+    return skill
+
+
+def _errand(skill, raw):
+    steps = []
+    for entry in raw.get("steps") or ():
+        if not isinstance(entry, dict) or len(entry) != 1 or \
+                next(iter(entry)) not in STEP_KINDS:
+            raise SkillError(f"skill {skill['name']}: an errand step is one of "
+                             f"{', '.join(STEP_KINDS)} (got {entry!r})")
+        kind, value = next(iter(entry.items()))
+        if kind == "return":
+            value = "previous" if value == "previous" else "start"
+        steps.append({kind: str(value)})
+    if not steps:
+        raise SkillError(f"skill {skill['name']}: an errand needs steps")
+    skill.update(steps=steps, say=dict(raw.get("say") or {}),
+                 limit_s=float(raw.get("limit_s") or 900.0))
     return skill
 
 
@@ -202,7 +227,13 @@ class SkillRegistry:
         # Most shared words first; on a tie the more specific (shorter) skill.
         hits = sorted((-len(words & kw), len(kw), name)
                       for name, kw in self._stems.items() if words & kw)
-        return [self._skills[name] for _, _, name in hits[:limit]]
+        if not hits:
+            return []
+        # Only those nearly as good as the best: "clean the room" shares two
+        # words with clean_room and only "room" with the errands.
+        top = -hits[0][0]
+        floor = max(1, top - 2, 2 if top >= 2 else 1)
+        return [self._skills[name] for n, _, name in hits[:limit] if -n >= floor]
 
     def listing(self, query="", limit=20):
         """For the ``skill_list`` tool: every skill, or those matching ``query``."""
@@ -257,6 +288,11 @@ class SkillRegistry:
             values[pname] = value
         if skill["kind"] == "prompt":
             return {"instructions": skill["instructions"], "args": values}
+        if skill["kind"] == "errand":
+            return {"plan": {"kind": "errand", "name": skill["name"],
+                             "title": skill["title"], "steps": skill["steps"],
+                             "say": skill["say"], "args": values,
+                             "limit_s": skill["limit_s"]}}
         repeat = skill["repeat"]
         steps = []
         for entry in skill["steps"]:

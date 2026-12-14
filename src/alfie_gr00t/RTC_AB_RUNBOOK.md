@@ -29,7 +29,8 @@ cd ~/alfiebot_ws && colcon build --packages-select alfie_gr00t && source install
 ```
 
 Then:
-1. Bring the robot stack up as usual. Check whether the LLM server is running (`pgrep -af mlc_llm`). The Qwen model holds about 24 GB and shares the GPU, and any LLM request stalls GR00T inference. Stop it for the session, or leave it idle and send it no requests during trials. Do the same for every condition. If you stop it, stop agent_node with it: restarting agent_node without mlc_llm_node wedges the engine.
+1. The robot stack runs as services (`alfie status`). The Qwen LLM holds about 24 GB and shares the GPU, and any LLM request stalls GR00T inference. Stop it for the session with `alfie stop agent` (stops agent_node with it, as it must be), or leave it idle and send it no requests during trials. Do the same for every condition.
+   This runbook starts its own server and client, so stop the services' copies first: `alfie stop groot_server groot` (the server holds port 5555; a second client would also answer the activate). Afterwards: `alfie start groot_server groot agent`.
 2. Clear a 2 m radius around Alfie.
 3. Mark 6 can positions with tape, 1–3 ft from the robot, at different bearings, like the training data. Use the same positions in the same order for every condition.
 4. Keep the e-stop in hand.

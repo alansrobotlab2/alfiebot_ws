@@ -1,0 +1,15 @@
+name: check_house
+title: check the house
+kind: errand
+description: >-
+  Walk through every room, look all around, then come back and report who and
+  what is where. For "check the house", "do a walkthrough", "is everyone
+  home?". Schedule it with the timer tool (every_minutes) for regular checks.
+triggers: [check, house, walkthrough, patrol, everyone, home, rounds]
+limit_s: 1500
+steps:
+  - patrol: true
+  - return: start
+say:
+  done: "I checked the house. {report}."
+  failed: "I couldn't check the house: {why}."

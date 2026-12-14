@@ -16,7 +16,7 @@ This guide explains how to set up and use the Alfienet WiFi hotspot script on yo
 6. **Work wirelessly** - SSH, configure, test, etc.
 7. **Reconnect to serial** when you're done
 8. **Press Ctrl+C** to stop the script and restore normal WiFi settings
-9. **Reboot the robot** - all original WiFi settings are automatically restored
+9. WiFi rejoins the home network on its own; no reboot needed
 
 ### Why This is Useful:
 
@@ -144,7 +144,7 @@ sudo ./alfienet.sh
 - You now have wireless access to the robot!
 
 **Step 6: Do Your Work**
-- SSH into the robot: `ssh alfie@192.168.12.1` (or check DHCP lease)
+- SSH into the robot: `ssh alfie@192.168.5.1` (or check DHCP lease)
 - Configure settings
 - Run tests
 - Whatever you need to do
@@ -221,9 +221,9 @@ This will:
 - Clean up iptables rules
 - Return WiFi to its previous state
 
-**If you lose the terminal session:**
-- Reboot the robot to restore WiFi settings
-- Or SSH in and kill the process: `sudo killall hostapd dnsmasq`
+**If you lose the terminal session:** SSH in over alfienet and run
+`sudo pkill -x lnxrouter`. lnxrouter cleans up, and alfienet.sh then
+restores the WiFi the same way as Ctrl+C (a closed terminal does too).
 
 ### Connecting Devices
 
@@ -234,7 +234,7 @@ On your phone, laptop, or other device:
 3. Enter password: **alfienet**
 4. Connect!
 
-Your device will typically get an IP address in the range `192.168.12.x`
+Your device will typically get an IP address in the range `192.168.5.x`
 
 ## Configuration
 
@@ -510,12 +510,12 @@ For more options:
 
 ```
 Start Hotspot:  cd ~/alfiebot_ws/alfienet && sudo ./alfienet.sh
-Stop Hotspot:   Ctrl+C
-SSID:           alfiebot
+Stop Hotspot:   Ctrl+C (or: sudo pkill -x lnxrouter); WiFi is restored
+SSID:           alfienet
 Password:       alfienet
-IP Range:       192.168.12.x
-Band:           5GHz
-Channel:        6
+Robot IP:       192.168.5.1 (clients get 192.168.5.x)
+Band:           2.4GHz
+Channel:        1
 ```
 
 ## Support

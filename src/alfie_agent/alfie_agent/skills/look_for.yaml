@@ -1,0 +1,22 @@
+# "Go see if Gracie is in the kitchen": go, look all around (walking up to
+# anyone or any dog not recognized from afar), come back and report.
+name: look_for
+title: look for {who}
+kind: errand
+description: >-
+  Go and see whether a person or dog is in a room, then come back and say.
+  For "go see if Gracie is in the kitchen", "check whether Dani is in the
+  family room", "go find Gracie". Leave place empty unless the user names a
+  room: you then look where they were last seen.
+triggers: [see, check, whether, find, look, where]
+params:
+  who: {type: string, description: the person's or dog's name}
+  place: {type: string, default: "", description: room to look in; empty = where they were last seen}
+steps:
+  - go: "{place}"
+  - find: "{who}"
+  - return: start
+say:
+  done: "{who} is in the {place}."
+  missing: "I looked all around the {place} and didn't see {who}."
+  failed: "I couldn't check on {who}: {why}."

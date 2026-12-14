@@ -1,0 +1,15 @@
+name: tell_me_when_seen
+title: watch for {who}
+kind: errand
+description: >-
+  Tell the user when you next see a person or dog (in a given room, if they
+  say one), for the next four hours. For "let me know when Gracie comes into
+  the kitchen", "tell me when Dani gets home".
+triggers: [let, know, when, tell, see, comes, gets]
+params:
+  who: {type: string, description: the person's or dog's name}
+  place: {type: string, default: "", description: only in this room (optional)}
+steps:
+  - watch: "{who}"
+say:
+  done: "OK, I'll tell you when I see {who}."

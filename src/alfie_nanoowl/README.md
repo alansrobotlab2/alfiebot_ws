@@ -14,7 +14,7 @@ The agent's `look` tool (alfie_agent → tools/see.py) is the usual caller.
 | Kind | Name | Type | Notes |
 |------|------|------|-------|
 | service | `nanoowl/detect` | `alfie_msgs/Detect` | run one detection; request carries optional `prompt` + `threshold`, reply carries `Detections` |
-| sub | `stereo_camera/left_center/image_raw/compressed` | `sensor_msgs/CompressedImage` | latest frame is held undecoded (`image_topic` param); decoded only on a detect |
+| sub | `stereo_camera/left_full/image_raw/compressed` | `sensor_msgs/CompressedImage` | latest frame is held undecoded (`image_topic` param); decoded only on a detect |
 | pub | `nanoowl/detections` | `alfie_msgs/Detections` | republished after each detect (observability only — nothing streams) |
 | pub | `nanoowl/annotated/compressed` | `sensor_msgs/CompressedImage` | boxes drawn on frame, per detect (if `publish_annotated:=true`) |
 
@@ -30,7 +30,7 @@ reply `bool ok`, `string message`, `Detections detections`. An empty request
 
 | Param | Default | Notes |
 |-------|---------|-------|
-| `image_topic` | `stereo_camera/left_center/image_raw/compressed` | compressed input stream (the launch file overrides this to `left_wide`) |
+| `image_topic` | `stereo_camera/left_center/image_raw/compressed` | compressed input stream (the launch files set `left_full`, the whole left eye at 800x582; OWL-ViT resizes to 768 either way) |
 | `detect_service` | `nanoowl/detect` | service name |
 | `prompt` | broad default list | comma-separated queries used when a request omits its own (`[a, b]` also accepted) |
 | `threshold` | `0.1` | sigmoid confidence cutoff |

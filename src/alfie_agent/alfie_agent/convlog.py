@@ -15,6 +15,7 @@ event kind), ``t`` (wall-clock seconds) and, where it belongs to a turn,
   reply       the turn's end: what was spoken, or why nothing was
   cancel      the turn was cut off: why, and what the listener heard of it
   say         something said unprompted (greeting, sign-off, announcement)
+  activity    the body did something on its own or a task ended (Body._event)
   summary     the memory summary the conversation was compacted into
   close       the conversation ended
 

@@ -124,11 +124,11 @@ class ActionPublisher:
         default_servo_torque: float = 0.5,
         csv_log_path: str = '',
         # Base velocity limits (BEHAVIOR-inspired)
-        max_base_linear_x: float = 0.15,
-        max_base_linear_y: float = 0.15,
-        max_base_angular_z: float = 0.8,
-        max_base_linear_accel: float = 0.3,
-        max_base_angular_accel: float = 1.5,
+        max_base_linear_x: float = 0.30,
+        max_base_linear_y: float = 0.30,
+        max_base_angular_z: float = 1.6,
+        max_base_linear_accel: float = 0.6,
+        max_base_angular_accel: float = 3.0,
         # Per-group servo config overrides
         servo_speed_arms: float = 2.0,
         servo_speed_grippers: float = 3.0,

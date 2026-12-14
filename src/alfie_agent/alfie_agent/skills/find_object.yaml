@@ -1,0 +1,20 @@
+# "Where are my keys?" is the noticed tool (where_is); this goes and gets
+# eyes on it: the last spot objects_node saw it, checked with the detector,
+# else a search of every room with the head tilted down at table height.
+name: find_object
+title: find the {what}
+kind: errand
+description: >-
+  Go to where a thing is (keys, phone, remote, glasses, wallet, a soda can...)
+  and look right at it; searches the house if you haven't seen it lately. For
+  "go find my keys", "show me where the remote is".
+triggers: [find, keys, phone, remote, glasses, wallet, lost, misplaced]
+limit_s: 900
+params:
+  what: {type: string, description: "the thing, e.g. keys"}
+steps:
+  - seek: "{what}"
+say:
+  done: "Here's the {what}, in the {found_place}."
+  missing: "I looked all around the house and couldn't find the {what}."
+  failed: "I couldn't look for the {what}: {why}."

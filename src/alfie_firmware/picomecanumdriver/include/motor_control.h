@@ -43,15 +43,5 @@
 void mecanumDriveKinematics(float linear_x, float linear_y, float angular_z, 
                            float wheel_velocities[4]);
 
-/**
- * @brief Convert wheel velocities to robot velocities (forward kinematics)
- * 
- * @param wheel_velocities Input array of wheel velocities [FL, FR, RL, RR]
- * @param linear_x Output forward/backward velocity (m/s)
- * @param linear_y Output left/right strafe velocity (m/s)
- * @param angular_z Output rotational velocity (rad/s)
- */
-void mecanumDriveOdometry(float wheel_velocities[4], float *linear_x, 
-                         float *linear_y, float *angular_z);
 
 #endif // MOTOR_CONTROL_H

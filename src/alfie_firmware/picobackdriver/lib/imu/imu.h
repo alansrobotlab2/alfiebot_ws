@@ -38,17 +38,26 @@ typedef struct {
  * Configures the I2C0 pins, starts the bus, resets/initializes the BNO085 and
  * enables the rotation-vector, gyro and accelerometer reports.
  *
+ * Tries IMU_INIT_ATTEMPTS times (about 1 s each). A failure is not final:
+ * imuUpdate() keeps trying.
+ *
  * @return true if the sensor initialized successfully, false otherwise
  */
 bool imuInit(void);
 
 /**
- * @brief Drain pending BNO085 events into the provided data struct
+ * @brief Read pending BNO085 reports into the provided data struct, and bring
+ *        the sensor back when it has stopped answering
  *
- * Non-blocking: returns quickly when no new event is available, so it is safe
- * to call from the Core 0 control loop at high frequency.
+ * Call it every control pass, whether or not imuInit() succeeded. Reading is
+ * quick. When no report has arrived for IMU_STALE_MS the snapshot is zeroed
+ * and the sensor is reset without blocking; if that is not enough, a full
+ * start is tried, which blocks for about 1 s and so only happens when
+ * may_block is true.
  *
- * @param out Destination data struct (updated in place)
+ * @param out       Destination data struct (updated in place)
+ * @param may_block True while the actuator is stopped, i.e. when stalling the
+ *                  control loop for about 1 s does no harm
  * @return true if any field was updated this call
  */
-bool imuUpdate(volatile ImuData_t &out);
+bool imuUpdate(volatile ImuData_t &out, bool may_block);

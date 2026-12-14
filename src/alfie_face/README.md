@@ -7,21 +7,28 @@ and learns faces when asked or from a recognized voice.
 
 ## How it works
 
-`face_node` processes the latest left-eye frames 4 times a second
+`face_node` processes the latest left-eye frame 4 times a second
 (`process_hz`):
 
-- **Wide** (`left_wide`, the whole eye, about 104°): YuNet finds every face.
-  Tracks and published boxes use this image's normalized coordinates, the same
-  frame idle_behavior tracks faces in.
-- **Center** (`left_center`, a 1:1 pixel crop of the eye's middle, about 59°):
-  the same faces at about 2.3x the pixels. A face here that is at least
-  `min_face_px` (36) wide and `recog_score` (0.8) confident is aligned on its
-  5 landmarks and embedded by SFace (128-d, about 18 ms). Large wide-view faces
-  that are off to the side are embedded from the wide frame.
-- All camera streams are 352x256. In the wide view a face 1 m away is only
-  about 20 px, too small to recognize; in the center view it is about 45 px.
-  idle_behavior turns to whoever is talking and centres their face, so that
-  person is usually the one in the center view.
+- **Full** (`left_full`, the whole eye, about 104°, at its native 800x582):
+  YuNet finds every face on the frame scaled to `detect_width` (640). Every
+  face at least `min_face_px` (36, full pixels) wide and `recog_score` (0.8)
+  confident is aligned on its 5 landmarks and embedded by SFace from the
+  full-resolution frame (128-d, about 18 ms), up to 3 per frame. A face 1 m
+  away is about 45 px anywhere in view, so people are recognized off to the
+  side too, not only in the middle. Faces are found down to about 12 px
+  (several metres).
+- **Fallback**: when no full frame has arrived for 1 s (the camera's
+  `publish_full:=false`), it uses the 352x256 streams as before: `left_wide`
+  (same view) to find faces, where a face 1 m away is only about 20 px, and
+  `left_center` (a 1:1 crop of the eye's middle, about 59°, the same pixels as
+  full) to recognize them. The log says which it uses (`faces from ...`).
+- Published boxes are normalized over the whole eye, the same for full and
+  wide, and the frame idle_behavior tracks faces in.
+- Cost (CPU, 2 threads, measured 2026-12-06): YuNet 28 ms at 640 wide (51 ms
+  at 800), against about 20 ms for wide plus center; the node used 39% of a
+  core against 26%. Stored faces carry over: they were embedded from the
+  center view, which has the same pixels.
 - **Tracks** (`tracker.py`) follow faces from frame to frame. A track's name
   comes from its last 5 recognitions and needs at least 2 votes and more than
   any other name, so one bad frame can't rename anyone. The name stays while
@@ -93,7 +100,10 @@ code above with its own thresholds:
   ~10 ms on the GPU). It pauses while the agent is generating and while a
   GR00T policy runs.
 - **Tell apart:** each box at least `min_box_px` (28) across is cut, padded
-  to a square, out of the exact frame the detector used (matched by stamp). It
+  to a square, out of the exact frame the detector used (matched by stamp).
+  pet_node and nanoowl both read the full-resolution left eye (`left_full`,
+  `PET_IMAGE_TOPIC` in the bringup launch); they must read the same topic,
+  since every camera stream stamps its own frames. It
   is embedded by alfie_room's DINOv2 ViT-S/14
   (`~/alfiebot_ws/models/dinov2_vits14.onnx`, ~9 ms on CUDA, ~300 ms on the
   CPU). The encoder loads on the first dog seen.
@@ -113,8 +123,9 @@ crops. Run with `verbose:=true` and watch the `best <score> <name>` lines:
   from more angles. "this is Biscuit" again adds views.
 - If a known dog stays unnamed, lower it.
 
-Two dogs of the same breed and colour may stay hard to tell apart at this
-resolution.
+Two dogs of the same breed and colour may stay hard to tell apart. Dogs
+taught from the old 352x256 frames are matched against full-resolution crops
+now: if a known dog stops being named, teach it again.
 
 ## Storage
 

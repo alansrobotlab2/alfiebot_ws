@@ -13,6 +13,8 @@ Body, next to the state they read, so the model can't talk its way past them.
 
 ``MOTION_TOOLS`` lists the tools that move the robot; the harness refuses them
 for the rest of a turn once web content has entered it (see harness.run_turn).
+``task`` is not one: it only reports and stops, and a stop must never be
+refused.
 """
 from alfie_agent import head_motion as hm
 
@@ -20,7 +22,7 @@ _body = None
 _detect = None
 _skills = None
 
-MOTION_TOOLS = frozenset({"turn_head", "gesture", "task", "skill"})
+MOTION_TOOLS = frozenset({"turn_head", "gesture", "skill"})
 
 # Horizontal FOV per detector camera stream. left_wide is idle_behavior's
 # measured 104 deg; left_center is a 1:1 352-px crop of the 800-px eye, so
@@ -33,6 +35,10 @@ def configure(body=None, detect=None, skills=None):
     _body = body
     _detect = detect
     _skills = skills
+    if body is not None:
+        # Timers that run a skill go through the same checks as the skill tool.
+        body.skill_runner = lambda name, args, origin=None: _skill(
+            {"name": name, "args": args}, origin=origin)
 
 
 def _err(msg):
@@ -44,7 +50,9 @@ def _need_body():
 
 
 def _hfov(source_topic):
-    return _HFOV["wide"] if "wide" in (source_topic or "") else _HFOV["center"]
+    """The whole eye (wide, or full: the same view at native resolution) or
+    the center crop."""
+    return _HFOV["center"] if "center" in (source_topic or "") else _HFOV["wide"]
 
 
 # --- handlers -------------------------------------------------------------------
@@ -103,7 +111,19 @@ def _timer(params):
     action = str(params.get("action") or "set").lower()
     if action == "set":
         secs = float(params.get("minutes") or 0) * 60 + float(params.get("seconds") or 0)
-        return _body.timer_set(secs, params.get("label"))
+        if params.get("at"):
+            secs = _seconds_until(str(params["at"]))
+            if secs is None:
+                return _err("at must be a clock time like 18:00 or 6:30 pm")
+        skill = params.get("skill")
+        if skill and (_skills is None or _skills.get(str(skill)) is None):
+            return _err(f"no skill named {skill!r}")
+        every = params.get("every_minutes")
+        if every and not secs:
+            secs = float(every) * 60
+        args = params.get("args") if isinstance(params.get("args"), dict) else {}
+        return _body.timer_set(secs, params.get("label"), skill=skill or None, args=args,
+                               every_s=float(every) * 60 if every else None)
     if action == "list":
         return _body.timer_list()
     if action == "cancel":
@@ -111,18 +131,48 @@ def _timer(params):
     return _err("action must be set, list or cancel")
 
 
+def _seconds_until(text):
+    """Seconds from now until a clock time today (or tomorrow if passed):
+    '18:00', '6:30 pm', '6pm'. None if it can't be read."""
+    import datetime as dt
+    import re
+    m = re.fullmatch(r"\s*(\d{1,2})(?::(\d{2}))?\s*([ap]\.?m\.?)?\s*", text.lower())
+    if not m:
+        return None
+    hour, minute = int(m.group(1)), int(m.group(2) or 0)
+    if m.group(3):
+        if hour > 12:
+            return None
+        hour = hour % 12 + (12 if m.group(3).startswith("p") else 0)
+    if hour > 23 or minute > 59:
+        return None
+    now = dt.datetime.now()
+    at = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if at <= now:
+        at += dt.timedelta(days=1)
+    return (at - now).total_seconds()
+
+
 def _task(params):
     if (e := _need_body()):
         return e
-    action = str(params.get("action") or "").lower()
-    if action == "stop":
-        return _body.task_stop()
+    action = str(params.get("action") or "").lower().replace(" ", "_")
+    if action in ("stop", "cancel"):
+        stopped = _body.stop_all("stopped when asked")
+        if not stopped:
+            return {"ok": True, "result": "nothing was moving"}
+        return {"ok": True, "stopped": stopped, "result": "stopped " + " and ".join(
+            {"task": "the task", "policy": "the GR00T policy", "head": "the head motion"}[s]
+            for s in stopped)}
     if action == "status":
         return _body.task_status()
-    return _err("action must be status or stop (start one with the skill tool)")
+    if action == "stop_watching":
+        return _body.stop_watching(str(params.get("who") or "").strip() or None)
+    return _err("action must be status or stop, or stop_watching with who "
+                "(start one with the skill tool)")
 
 
-def _skill(params):
+def _skill(params, origin=None):
     if _skills is None:
         return _err("my skills aren't loaded right now.")
     # Tolerate arguments given beside the name instead of inside args.
@@ -134,7 +184,33 @@ def _skill(params):
         return res              # an error, or a prompt skill's instructions
     if (e := _need_body()):
         return e
-    return _body.run_skill(res["plan"])
+    if res["plan"].get("kind") == "errand":
+        return _body.run_errand(res["plan"], origin=origin)
+    return _body.run_skill(res["plan"], origin=origin)
+
+
+_noticed = None      # {"heard": fn(minutes), "where_is": fn(what), "pointing": fn()}
+
+
+def configure_noticed(backend):
+    global _noticed
+    _noticed = backend
+
+
+def _noticed_tool(params):
+    if not _noticed:
+        return _err("my senses aren't connected (alfie_senses isn't running).")
+    action = str(params.get("action") or "heard").lower().replace(" ", "_")
+    if action == "heard":
+        return _noticed["heard"](float(params.get("minutes") or 30))
+    if action == "where_is":
+        what = str(params.get("what") or "").strip()
+        if not what:
+            return _err("say what to look up, e.g. keys")
+        return _noticed["where_is"](what)
+    if action == "pointing":
+        return _noticed["pointing"]()
+    return _err("action must be heard, where_is or pointing")
 
 
 def _skill_list(params):
@@ -175,23 +251,32 @@ _TOOLS = [
     },
     {
         "name": "timer",
-        "description": "Countdown timers: action set (minutes/seconds, label), "
-                       "list, or cancel (label). You announce when one finishes.",
+        "description": "Timers: action set (minutes/seconds, or at a clock "
+                       "time like '18:00'; label), list, or cancel (label). You "
+                       "announce when one finishes. With skill (+ args) the "
+                       "timer runs that skill instead ('at 6 tell everyone "
+                       "dinner is ready'); every_minutes repeats it ('check on "
+                       "the dog every hour').",
         "parameters": {
             "type": "object",
             "properties": {"action": {"type": "string"},
                            "minutes": {"type": "number"},
                            "seconds": {"type": "number"},
-                           "label": {"type": "string"}},
+                           "at": {"type": "string"},
+                           "label": {"type": "string"},
+                           "skill": {"type": "string"},
+                           "args": {"type": "object"},
+                           "every_minutes": {"type": "number"}},
             "required": ["action"],
         },
     },
     {
         "name": "skill",
         "description": "Run one of your skills by name (physical tasks such as "
-                       "picking things up or cleaning the room; args as that "
-                       "skill lists them). Skills that fit a request are shown "
-                       "to you with it; skill_list finds others. Run one ONLY "
+                       "picking things up, cleaning the room, going somewhere or "
+                       "taking someone a message; args as that skill lists "
+                       "them). Skills that fit a request are shown to you with "
+                       "it; skill_list finds others. Run one ONLY "
                        "when the user asks you to do it now. A question about a "
                        "skill, or about a run that already happened, is NOT a "
                        "request: answer it (task status has the last result).",
@@ -213,12 +298,33 @@ _TOOLS = [
         },
     },
     {
-        "name": "task",
-        "description": "The skill that is running or last ran: action status "
-                       "(stage, rounds done, the last result) or stop.",
+        "name": "noticed",
+        "description": "What you have noticed on your own: action heard (sounds "
+                       "in the last minutes and which way: doorbell, knocking, "
+                       "barking, alarms), where_is (what: where and when you last "
+                       "saw a thing such as keys, phone, remote, glasses; the "
+                       "find_object skill goes and gets it), pointing (where "
+                       "someone just pointed: 'go over there' -> go_there).",
         "parameters": {
             "type": "object",
-            "properties": {"action": {"type": "string"}},
+            "properties": {"action": {"type": "string"},
+                           "what": {"type": "string"},
+                           "minutes": {"type": "number"}},
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "task",
+        "description": "What your body is doing, whoever started it (a request, "
+                       "a wave, a timer, an operator): action status (what is "
+                       "running and why, its stage, the last result, holding, "
+                       "watches), stop (stops whatever is moving you: a skill or "
+                       "errand, a GR00T policy run, a head motion) or "
+                       "stop_watching (who: a 'tell me when you see' watch).",
+        "parameters": {
+            "type": "object",
+            "properties": {"action": {"type": "string"},
+                           "who": {"type": "string"}},
             "required": ["action"],
         },
     },
@@ -226,7 +332,7 @@ _TOOLS = [
 
 _HANDLERS = {"robot_status": _robot_status, "turn_head": _turn_head,
              "gesture": _gesture, "timer": _timer, "skill": _skill,
-             "skill_list": _skill_list, "task": _task}
+             "skill_list": _skill_list, "task": _task, "noticed": _noticed_tool}
 
 
 def list_tools():

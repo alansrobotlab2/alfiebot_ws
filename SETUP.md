@@ -58,22 +58,38 @@ sudo nmcli connection modify "ShoppingCart" 802-11-wireless.band bg
 
 ### 3. Disable Desktop Environment
 
-For headless operation and better performance:
+Alfie runs headless. The login greeter (GDM, Xorg, a GNOME session and a second
+PipeWire for the `gdm` user) otherwise holds about 0.3-0.6 GB:
 
 ```bash
-sudo systemctl disable gdm
-sudo systemctl stop gdm
+sudo systemctl set-default multi-user.target   # later boots: no desktop
+sudo systemctl stop gdm                        # now: stop the greeter and X
+# back to the desktop: sudo systemctl set-default graphical.target && sudo systemctl start gdm
 ```
 
-### 4. Increase Swap Space
+`systemctl disable gdm` does nothing on Ubuntu 24.04: `gdm.service` has no `[Install]`
+section and is started through the `display-manager.service` link by `graphical.target`.
+Nothing in the stack connects to X, and the NVIDIA services follow `default.target`, so
+they start under either target.
 
-Required for compiling TensorRT-LLM and other memory-intensive operations:
+### 4. Add Swap (zram)
+
+JetPack 7 no longer sets up zram (the `nvzramconfig` service of earlier releases is
+gone). Its only provision is a 2 GB `/swapfile` from a first-boot service, and on Alfie
+that file was never made, so the robot ran with no swap at all (`swapon --show` prints
+nothing). With the full stack up only about 5 GB stays available, so any spike ends in an
+OOM kill, usually of the depth container or the LLM server. This adds 8 GB of compressed
+swap in RAM with `vm.swappiness` 10, as a safety net: GPU memory cannot be swapped, and
+sustained swapping stalls the control loops. Install it once the workspace is cloned
+(see [Alfiebot Workspace Setup](#-alfiebot-workspace-setup)):
 
 ```bash
-# Increases swap to ~61GB
-sudo sed -i 's|/ 2 /|* 4 /|g' /etc/systemd/nvzramconfig.sh
-sudo reboot
+~/alfiebot_ws/systemd/zram-swap/install.sh   # asks for sudo; active at once and at boot
+swapon --show; zramctl                       # check
+# remove: ~/alfiebot_ws/systemd/zram-swap/install.sh --remove
 ```
+
+Size and compressor are `ZRAM_SIZE` / `ZRAM_ALGO` in `alfie-zram-swap.service`.
 
 ### 5. Disable Suspend
 
@@ -290,11 +306,11 @@ bash jetson-containers/install.sh
 cd ~
 git clone https://github.com/alansrobotlab2/alfiebot_ws.git
 
-# Add ROS2 and workspace sourcing to shell
+# ROS2 Jazzy, the workspace and the ROS settings every Alfie process shares
+# (alfie_env.sh; the bringup services source the same file)
 echo '' >> ~/.zshrc
-echo '# Sourcing for ROS2 Jazzy and Alfiebot workspace' >> ~/.zshrc
-echo 'source /opt/ros/jazzy/setup.zsh' >> ~/.zshrc
-echo 'source ~/alfiebot_ws/install/setup.zsh' >> ~/.zshrc
+echo '# ROS2 Jazzy, alfiebot_ws and the shared ROS settings' >> ~/.zshrc
+echo 'source ~/alfiebot_ws/alfie_env.sh' >> ~/.zshrc
 
 source ~/.zshrc
 ```
@@ -378,6 +394,22 @@ source install/setup.zsh
 ros2 run micro_ros_setup create_agent_ws.sh
 ros2 run micro_ros_setup build_agent.sh
 ```
+
+### 5. Install the Bringup Services
+
+Bringup runs as user services, one per group of nodes, started at boot
+without a login ([systemd/README.md](systemd/README.md)):
+
+```bash
+# Let user services run at boot without a login (once; headless robot)
+sudo loginctl enable-linger $USER
+
+# Copy the units, link the `alfie` command, enable every group
+~/alfiebot_ws/systemd/install.sh
+```
+
+Start them once the hardware and models below are set up: `alfie start`,
+then `alfie status`. From then on they start at every boot.
 
 ---
 
@@ -580,7 +612,7 @@ colcon build
 After completing this setup:
 
 1. **Test Hardware**: Verify all sensors and actuators
-2. **Run Launch Files**: `ros2 launch alfie_bringup alfiebot.launch.py`
+2. **Start Alfie**: `alfie start` (and from then on at every boot); `alfie status` to check
 3. **Configure Models**: Download and convert your preferred LLM
 4. **Calibrate Servos**: Use ServoTool to configure motor ranges
 5. **Test Voice Pipeline**: Verify microphone → ASR → LLM → TTS flow

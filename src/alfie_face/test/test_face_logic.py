@@ -196,3 +196,13 @@ def test_pet_helpers():
     assert crop.shape[0] == crop.shape[1] and crop.shape[0] > 70
     edge = square_crop(img, (0.0, 0.0, 0.1, 0.1))       # clipped at the corner
     assert edge.shape[0] > 0 and edge.shape[1] > 0
+
+
+def test_scale_face_maps_detections_back_to_full_pixels():
+    import numpy as np
+    from alfie_face.face_node import scale_face
+    f = np.arange(15, dtype=np.float32)
+    f[14] = 0.9
+    big = scale_face(f, 1.25)
+    assert np.allclose(big[:14], np.arange(14) * 1.25) and big[14] == np.float32(0.9)
+    assert f[1] == 1.0                      # the original row is untouched

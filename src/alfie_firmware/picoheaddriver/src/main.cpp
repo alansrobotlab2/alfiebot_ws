@@ -16,6 +16,7 @@
 
 #include <Arduino.h>
 #include "config.h"
+#include "usb_guard.h"
 #include "driverboard.h"
 #include "servo_control.h"
 #include "eye_control.h"
@@ -52,6 +53,9 @@ void setup()
 
 void loop()
 {
+    // Reboot if the USB link to the Orin is gone (shared_lib/usb_guard).
+    usbGuardUpdate();
+
     static uint32_t last_servo_tick = 0;
     uint32_t now = millis();
 

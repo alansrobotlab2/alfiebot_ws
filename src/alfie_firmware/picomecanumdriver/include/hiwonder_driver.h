@@ -41,9 +41,10 @@ public:
 
     /**
      * @brief Read the accumulated encoder counts for the four wheels.
-     * @param counts Output array, order [FL, FR, RL, RR].
+     * @param counts Output array, order [FL, FR, RL, RR]. Untouched on failure.
+     * @return false if the I2C read failed.
      */
-    void readEncoders(int32_t counts[4]);
+    bool readEncoders(int32_t counts[4]);
 
     /**
      * @brief Stop all four motors (zero closed-loop speed).

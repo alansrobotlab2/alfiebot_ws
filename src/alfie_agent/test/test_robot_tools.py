@@ -21,20 +21,28 @@ class FakeBody:
     def status(self):
         return {"estop": "clear"}
 
-    def timer_set(self, secs, label):
+    def timer_set(self, secs, label, **kw):
         self.calls.append(("timer", secs, label))
+        if kw.get("skill"):
+            self.calls.append(("timer_job", kw["skill"], kw.get("args"), kw.get("every_s")))
         return {"ok": True}
 
-    def run_skill(self, plan):
+    def run_skill(self, plan, origin=None):
         self.calls.append(("skill", plan["name"], plan["rounds"],
                            [s["id"] for s in plan["steps"]]))
+        if origin:
+            self.calls.append(("origin", origin))
         return {"ok": True}
 
     def task_status(self):
         return {"state": "idle"}
 
-    def task_stop(self):
-        self.calls.append(("stop",))
+    def stop_all(self, why="stopped by voice"):
+        self.calls.append(("stop", why))
+        return ["task"]
+
+    def stop_watching(self, who=None):
+        self.calls.append(("stop_watching", who))
         return {"ok": True}
 
 
@@ -424,13 +432,23 @@ def test_task_tool_no_longer_starts_anything(skill_tools):
         "task", {"action": "start", "description": "wave"})["error"]
     assert "status or stop" in robot.call_tool("task", {"action": "clean_room"})["error"]
     assert robot.call_tool("task", {"action": "status"}) == {"state": "idle"}
-    assert robot.call_tool("task", {"action": "stop"})["ok"]
-    assert skill_tools.calls == [("stop",)]
+    assert robot.call_tool("task", {"action": "stop"})["result"] == "stopped the task"
+    assert robot.call_tool("task", {"action": "stop_watching", "who": "Gracie"})["ok"]
+    assert skill_tools.calls == [("stop", "stopped when asked"), ("stop_watching", "Gracie")]
+
+
+def test_task_is_not_a_motion_tool_so_stop_survives_web_content():
+    assert "task" not in robot.MOTION_TOOLS
+
+
+def test_timer_run_skill_carries_its_origin(skill_tools):
+    skill_tools.skill_runner("pick_up_soda_can", {}, "the dinner timer went off")
+    assert skill_tools.calls[-1] == ("origin", "the dinner timer went off")
 
 
 def test_skill_list_tool(skill_tools):
     listed = robot.call_tool("skill_list", {})
-    assert listed["total"] == 3 and len(listed["skills"]) == 3
+    assert listed["total"] == 21 and len(listed["skills"]) == 20
     found = robot.call_tool("skill_list", {"query": "tidy up"})["skills"]
     assert len(found) == 1 and found[0].startswith("clean_room(rounds?:int)")
     robot.configure()
@@ -477,3 +495,130 @@ def test_seeing_line_with_pets():
 def test_pet_greeting():
     from alfie_agent import conversation as convo
     assert convo.pet_greeting('Max', pick=lambda xs: xs[0]) == 'Hi Max!'
+
+
+def test_timer_runs_a_skill_at_a_time_or_on_repeat(body):
+    from alfie_agent.skills import SkillRegistry
+    robot.configure(body=body, skills=SkillRegistry())
+    robot.call_tool("timer", {"action": "set", "at": "6:30 pm", "skill": "tell_everyone",
+                              "args": {"message": "Dinner is ready!"}})
+    assert body.calls[-2][0] == "timer" and 0 < body.calls[-2][1] <= 24 * 3600
+    assert body.calls[-1] == ("timer_job", "tell_everyone", {"message": "Dinner is ready!"}, None)
+    robot.call_tool("timer", {"action": "set", "skill": "look_for",
+                              "args": {"who": "Gracie"}, "every_minutes": 60})
+    assert body.calls[-2][1] == 3600 and body.calls[-1][3] == 3600
+    assert "no skill named" in robot.call_tool(
+        "timer", {"action": "set", "minutes": 1, "skill": "juggle"})["error"]
+    assert "clock time" in robot.call_tool("timer", {"action": "set", "at": "25:99"})["error"]
+
+
+def test_hfov_full_eye_is_the_wide_view():
+    assert robot._hfov("stereo_camera/left_full/image_raw/compressed") == 104.0
+    assert robot._hfov("stereo_camera/left_wide/image_raw/compressed") == 104.0
+    assert robot._hfov("stereo_camera/left_center/image_raw/compressed") == 58.9
+
+
+# --- activity: what the body is doing, whoever started it ----------------------------
+
+def test_activity_line_wording():
+    from alfie_agent import activity
+    assert activity.describe({}) == ""
+    line = activity.describe({"task": {"what": "come over", "origin": "Danny waved at you",
+                                       "elapsed_s": 41, "stage": "driving to Danny"}})
+    assert line.startswith("(Doing now: come over, started 41 s ago because Danny waved "
+                           "at you; now driving to Danny.")
+    assert "action stop" in line
+    line = activity.describe({
+        "policy": {"task": "pick up the can"}, "holding": True, "head": "nod",
+        "watches": [{"who": "Gracie", "place": "kitchen", "left_s": 7200}],
+        "timers": [{"label": "dinner", "remaining_s": 240, "runs": "tell_everyone"}],
+        "recent": [{"ago_s": 900, "text": "too old"}] +
+                  [{"ago_s": 10 * i, "text": f"e{i}"} for i in (4, 3, 2, 1)]})
+    assert '"pick up the can"' in line and "not by a skill of yours" in line
+    assert "(Moving your head: nod.)" in line
+    assert "let_go" in line and "Gracie in the kitchen (2 h left)" in line
+    assert "dinner (runs tell everyone) in 4 min" in line
+    assert "(Lately: 30 s ago e3; 20 s ago e2; 10 s ago e1.)" in line
+    assert "too old" not in line and "e4" not in line
+
+
+def _status(node, active, task=""):
+    from std_msgs.msg import String
+    node.subs["groot_client/status"](String(data=str({
+        "state": "ACTIVE" if active else "IDLE", "active": active, "task": task})))
+
+
+def test_body_task_knows_who_started_it_and_reports_the_end():
+    b, node, said = _make(pose_timeout_s=0.1)
+    events = []
+    b.on_event = events.append
+    b._caller = lambda: {"name": "Danny", "bearing": None}
+    _idle(node)
+    assert b.run_skill(_plan("pick_up_soda_can"))["ok"]
+    snap = b.activity()
+    assert snap["task"]["what"] == "pick up soda can"
+    assert snap["task"]["origin"] == "Danny asked you"
+    assert b.task_status()["started_because"] == "Danny asked you"
+    assert b.stop_all("stopped when asked") == ["task"]
+    assert events == ["pick up soda can (started because Danny asked you) "
+                      "was stopped: stopped when asked"]
+    assert "task" not in b.activity()
+    assert b.activity()["recent"][-1]["text"] == events[-1]
+    # A timer's run says so.
+    _idle(node)
+    assert b.run_skill(_plan("pick_up_soda_can"), origin="the dinner timer went off")["ok"]
+    assert b.activity()["task"]["origin"] == "the dinner timer went off"
+    b.stop_all()
+
+
+def test_body_sees_a_policy_run_it_did_not_start_and_can_stop_it():
+    b, node, _ = _make()
+    events = []
+    b.on_event = events.append
+    _idle(node)
+    _status(node, True, "pick up the can")          # ab_trial / an operator
+    assert b.activity()["policy"] == {"task": "pick up the can"}
+    assert "started from outside" in events[-1]
+    assert b.task_status()["outside_policy_run"] == "pick up the can"
+    assert b.stop_all("stopped when asked") == ["policy"]
+    assert node.pubs["groot_client/activate"].msgs[-1].data is False
+    _status(node, False)
+    assert "policy" not in b.activity() and events[-1].endswith("ended")
+
+
+def test_body_own_task_winding_down_is_not_an_outside_run():
+    b, node, _ = _make(pose_timeout_s=0.1)
+    events = []
+    b.on_event = events.append
+    _idle(node)
+    assert b.run_skill(_plan("pick_up_soda_can"))["ok"]
+    _status(node, True, "find the can and pick it up")   # ours
+    b.stop_all()
+    _status(node, True, "find the can and pick it up")   # still active a moment
+    _status(node, False)
+    assert "policy" not in b.activity()
+    assert not any("outside" in e for e in events)
+
+
+def test_body_watches_are_shown_and_can_be_cancelled():
+    b, node, _ = _make()
+    assert "not watching" in b.stop_watching()["error"]
+    b._add_watch({"who": "Gracie", "place": "kitchen"})
+    b._add_watch({"who": "Danny", "place": ""})
+    assert [w["who"] for w in b.activity()["watches"]] == ["Gracie", "Danny"]
+    assert "more than one" in b.stop_watching()["error"]
+    assert b.stop_watching("gracie")["stopped_watching"] == ["Gracie"]
+    assert b.stop_watching()["stopped_watching"] == ["Danny"]
+    assert "watches" not in b.activity()
+
+
+def test_body_timer_firing_is_an_event_and_timers_are_listed():
+    b, node, said = _make()
+    events = []
+    b.on_event = events.append
+    b.timer_set(100, "pasta")
+    assert b.activity()["timers"][0]["label"] == "pasta"
+    b.timer_set(0.01, "tea timer")
+    time.sleep(0.02)
+    node.timers[2]()
+    assert events == ["the tea timer went off"]

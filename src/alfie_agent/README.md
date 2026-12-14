@@ -45,6 +45,9 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 - **`memory.py`** — the memory subsystem (context management; see below).
 - **`prefetch.py`** — per-turn automatic context injection (lloyd's
   "subliminal", slimmed down; see below).
+- **`activity.py`** — words `Body.activity()` (what the body is doing, who or
+  what started it, what ended lately) into the `(Doing now: ...)` lines each
+  turn carries (see [Activity awareness](#activity-awareness)).
 - **`skills/`** — the skill registry and its YAML files: what the `skill` tool
   can run (see [Skills](#skills)).
 - **`tools/`** — in-process tool modules behind lloyd's `list_tools()` /
@@ -88,7 +91,7 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 | out | `tts/stop` | `std_msgs/Empty` — stop and drop queued clauses |
 | out | `generating` | `std_msgs/Bool` |
 | out | `conversation/open` | `std_msgs/Bool` (latched, repeated every second) — speech is taken without the wake word; the ring shows it |
-| out | `wakeword/detection` | `std_msgs/String` — `closed` when a conversation ends on an end word or by leaving (red flash, eye blink) |
+| out | `wakeword/detection` | `std_msgs/String` — `closed` when a conversation ends on an end word or by leaving (red flash, eye blink); `listening` when one opens without the wake word: a wave, a greeting or announcement that leaves him listening, a question he asks, an attention or transcript wake (green flash, eye blink, as for the wake word) |
 | in | `low/headstate` | `alfie_msgs/HeadState` — head pose for `turn_head` / `gesture` |
 | in | `robotlowstate` | `alfie_msgs/RobotLowState` — servos and back, for `robot_status` |
 | in | `low/jetsonstate` | `alfie_msgs/JetsonState` — temperatures, power, wifi |
@@ -187,6 +190,16 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 - **No trailing questions.** The spoken rules tell the model to answer and
   stop, and to ask only when it needs the answer. 64% of logged replies ended
   with a question, which kept the long window open most of the time.
+- **Quiet during a GR00T run** (`quiet_during_groot`, default on). The policy
+  gets the GPU; only the hard-wired motion stop ("stop", "Alfie, stop",
+  "halt", "freeze", "let go": CPU ASR, no wake word, no LLM) gets through.
+  Anything else heard is logged (`GR00T run: not answering ...`) and dropped,
+  a wake word opens no conversation (its warm-up is an LLM prefill),
+  announcements and the sign-off wait for the run to end, and so does memory
+  compaction. A reply already running when the run starts (usually the one
+  that started it) ends normally. Depth pauses as well
+  (`alfie_depth` `pause_during_groot`); senses, face and pet recognition were
+  already paused.
 - **Ending a conversation.** See [below](#ending-a-conversation).
 - **Latency.** Each turn logs one line, e.g.
   `[latency] eos->audio 1.30s | speech_end -> asr_done +451ms -> turn_start +1ms -> first_delta +479ms -> first_clause +303ms -> first_audio +56ms -> done +550ms | asr 120ms/1.5s (complete, p=0.50)`.
@@ -309,12 +322,53 @@ half. Safety checks live in `Body`, next to the state they read.
   Needs the GR00T client running and idle and the e-stop clear. There is no
   free-text way to start the policy: it only knows its trained task strings.
 - **`skill_list(query?)`** — the skills Alfie has, optionally filtered.
-- **`task(action)`** — `status` (stage, rounds done, and the result of the last
-  run, so "how did it go?" has an answer after it ended) or `stop`.
+- **`noticed(action, what?, minutes?)`** — what alfie_senses picked up:
+  `heard` (sounds in the last N minutes, with a direction or place),
+  `where_is` (where and how long ago a thing was seen, from
+  `~/alfie_maps/<map>.objects.json`), `pointing` (the spot someone pointed at
+  in the last 20 s, and the nearest place).
+- **`task(action, who?)`** — `status` (what is running and what started it,
+  stage, rounds done, the result of the last run so "how did it go?" has an
+  answer after it ended, holding, watches, a policy run started from outside,
+  recent events), `stop` (everything that moves: the task, a GR00T run whoever
+  started it, a head motion; holding, watches and timers stay) or
+  `stop_watching` (`who`). Not a motion tool, so a stop is never refused after
+  web content.
 - **Hard-wired stop.** While a task or head motion runs, any transcript with a
   stop word (`stop`, `halt`, `freeze`, `abort`, `let go`, or any stopper) stops
   both at once: no wake word, no LLM call (`conversation.is_motion_stop`). A
   hard `barge_in` stops them too.
+
+## Activity awareness
+
+Many behaviours start without the LLM: a wave starts `come_here`, a timer
+runs a skill, an operator runs the policy with `ab_trial.py`, a watch fires.
+The model only thinks when someone speaks, so every turn's message carries
+what the body is doing, after `(Around you: ...)`:
+
+```
+(Doing now: come over, started 41 s ago because Danny waved at you; now driving to Danny. It is you doing this; if asked to stop or cancel it, call task with action stop.)
+(Holding something in your grippers; the let_go skill releases it.)
+(Watching for: Gracie in the kitchen (3 h 50 min left). task action stop_watching with who cancels one.)
+(Timers: dinner (runs tell everyone) in 4 min. timer action cancel stops one.)
+(Lately: 2 min ago come over (started because Danny waved at you) ended: "Here I am.".)
+```
+
+- **Origin.** Every task records what started it: `Danny asked you` (the
+  voice-ID name of the asker), `you were asked`, `Danny waved at you`, `the
+  dinner timer went off`. `run_skill` / `run_errand` take `origin`.
+- **Events.** Task ends (with what was announced), stops (and why: by voice,
+  when asked, timed out, e-stopped, VR takeover), a GR00T run starting or
+  ending with no task of Alfie's behind it, a watch sighting, a timer going
+  off, letting go. The last few minutes' events are shown (`activity.RECENT_S`,
+  at most 3), each is logged (`activity: ...`) and written to the open
+  conversation's record as an `activity` event.
+- **Cancelling.** The hard-wired stop word still works without the wake word
+  while anything moves; in a conversation, "never mind, don't come" or "stop
+  following me" reaches the model, which now knows what to stop.
+
+Before this, Alfie asked "why are you rolling around?" during a wave-started
+come_here said he had no idea (conversation log 2026-12-11 18:05).
 
 ## Skills
 
@@ -322,13 +376,14 @@ A skill is something Alfie can be asked to do, described as data. The LLM
 decides whether a request is one: there is no phrase matching, so "clean the
 room" runs the skill and "how did the clean the room challenge go?" is answered.
 
-Three kinds:
+Four kinds:
 
 | kind | what it is | how it runs |
 |---|---|---|
 | task | one trained GR00T task | generated from every entry of `alfie_gr00t/config/tasks.yaml` that has a `description` (`pick_up_soda_can`, `put_soda_can_in_trash`) |
 | `sequence` | task steps in order, optionally repeated (`clean_room`) | `Body.run_skill` on a worker thread |
 | `prompt` | instructions returned to the LLM, to carry out with its other tools | the tool result; moves nothing itself |
+| `errand` | go / find / say / return / mark steps on the house map (`deliver_message`, `look_for`, `go_to_place`, `go_back`, `remember_place`) | `Body.run_errand` on a worker thread; see [Errands](#errands) |
 
 - **Where they live.** One YAML file per skill in `alfie_agent/skills/` (format
   in `skills/__init__.py`). What a GR00T task needs — exact training string,
@@ -353,6 +408,122 @@ Three kinds:
 - **Checking the model's judgement.** `eval/tool_choice_eval.py` runs spoken
   requests through the real prompt, prefetch and LLM with faked tools; it
   includes commands that must start a skill and questions that must not.
+
+## Errands
+
+"Go to the family room and tell Dani that dinner is ready" and "go see if
+Gracie is in the kitchen" are errands: skills of kind `errand`, run by
+`errand.py` on the same task slot as GR00T skills, so `task status`, the stop
+word, the e-stop, VR takeover and the time limit (15 min) work the same way.
+
+| Say | Skill | What Alfie does |
+|---|---|---|
+| "Go tell Dani dinner is ready" | `deliver_message(who, message, place?)` | goes to the room (or where Dani was last seen), finds Dani, says "Danny, dinner is ready", comes back, says "I told Danny." |
+| "Go see if Gracie is in the kitchen" | `look_for(who, place?)` | goes, looks, comes back, reports either way |
+| "Go to the kitchen" | `go_to_place(place)` | goes and stays |
+| "Come back" | `go_back` | returns to where the last errand started |
+| "Remember this spot as the couch" | `remember_place(place)` | marks the spot on the map |
+| "Ask Dani if she'd like pizza" | `ask_someone(who, question, place?)` | finds Dani, asks, waits 12 s for the answer (asks once more if none), comes back, says "Danny said: ..." |
+| "Tell everyone dinner is ready" | `tell_everyone(message)` | drives to every place on the map, nearest first (places within 2.5 m of one already visited are skipped), says it in each, comes back |
+| "Come here" | `come_here` | turns to where the voice came from, finds the asker's face (by voice name, else the face nearest the middle), drives to 0.9 m from them |
+| "Follow me" | `follow_me` | keeps 1.2 m behind the asker until the stop word, 8 s out of sight ("I lost sight of you") or 10 min |
+| "Bring me a soda" | `bring_soda(place=kitchen)` | drives there, runs the trained `pick_up_soda_can`, holds the can, drives back, says "Here's your soda..." and lets go when the person answers (no answer in 20 s: keeps holding) |
+| "Let go" | `let_go` | opens the grippers and stops holding (works any time, no map needed) |
+| "Tell me when Gracie comes into the kitchen" | `tell_me_when_seen(who, place?)` | returns at once; for 4 h, the first time Gracie is recognized (in the kitchen, if given) Alfie says "Gracie is in the kitchen." |
+| "Don't go past here" | `keep_out(name?)` | a no-go zone 1.2 m wide, 0.3-0.9 m ahead of Alfie, on the map (alfie_nav guard) |
+| "You can go there again" | `allow_again(name?)` | removes it (no name, or "all": every zone) |
+| "Go over there" (pointing) | `go_there` | drives to 0.6 m short of where the arm's line meets the floor (alfie_senses body_node; the point is good for 20 s) |
+| "Bring me that" (pointing at a can) | `bring_that` | `go_there`, then pick, hold, come back and hand over as `bring_soda` |
+| "Go find my keys" | `find_object(what)` | the last spot objects_node saw them, checked with the detector (an empty spot is forgotten); else every room nearest first, the head sweeping at two downward tilts; walks up to 0.9 m and looks right at it: "Here's the keys, in the kitchen." |
+| "Check the house" | `check_house` | every room (2.5 m rule as `tell_everyone`), a full head sweep in each, comes back: "the family room: Danny and Gracie; the kitchen: someone I didn't recognize" |
+
+**Without a room**, a `find` starts where the person or dog was last seen,
+then tries every other place on the map, nearest first, one spot each
+("I looked all around the house and didn't see Gracie").
+
+**Whole bodies** (alfie_senses `bodies`): a body counts as a person for
+`find`, `come`, `follow` and the house check, with its map position measured
+by body_node. Its track keeps its id (and name, once a face inside it was
+recognized) when the person turns away, so following from behind works, and a
+wave aims `come_here` at that exact person.
+
+**Answers** (`ask`, `hand_over`): while an errand waits, the next transcript
+goes to it, with no wake word and not to the LLM (own-voice echo is dropped).
+The stop word still stops the errand.
+
+**Fetching** (`task`, `hold`, `hand_over`): the `task` step runs a trained
+GR00T task from the task registry where Alfie stands (start pose, attempts and
+done condition as usual) and leaves the client active. `hold` then publishes
+the current arm and back positions, grippers squeezed 0.15 rad tighter, at 50 Hz
+on the mux's `hold` source (priority 60, above groot) and stands the client
+down, so its servo disable never reaches the arms. The hold lasts past the
+errand until `let_go` or a successful hand-over; while holding, GR00T skills
+and errands with a task step are refused.
+
+**GR00T attempts inside errands** are logged one line each to
+`~/alfie_logs/groot_attempts.jsonl` (time, duration, errand, task, attempt,
+result, place): the list of failures to correct with a VR takeover.
+
+**Scheduled and repeating errands**: the `timer` tool takes `skill` + `args`
+and either `at` ("18:00", "6:30 pm"; tomorrow if already passed) or
+`minutes`, and `every_minutes` to repeat ("at 6 tell everyone dinner is
+ready", "check on Gracie every hour"). When it fires it runs the skill through
+the same checks as the skill tool; if another task is running it retries every
+minute (10 times), and failures are announced. Timers live in memory: a restart
+drops them.
+
+**Finding someone** (`find` step): the head sweeps all the way round (level
+for people, tilted down for dogs) and watches at each stop for the face or
+dog to be recognized. Faces are recognized out to about 1.5 m only, so a face
+or dog seen but not recognized is placed on the map with the depth image and
+Alfie walks up to 1.1 m from it to look again. A box whose real size (from
+depth) can't be a face or a dog is ignored. Then the place's other taught
+spots, up to 3. Found: he walks up, faces them and speaks.
+
+**What it needs** (each missing piece is a clear refusal the LLM passes on):
+
+- Navigation running on the house map: the bringup's `launch_nav:=true`
+  (alfie_nav, localization mode). Before an errand drives, RTAB-Map must have
+  recognized where Alfie is: a loop closure in `nav/info` since it started
+  (not `nav/localization_pose`, which RTAB-Map publishes matched or not); if
+  it hasn't, he looks around first.
+- **Places**: `learn_room` and a confident `identify_room` remember where Alfie
+  stood on the map, while localized, so teaching the rooms again with
+  navigation running puts them on the map. `remember_place` marks any spot.
+  Stored per map in `~/alfie_maps/<map>.places.json` (`alfie_nav.places`).
+- **Who**: an enrolled face or dog (`learn_person`, `learn_pet`). Spoken names
+  match the closest enrolled one ("Dani" -> "Danny").
+- **Last seen**: every recognized face or dog in view is saved with the
+  robot's map position (at most every 10 s per name), so an errand without a
+  room starts where they were last seen.
+
+ROS: `navigation.py` (TF on its own node and thread, the Nav2
+`nav/navigate_to_pose` action, `faces`, `pets`, and `/alfie/depth/depth` only
+while looking); `cmd/{left_arm,right_arm,back}/hold` while holding. Parameters `errands_enabled` (true) and `nav_map` (`home`).
+
+## Senses
+
+`senses.py` reacts to alfie_senses on its own (see that package's README for
+the models and limits):
+
+- **Sounds** (`sound_events`): every one turns the free head toward it and is
+  kept for `noticed heard`. Urgent (smoke alarm, alarm tone, breaking glass, a
+  scream): announced at once, cutting off a reply in progress, and pushed to
+  `notify_url`. Doorbell, knock, baby crying, phone: announced when idle (dropped
+  after 30 s). Barking, a timer beep, running water: only noted.
+- **Waving** (raised hand held over 3 of 4 frames, while idle): the eyes blink
+  at once, then with `wave_action: come` Alfie drives to that person
+  (`come_here`) with the listening window open as he sets off, so "no, stay
+  there" needs no wake word; else (or when he can't come) he turns and says
+  "Yes, Alan?" with the listening window open. One answer per 20 s, and 30 s
+  per person.
+- **Lying down** for 4 s: "Alan, are you OK?" (twice). "Fine / OK / yes" ends it
+  for 10 min; "help / hurt / fell", a bare "no", or silence to both: "Alan may
+  have fallen and needs help!" three times plus `notify_url`.
+
+Parameters: `notify_url` ('' = log only; otherwise a JSON POST of
+`{"title", "message"}`, e.g. an ntfy or home-automation webhook) and
+`wave_action` (`come` or `answer`).
 
 ## Web and lloyd
 

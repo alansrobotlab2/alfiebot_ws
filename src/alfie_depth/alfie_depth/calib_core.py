@@ -13,6 +13,9 @@ COLS, ROWS = 8, 5               # inner corners
 NOMINAL_MM = 27.0
 SQUARES_X, SQUARES_Y = COLS + 1, ROWS + 1
 UPSCALE = 2                     # corners are ~7-15 px apart at 352x256
+# Pixel limits below are in 352-wide pixels (the wide stream); px_scale()
+# converts them for a calibration at another width (800 for the full eyes).
+REF_WIDTH = 352
 
 # A result is installed only if it meets all of these.
 LIMITS = {'views': 20, 'rms_px': 0.5, 'epipolar_px': 0.4, 'scale_pct': 1.5, 'edge_pct': 6.0,
@@ -32,15 +35,34 @@ def object_points(pitch_x, pitch_y):
     return grid
 
 
+def stream_name(size):
+    """'wide' for the 352-wide GR00T stream, 'full' for the full-resolution eyes."""
+    return 'full' if size[0] > 1.5 * REF_WIDTH else 'wide'
+
+
+def yaml_name(side, size):
+    """left.yaml / right.yaml for the wide stream, left_full.yaml / right_full.yaml for full."""
+    stream = stream_name(size)
+    return f'{side}.yaml' if stream == 'wide' else f'{side}_{stream}.yaml'
+
+
+def px_scale(size):
+    """Image width relative to REF_WIDTH: multiplies every pixel limit."""
+    return size[0] / REF_WIDTH
+
+
 def detect(gray):
     """Inner corners as (ROWS*COLS, 2) float32 pixel coordinates, or None."""
-    big = cv2.resize(gray, None, fx=UPSCALE, fy=UPSCALE, interpolation=cv2.INTER_CUBIC)
+    # Small images are upscaled so the corners are far enough apart; the full
+    # 800-wide eyes are already big enough.
+    up = UPSCALE if gray.shape[1] < 2 * REF_WIDTH else 1
+    big = gray if up == 1 else cv2.resize(gray, None, fx=up, fy=up, interpolation=cv2.INTER_CUBIC)
     ok, pts = cv2.findChessboardCornersSB(
         big, (COLS, ROWS), flags=cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_ACCURACY)
     if not ok:
         return None
     # cv2.resize aligns pixel edges, so centres map as x = (X + 0.5) / s - 0.5
-    return ((pts.reshape(-1, 2) + 0.5) / UPSCALE - 0.5).astype(np.float32)
+    return ((pts.reshape(-1, 2) + 0.5) / up - 0.5).astype(np.float32)
 
 
 def match_order(left, right):
@@ -152,10 +174,12 @@ def problems(cal):
     out = []
     if cal['views'] < LIMITS['views']:
         out.append(f"only {cal['views']} usable views (need {LIMITS['views']})")
-    if not cal['rms'] < LIMITS['rms_px']:
-        out.append(f"stereo RMS {cal['rms']:.2f} px (limit {LIMITS['rms_px']})")
-    if not cal['epipolar'] < LIMITS['epipolar_px']:
-        out.append(f"row misalignment {cal['epipolar']:.2f} px (limit {LIMITS['epipolar_px']})")
+    s = px_scale(cal['size'])
+    if not cal['rms'] < LIMITS['rms_px'] * s:
+        out.append(f"stereo RMS {cal['rms']:.2f} px (limit {LIMITS['rms_px'] * s:.2f})")
+    if not cal['epipolar'] < LIMITS['epipolar_px'] * s:
+        out.append(f"row misalignment {cal['epipolar']:.2f} px "
+                   f"(limit {LIMITS['epipolar_px'] * s:.2f})")
     if not abs(cal['scale']) < LIMITS['scale_pct']:
         out.append(f"scale error {cal['scale']:+.1f}% (limit {LIMITS['scale_pct']}%)")
     if not cal['edge'] < LIMITS['edge_pct']:
@@ -209,12 +233,34 @@ def to_yaml(cal, side):
                 'data': [float(x) for x in np.asarray(m).reshape(-1)]}
     d = cal[f'd{i}']
     return {'image_width': int(cal['size'][0]), 'image_height': int(cal['size'][1]),
-            'camera_name': f'{side}_wide',
+            'camera_name': f'{side}_{stream_name(cal["size"])}',
             'camera_matrix': mat(cal[f'k{i}'], 3, 3),
             'distortion_model': cal['model'],
             'distortion_coefficients': mat(d, 1, len(d)),
             'rectification_matrix': mat(cal[f'r{i}'], 3, 3),
             'projection_matrix': mat(cal[f'p{i}'], 3, 4)}
+
+
+def scale_yaml(d, width, height):
+    """A calibration YAML dict rescaled to width x height.
+
+    Only valid when both images are the same crop of the sensor scaled
+    differently (the wide stream is the full eye's crop shrunk to 352x256).
+    Pixel centres map as x' = (x + 0.5) / s - 0.5; distortion and
+    rectification are in normalised coordinates and do not change.
+    """
+    sx, sy = width / d['image_width'], height / d['image_height']
+    k = list(d['camera_matrix']['data'])
+    k[0], k[2] = k[0] * sx, (k[2] + 0.5) * sx - 0.5
+    k[4], k[5] = k[4] * sy, (k[5] + 0.5) * sy - 0.5
+    p = list(d['projection_matrix']['data'])
+    p[0], p[2], p[3] = p[0] * sx, (p[2] + 0.5) * sx - 0.5, p[3] * sx
+    p[5], p[6] = p[5] * sy, (p[6] + 0.5) * sy - 0.5
+    out = dict(d, image_width=int(width), image_height=int(height))
+    out['camera_name'] = d['camera_name'].replace('_wide', '_full')
+    out['camera_matrix'] = dict(d['camera_matrix'], data=k)
+    out['projection_matrix'] = dict(d['projection_matrix'], data=p)
+    return out
 
 
 class Coverage:
@@ -224,12 +270,27 @@ class Coverage:
     GX, GY = 5, 4
     CELL_MIN = 4
     TILT_DEG, TILT_MIN = 18.0, 3
-    NEAR_M, FAR_M, DIST_MIN = 0.35, 0.55, 3
+    # Distances are from the eyes to the middle of the board, in metres.
+    # Closer than NEAR_M is a close-up, farther than FAR_M a far view, DIST_MIN
+    # of each are wanted. In between is where the board is held for the rest:
+    # at WORK_M a 27 mm square is 20 px in the full eyes (9 px in the wide
+    # stream), at FAR_M 13 px, at MAX_M 9 px. The session of 2026-12-06 was
+    # held at 0.85-1.5 m because nothing asked for less: squares of 5-8 px, a
+    # board 50-80 px wide in an 800 px image.
+    NEAR_M, FAR_M, DIST_MIN = 0.30, 0.60, 3
+    WORK_M = 0.40                   # asked for in the cell and tilt phases
+    NEAR_ASK_M, FAR_ASK_M = 0.25, 0.75
+    MAX_M = 0.90                    # farther is never taken
+    # The eyes' horizontal field of view, for guidance only (the solve does not
+    # use it): fx 293 px at 800 wide, 131.5 px at 352 (calibrations of
+    # 2026-12-05/06). With the 104 degrees guessed before them, and measured to
+    # the board's first corner, distances read 7% long on average, 24% close up.
+    HFOV_DEG = 107.0
 
     def __init__(self, size, pitch_x, pitch_y, min_views=35):
         self.size, self.min_views = size, min_views
         self.obj = object_points(pitch_x, pitch_y)
-        f = size[0] / 2 / np.tan(np.radians(52.0))      # nominal, only for guidance
+        f = size[0] / 2 / np.tan(np.radians(self.HFOV_DEG / 2))
         self.k = np.array([[f, 0, size[0] / 2], [0, f, size[1] / 2], [0, 0, 1]])
         self.cells = np.zeros((2, self.GY, self.GX), int)
         self.tilt = {'left': 0, 'right': 0, 'up': 0, 'down': 0}
@@ -237,10 +298,30 @@ class Coverage:
         self.views = []             # (centre px, distance, normal)
 
     def pose(self, pts):
+        """(centre px, distance from the eye to the middle of the board in m,
+        the board's normal towards the camera)."""
         ok, rv, tv = cv2.solvePnP(self.obj, pts.astype(np.float64), self.k, None)
-        n = cv2.Rodrigues(rv)[0][:, 2]
+        rot = cv2.Rodrigues(rv)[0]
+        n = rot[:, 2]
         n = n if n[2] < 0 else -n    # facing the camera
-        return pts.mean(0), float(np.linalg.norm(tv)), n
+        middle = rot @ self.obj.mean(axis=0) + tv.ravel()
+        return pts.mean(0), float(np.linalg.norm(middle)), n
+
+    def band(self):
+        """(distance asked for, farthest taken) in the current phase. Far
+        views are taken only once they are asked for or anything goes; until
+        then the board stays within FAR_M, where its squares are big enough
+        to place the corners well."""
+        kind = (self.goal() or ('any', None))[0]
+        ask = {'near': self.NEAR_ASK_M, 'far': self.FAR_ASK_M}.get(kind, self.WORK_M)
+        return ask, self.MAX_M if kind in ('far', 'any') else self.FAR_M
+
+    def too_far(self, pts):
+        """How much closer (m) the board has to come to be at the distance
+        asked for, if it is beyond the farthest taken now; else None."""
+        ask, farthest = self.band()
+        dist = self.pose(pts)[1]
+        return dist - ask if dist > farthest else None
 
     def similar(self, pts):
         """(view index, centre shift px, distance change, angle deg) of the first
@@ -249,7 +330,7 @@ class Coverage:
         for i, (c0, d0, n0) in enumerate(self.views):
             angle = np.degrees(np.arccos(np.clip(np.dot(n, n0), -1, 1)))
             shift, change = float(np.linalg.norm(c - c0)), dist / d0 - 1
-            if shift < 25 and abs(change) < 0.15 and angle < 10:
+            if shift < 25 * px_scale(self.size) and abs(change) < 0.15 and angle < 10:
                 return i, shift, float(change), float(angle)
         return None
 
@@ -279,8 +360,10 @@ class Coverage:
         self.near += dist < self.NEAR_M
         self.far += dist > self.FAR_M
 
-    def next_request(self):
-        """A spoken instruction for what is missing, or None when done."""
+    def goal(self):
+        """What is still missing, first things first, or None when done:
+        ('cell', (x, y)), ('tilt', side), ('near', None), ('far', None) or
+        ('any', None). calib_guide puts it into words."""
         cells = self.cells.min(axis=0)
         if (cells < self.CELL_MIN).any():
             # corners of the image last: they need the board close
@@ -288,19 +371,40 @@ class Coverage:
                             for x in range(self.GX) if cells[y, x] < self.CELL_MIN),
                            key=lambda c: (abs(c[1] - 2) + abs(c[2] - 1.5), c[0]))
             _, x, y = order[0]
-            col = ('far left', 'left', 'middle', 'right', 'far right')[x]
-            row = ('top', 'upper middle', 'lower middle', 'bottom')[y]
-            return f'Board to the {row}, {col}, of my view.'
+            return 'cell', (x, y)
         for side, count in self.tilt.items():
             if count < self.TILT_MIN:
-                return f'Tilt the board to face {side}.'
+                return 'tilt', side
         if self.near < self.DIST_MIN:
-            return 'Bring the board closer.'
+            return 'near', None
         if self.far < self.DIST_MIN:
-            return 'Move the board farther away.'
+            return 'far', None
         if len(self.views) < self.min_views:
-            return 'Keep going, any new position.'
+            return 'any', None
         return None
+
+    def remaining(self, goal):
+        """How much of ``goal`` is still missing (corner points for a cell,
+        views for the rest)."""
+        kind, key = goal
+        if kind == 'cell':
+            return max(0, self.CELL_MIN - int(self.cells.min(axis=0)[key[1], key[0]]))
+        if kind == 'tilt':
+            return max(0, self.TILT_MIN - int(self.tilt[key]))
+        if kind in ('near', 'far'):
+            return max(0, self.DIST_MIN - int(getattr(self, kind)))
+        return max(0, self.min_views - len(self.views))
+
+    def cell_of(self, x, y):
+        """Pixel bounds (x0, y0, x1, y1) of a coverage cell."""
+        w, h = self.size[0] / self.GX, self.size[1] / self.GY
+        return x * w, y * h, (x + 1) * w, (y + 1) * h
+
+    def hits(self, left, right, x, y):
+        """Corners of this board inside a cell, in the eye that has fewer."""
+        x0, y0, x1, y1 = self.cell_of(x, y)
+        return min(int(((p[:, 0] >= x0) & (p[:, 0] < x1) & (p[:, 1] >= y0) & (p[:, 1] < y1)).sum())
+                   for p in (left, right))
 
     def summary(self):
         done = int((self.cells.min(axis=0) >= self.CELL_MIN).sum())
