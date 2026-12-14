@@ -31,16 +31,27 @@ where Alfie has not looked.
     the map by more than a step (a relocalization after he was carried, or a
     wrong match), one line says how far and where to, so the journal has the
     time it happened.
+  * Where he stood — the base's map pose is kept in
+    ``~/alfie_maps/<map>.pose.json`` (each 2 cm or 1 deg). In localization
+    mode (``restore_pose``) a restarted nav starts him there. RTAB-Map keeps
+    a pose of its own, but of view_footprint, which turns with the head: it
+    puts that frame back where it was, so a head turned differently from when
+    nav stopped turned the whole map by the difference (60 deg on 2026-12-14,
+    the idle head had looked away). The guard gives RTAB-Map the saved base
+    pose through ``initialpose``, as a view pose for the head as it is now,
+    and gives it again if the head moved before RTAB-Map took it.
 """
 from collections import deque
+import json
 import math
+import os
 import threading
 import time
 
 from action_msgs.srv import CancelGoal
 import numpy as np
 import rclpy
-from geometry_msgs.msg import PointStamped, Twist
+from geometry_msgs.msg import PointStamped, PoseWithCovarianceStamped, Twist
 from nav2_msgs.msg import CostmapFilterInfo
 from nav_msgs.msg import OccupancyGrid
 from rclpy.duration import Duration
@@ -62,6 +73,37 @@ YIELD_S = 1.0       # as nav_head: a head_yield lends the head this long
 
 
 MAP_SHIFT_M, MAP_SHIFT_RAD = 0.3, 0.2    # a relocalization, not a loop closure's nudge
+POSE_SAVE_M, POSE_SAVE_RAD = 0.02, math.radians(1.0)    # write the pose file this often
+POSE_OK_M, POSE_OK_RAD = 0.05, math.radians(3.0)        # restored: this close to the file
+RESTORE_EVERY_S, RESTORE_TRIES = 3.0, 5                 # RTAB-Map takes it at its next update (1 Hz)
+
+
+def pose_path(map_name, map_dir='~/alfie_maps'):
+    return os.path.join(os.path.expanduser(map_dir), f'{map_name}.pose.json')
+
+
+def load_pose(path):
+    """(x, y, yaw) of the base on the map from ``path``, or None."""
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return float(d['x']), float(d['y']), float(d['yaw'])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def save_pose(path, pose):
+    x, y, yaw = pose
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump({'x': round(x, 4), 'y': round(y, 4), 'yaw': round(yaw, 5),
+                   'time': time.strftime('%Y-%m-%d %H:%M:%S')}, f)
+    os.replace(tmp, path)
+
+
+def pose_diff(a, b):
+    """Distance (m) and absolute turn (rad) between two (x, y, yaw)."""
+    return math.hypot(b[0] - a[0], b[1] - a[1]), abs(math.remainder(b[2] - a[2], 2 * math.pi))
 
 
 def _pose2d(tf):
@@ -87,6 +129,10 @@ def map_shift(old, new, odom_pose):
     return math.hypot(b[0] - a[0], b[1] - a[1]), abs(math.remainder(b[2] - a[2], 2 * math.pi))
 
 
+def _where(pose):
+    return f'({pose[0]:.2f}, {pose[1]:.2f}, {math.degrees(pose[2]):.0f} deg)'
+
+
 def _tf_matrix(tf):
     t, q = tf.transform.translation, tf.transform.rotation
     return dr.quat_matrix((q.x, q.y, q.z, q.w)), np.array([t.x, t.y, t.z])
@@ -108,6 +154,8 @@ class Guard(Node):
         self.look_on = bool(p('look_enabled', True).value)
         self.look_stride = int(p('look_stride', 2).value)
         self.quiet_rtabmap = bool(p('quiet_rtabmap', True).value)
+        self.view = p('view_frame', 'view_footprint').value
+        self.restore = bool(p('restore_pose', False).value)
 
         # nav_helpers passes one TF buffer for all three nodes: in Python each
         # listener costs ~10 % of a core deserializing /alfie/tf.
@@ -174,6 +222,13 @@ class Guard(Node):
         self.create_subscription(Bool, '/alfie/estop_state', self._on_estop, latched)
         # --- localization log ---
         self.map_fix = None
+        # --- where he stood ---
+        self.pose_file = pose_path(self.map_name)
+        self.saved_pose = load_pose(self.pose_file)
+        self.restore_to = self.saved_pose if self.restore else None
+        self.restore_tries, self.restore_t = 0, 0.0
+        self.pose_warned = False
+        self.initial_pub = self.create_publisher(PoseWithCovarianceStamped, 'initialpose', 1)
         self.create_timer(1.0, self._check_map_fix)
         # --- RTAB-Map's own log ---
         # RTAB-Map writes its own warnings (ULogger) straight to the console,
@@ -305,16 +360,67 @@ class Guard(Node):
         except TransformException:
             return
         old, self.map_fix = self.map_fix, fix
-        x, y, yaw = on_map(fix, odom_pose)
-        where = f'({x:.2f}, {y:.2f}, {math.degrees(yaw):.0f} deg)'
+        pose = on_map(fix, odom_pose)
         if old is None:
-            self.get_logger().info(f'localization: on the map at {where}')
+            self.get_logger().info(f'localization: on the map at {_where(pose)}')
+        else:
+            dist, turn = map_shift(old, fix, odom_pose)
+            if dist > MAP_SHIFT_M or turn > MAP_SHIFT_RAD:
+                self.get_logger().warn(
+                    f'localization: RTAB-Map moved Alfie {dist:.2f} m, '
+                    f'{math.degrees(turn):.0f} deg on the map, to {_where(pose)}')
+        if self.restore_to is not None:
+            self._restore(pose)
+        else:
+            self._keep_pose(pose)
+
+    def _keep_pose(self, pose):
+        if self.saved_pose is not None:
+            dist, turn = pose_diff(self.saved_pose, pose)
+            if dist < POSE_SAVE_M and turn < POSE_SAVE_RAD:
+                return
+        try:
+            save_pose(self.pose_file, pose)
+            self.saved_pose = pose
+        except OSError as e:
+            if not self.pose_warned:
+                self.get_logger().warn(f'could not save the pose to {self.pose_file}: {e}')
+                self.pose_warned = True
+
+    def _restore(self, pose):
+        """Put the base back where the pose file has it (see the module doc)."""
+        dist, turn = pose_diff(pose, self.restore_to)
+        if dist < POSE_OK_M and turn < POSE_OK_RAD:
+            self.get_logger().info(
+                f'localization: back where he stood when nav stopped, {_where(pose)}')
+            self.restore_to, self.saved_pose = None, pose
             return
-        dist, turn = map_shift(old, fix, odom_pose)
-        if dist > MAP_SHIFT_M or turn > MAP_SHIFT_RAD:
+        now = time.monotonic()
+        if now - self.restore_t < RESTORE_EVERY_S:
+            return
+        if self.restore_tries >= RESTORE_TRIES:
             self.get_logger().warn(
-                f'localization: RTAB-Map moved Alfie {dist:.2f} m, {math.degrees(turn):.0f} deg '
-                f'on the map, to {where}')
+                f'localization: could not put him back at {_where(self.restore_to)} '
+                f'(RTAB-Map has him at {_where(pose)}); left to RTAB-Map')
+            self.restore_to = None
+            return
+        try:
+            head = _pose2d(self.buffer.lookup_transform(self.base, self.view, Time()))
+        except TransformException:
+            return
+        vx, vy, va = on_map(self.restore_to, head)
+        msg = PoseWithCovarianceStamped()
+        msg.header.frame_id = 'map'
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.pose.pose.position.x, msg.pose.pose.position.y = vx, vy
+        msg.pose.pose.orientation.z = math.sin(va / 2)
+        msg.pose.pose.orientation.w = math.cos(va / 2)
+        self.initial_pub.publish(msg)
+        self.restore_tries += 1
+        self.restore_t = now
+        self.get_logger().info(
+            f'localization: starting him where he stood when nav stopped, '
+            f'{_where(self.restore_to)}, not at {_where(pose)} (try {self.restore_tries})')
 
     def _quiet_rtabmap(self):
         ready = self.rtab_log.service_is_ready()

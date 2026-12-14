@@ -118,3 +118,37 @@ def test_map_shift_is_measured_where_the_robot_stands():
     near, _ = map_shift((0, 0, 0), (0, 0, 0.1), (0.5, 0.0, 0.0))
     far, turn = map_shift((0, 0, 0), (0, 0, 0.1), (6.0, 0.0, 0.0))
     assert near < 0.1 < far and abs(turn - 0.1) < 1e-9
+
+
+def _inverse(p):
+    x, y, a = p
+    c, s = math.cos(a), math.sin(a)
+    return -(c * x + s * y), s * x - c * y, -a
+
+
+def test_restore_gives_rtabmap_a_view_pose_that_puts_the_base_back():
+    from alfie_nav.guard_node import on_map, pose_diff
+    saved_base = (0.63, 0.22, math.radians(-107))     # map, when nav stopped
+    head = (0.05, -0.02, math.radians(-57))           # base -> view now: head turned away
+    odom_base = (0.0, 0.0, math.radians(-3))          # fresh odometry after the restart
+    odom_view = on_map(odom_base, head)
+    # RTAB-Map: correction = (the pose it is given, of its view frame) * odom_view^-1
+    view_map = on_map(saved_base, head)
+    fix = on_map(view_map, _inverse(odom_view))
+    dist, turn = pose_diff(on_map(fix, odom_base), saved_base)
+    assert dist < 1e-9 and turn < 1e-9
+    # what it did on its own: the view put back where it was with the head ahead,
+    # so the base turned by the head's angle
+    fix = on_map(on_map(saved_base, (0.05, 0.0, 0.0)), _inverse(odom_view))
+    _, turn = pose_diff(on_map(fix, odom_base), saved_base)
+    assert abs(math.degrees(turn) - 57) < 1
+
+
+def test_pose_file_round_trip(tmp_path):
+    from alfie_nav.guard_node import load_pose, save_pose
+    path = str(tmp_path / 'home.pose.json')
+    assert load_pose(path) is None
+    save_pose(path, (0.63, 0.22, -1.87))
+    assert load_pose(path) == (0.63, 0.22, -1.87)
+    (tmp_path / 'bad.pose.json').write_text('{"x": 1')
+    assert load_pose(str(tmp_path / 'bad.pose.json')) is None

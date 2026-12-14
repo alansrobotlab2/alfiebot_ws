@@ -183,7 +183,12 @@ him where he was picked up until RTAB-Map recognizes the new place.
   A jump with nobody having carried him is a wrong match, or odometry that
   slipped.
 - `alfie restart nav` leaves him without a map position for about 35 s while
-  RTAB-Map loads; it then starts from the last position it had.
+  RTAB-Map loads. The guard then puts him back where he stood when nav stopped
+  (`~/alfie_maps/<map>.pose.json`, localization mode only): the pose RTAB-Map
+  keeps itself is of `view_footprint`, so with the head turned another way than
+  at shutdown it turned the whole map by the difference (60 deg, 2026-12-14).
+  The log says `localization: back where he stood when nav stopped`. Carried
+  while nav was down, he still needs a look-around.
 
 ## Visualizing (Foxglove)
 

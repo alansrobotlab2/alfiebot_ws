@@ -412,7 +412,10 @@ def nav2_nodes(context):
         # the frame RTAB-Map tracks (view_frame). One shared TF buffer.
         Node(package='alfie_nav', executable='nav_helpers', namespace=NS,
              output='screen', emulate_tty=True, respawn=True, respawn_delay=1.0,
-             parameters=[{'map': LaunchConfiguration('map').perform(context)}],
+             parameters=[{'map': LaunchConfiguration('map').perform(context),
+                          # start where he stood (guard); mapping has no fixed map to set it in
+                          'restore_pose': LaunchConfiguration('mode').perform(context)
+                          == 'localization'}],
              remappings=TF_REMAPS),
     ]
 
