@@ -2,7 +2,7 @@ import math
 
 import numpy as np
 
-from alfie_depth.depth_filter_node import (body_mask, dark_mask, edge_mask, quat_matrix,
+from alfie_depth.depth_filter_node import (body_mask, dark_mask, edge_mask, floor_band, quat_matrix,
                                            rotation_angle, voxel_points)
 
 
@@ -153,3 +153,30 @@ def test_voxel_points_of_an_empty_depth():
                                np.zeros((288, 480, 3), np.uint8),
                                (174.0, 143.5, 240.0, 144.0), 0.05, 0.1, 3.0)
     assert xyz.shape == (0, 3) and colour.shape == (0, 3)
+
+
+def test_floor_band_puts_low_points_on_the_floor():
+    # Camera 1.0 m up looking level along body +x (optical z = body x,
+    # optical x = body -y, optical y = body -z). Pixel row v looks down at
+    # atan((v - cy) / fy); the floor along row v is at depth 1.0 * fy / (v - cy).
+    rot = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
+    trans = (0.0, 0.0, 1.0)
+    k = (100.0, 100.0, 50.0, 50.0)
+    z = np.zeros((101, 101), np.float32)
+    v = 90                                          # 0.4 rad down
+    floor = 100.0 / (v - 50)                        # 2.5 m to the floor
+    z[v, 50] = floor * 0.95                         # floor seen 5 % short: ~12 cm up at 2.4 m
+    z[v, 51] = floor * 0.80                         # 50 cm up: a real thing, kept
+    z[v, 52] = floor * 1.05                         # below the floor: kept (drop-offs)
+    z[30, 50] = 3.0                                 # above the horizon: kept
+    out, n = floor_band(z, k, rot, trans, 0.04, 0.065)
+    assert n == 1
+    assert abs(out[v, 50] - floor) < 1e-4
+    assert out[v, 51] == z[v, 51] and out[v, 52] == z[v, 52] and out[30, 50] == 3.0
+    assert (out == 0).sum() == (z == 0).sum()
+    # The band widens with range: 12 cm up is kept at 1 m.
+    z2 = np.zeros((201, 101), np.float32)
+    v2 = 150                                        # 1.0 m to the floor
+    z2[v2, 50] = 0.88                               # ~12 cm up at 0.88 m: above 0.04 + 0.057
+    out2, n2 = floor_band(z2, k, rot, trans, 0.04, 0.065)
+    assert n2 == 0 and out2[v2, 50] == np.float32(0.88)

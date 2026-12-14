@@ -2,7 +2,7 @@
 r"""
 Depth clean-up between DisparityToDepth and everything that reads the depth.
 
-    depth_raw --dark filter, edge filter, self filter--> depth    (guard, senses, RTAB-Map)
+    depth_raw --dark, edge, self filter, floor band--> depth    (guard, senses, RTAB-Map)
                                            |      \--motion gate--> depth_mapped   (nvblox only)
                                            \--one point per cube--> points         (Foxglove)
 
@@ -41,6 +41,23 @@ be where he stands, so they are dropped. Mapped, one such cell put Alfie's own
 spot inside an obstacle in nvblox; Nav2 then refused every goal from there and
 every recovery said "Collision Ahead" (2026-12-11, come here / follow me). If
 TF has no answer for a frame it is not filtered.
+
+Floor band. Over open floor the depth does not lie flat: measured 2026-12-13
+(dark wood floor, dim room, head level and 23 deg down) the floor's median
+height rose with range, +3 cm at 0.6 m, +9 at 1.6 m, +13 at 2.1 m, +17 at
+3.4 m, with only 3-4 cm of scatter around that. That is a camera pitched ~3
+deg lower than TF says, or a stereo depth error growing with range (floor fits
+at several head angles gave 2-10 deg; too cluttered to tell which). Beyond
+~1.8 m the floor cleared nvblox's 0.10 m obstacle slice: lethal cells over
+free floor, which closed doorways to the planner and boxed MPPI in. So a
+point above the floor but lower than ``floor_band_m + floor_band_per_m *
+ground range`` (4 cm + 6.5 cm per m: 7 cm at 0.5 m, 14 at 1.5 m, 24 at 3 m)
+is put on the floor: its depth becomes the distance at which its ray meets
+the floor. nvblox then sees floor there and clears what it had marked above
+it, instead of only not marking it. What is lower than the band is seen once
+Alfie is near enough (a 15 cm box from 1.7 m). Points below the floor are
+left alone (the guard's drop-off check reads them). Needs the same TF as
+the self filter; without it the frame is not changed.
 
 Motion gate. While the head pans or the base turns, the frame is motion-blurred
 (stereo matching gets worse) and any error in the stamp puts it in the map at the
@@ -175,6 +192,32 @@ def body_mask(z, k, rot, trans, box):
     return inside
 
 
+def floor_band(z, k, rot, trans, band_m, band_per_m):
+    """Depth with the points just above the floor put on it, and how many
+    were. A valid pixel whose point (body frame, floor at z = 0) is above the
+    floor and lower than ``band_m + band_per_m * ground range`` gets the depth
+    at which its ray meets the floor; one whose ray does not go down is
+    dropped (0). ``k`` = (fx, fy, cx, cy); ``rot``/``trans`` take camera
+    (optical) coordinates into the body frame."""
+    h, w = z.shape
+    fx, fy, cx, cy = k
+    rx = (np.arange(w, dtype=np.float32) - cx) / fx
+    ry = (np.arange(h, dtype=np.float32) - cy) / fy
+    valid = np.isfinite(z) & (z > 0)
+    zz = np.where(valid, z, 0.0).astype(np.float32)
+    coef = [rot[a][0] * rx[None, :] + rot[a][1] * ry[:, None] + rot[a][2] for a in range(3)]
+    bx, by, bz = (zz * coef[a] + trans[a] for a in range(3))
+    band = valid & (bz > 0.0) & (bz < band_m + band_per_m * np.hypot(bx, by))
+    n = int(band.sum())
+    if not n:
+        return z, 0
+    down = coef[2] < -1e-6
+    snapped = np.where(down, -trans[2] / np.where(down, coef[2], -1.0), 0.0)
+    out = z.copy()
+    out[band] = snapped[band]
+    return out, n
+
+
 def quat_matrix(q):
     """Rotation matrix of a unit quaternion (x, y, z, w)."""
     x, y, z, w = q
@@ -205,6 +248,9 @@ class DepthFilterNode(Node):
         # (nav2.yaml footprint), with ~5 cm to spare; floor to above the
         # shoulders. Arms reaching forward stick out of it.
         self.declare_parameter('body_box', [-0.18, 0.18, -0.20, 0.20, 0.03, 1.3])
+        self.declare_parameter('floor_band', True)
+        self.declare_parameter('floor_band_m', 0.04)
+        self.declare_parameter('floor_band_per_m', 0.065)
         self.declare_parameter('motion_gate', True)
         self.declare_parameter('max_map_rate', 1.0)       # rad/s
         self.declare_parameter('gate_window_s', 0.1)
@@ -225,6 +271,8 @@ class DepthFilterNode(Node):
         self._self = gp('self_filter')
         self._body = gp('body_frame')
         self._box = [float(v) for v in gp('body_box')]
+        self._floor = gp('floor_band')
+        self._band = (float(gp('floor_band_m')), float(gp('floor_band_per_m')))
         self._k = None
         self._fb = None
         self._gate = gp('motion_gate')
@@ -267,14 +315,15 @@ class DepthFilterNode(Node):
 
         self._n = self._gated = self._no_tf = self._self_frames = self._self_px = 0
         self._no_pair = 0
-        self._removed = self._dark_removed = 0.0
+        self._removed = self._dark_removed = self._floored = 0.0
         self.create_timer(gp('stats_period_s'), self._stats)
         self.get_logger().info(
             f'depth_filter: dark filter {"on" if self._dark else "off"} (below '
             f'{self._dark_below:.0f}, match {self._dark_match}), '
             f'edges {"on" if self._edge else "off"} (rel {self._edge_rel}, '
             f'dilate {self._dilate}), self filter {"on" if self._self else "off"} '
-            f'({self._body} box {self._box}), map gate {"on" if self._gate else "off"} '
+            f'({self._body} box {self._box}), floor band '
+            f'{"on" if self._floor else "off"} ({self._band[0]} m + {self._band[1]} per m), map gate {"on" if self._gate else "off"} '
             f'(> {self._max_rate} rad/s), points {"on" if self._points else "off"}')
 
     def _on_info(self, msg):
@@ -292,8 +341,9 @@ class DepthFilterNode(Node):
         for old in sorted(eyes)[:-6]:
             del eyes[old]
 
-    def _self_mask(self, z, msg):
-        """Pixels that are Alfie himself, or None (no intrinsics or TF yet)."""
+    def _body_tf(self, msg):
+        """(rotation, translation) from the depth's optical frame into the
+        body frame at the frame's stamp, or None (no intrinsics or TF yet)."""
         if self._k is None:
             return None
         try:
@@ -302,8 +352,7 @@ class DepthFilterNode(Node):
         except TransformException:
             return None
         q, t = tf.transform.rotation, tf.transform.translation
-        return body_mask(z, self._k, quat_matrix((q.x, q.y, q.z, q.w)),
-                         (t.x, t.y, t.z), self._box)
+        return quat_matrix((q.x, q.y, q.z, q.w)), (t.x, t.y, t.z)
 
     def _rate(self, frame, stamp):
         """Camera rotation rate (rad/s) in the fixed frame, or None without TF."""
@@ -337,19 +386,25 @@ class DepthFilterNode(Node):
                 checked = True
             if self._edge:
                 bad |= edge_mask(z, self._edge_rel, self._dilate)
-            if self._self:
-                me = self._self_mask(z, msg)
-                if me is not None and me.any():
+            body = self._body_tf(msg) if (self._self or self._floor) else None
+            if self._self and body is not None:
+                me = body_mask(z, self._k, body[0], body[1], self._box)
+                if me.any():
                     self._self_frames += 1
                     self._self_px += int(me.sum())
                     bad |= me
+            snapped = 0
             if bad.any():
                 z = z.copy()
                 z[bad] = 0.0
+                self._removed += bad.mean()
+            if self._floor and body is not None:
+                z, snapped = floor_band(z, self._k, body[0], body[1], *self._band)
+                self._floored += snapped / z.size
+            if bad.any() or snapped:
                 out = Image(header=msg.header, height=msg.height, width=msg.width,
                             encoding=msg.encoding, is_bigendian=msg.is_bigendian,
                             step=msg.step, data=z.tobytes())
-                self._removed += bad.mean()
         self._pub.publish(out)
         if (self._pub_points is not None and z is not None and self._k is not None
                 and left is not None and left[1].shape[:2] == z.shape):
@@ -386,13 +441,14 @@ class DepthFilterNode(Node):
             return
         self.get_logger().info(
             f'{self._n} frames: filters removed {100 * self._removed / self._n:.1f}% '
-            f'of pixels (dark filter {100 * self._dark_removed / self._n:.1f}%); '
+            f'of pixels (dark filter {100 * self._dark_removed / self._n:.1f}%), '
+            f'put {100 * self._floored / self._n:.1f}% on the floor; '
             f'{self._self_frames} saw Alfie himself ({self._self_px} px removed); '
             f'{self._gated} held back from the map (turning), {self._no_pair} (no image '
             f'pair to check the dark parts), {self._no_tf} without TF')
         self._n = self._gated = self._no_tf = self._self_frames = self._self_px = 0
         self._no_pair = 0
-        self._removed = self._dark_removed = 0.0
+        self._removed = self._dark_removed = self._floored = 0.0
 
 
 def main(args=None):
