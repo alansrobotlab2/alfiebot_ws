@@ -153,3 +153,17 @@ def test_the_guard_never_logs_one_line_at_two_severities():
     for module in (guard_node, nav_head_node):
         source = inspect.getsource(module)
         assert 'warn if' not in source and 'info if' not in source, module.__name__
+
+
+def test_scale_twist_keeps_the_arc():
+    # Clear way: unchanged.
+    assert la.scale_twist(0.2, 0.0, 0.5, math.inf) == (0.2, 0.0, 0.5)
+    # Held (free 0): the turn stops with the translation, no spin on the spot.
+    assert la.scale_twist(0.2, 0.0, 0.5, 0.0) == (0.0, 0.0, 0.0)
+    # Slowed to half: same curvature.
+    vx, vy, wz = la.scale_twist(0.2, 0.0, 0.5, la.STOP_M + 0.1 * la.TIME_S)
+    assert math.isclose(vx, 0.1) and vy == 0.0 and math.isclose(wz, 0.25)
+    assert math.isclose(wz / vx, 0.5 / 0.2)
+    # Turning in place is never cut.
+    assert la.scale_twist(0.0, 0.0, 0.6, 0.0) == (0.0, 0.0, 0.6)
+    assert la.scale_twist(0.005, 0.0, -0.6, 0.0) == (0.005, 0.0, -0.6)

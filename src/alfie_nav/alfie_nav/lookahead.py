@@ -124,3 +124,22 @@ def check(frames, now, origin, travel, need_gaze=True):
 def allowed(speed, free):
     """The speed (m/s, >= 0) allowed with ``free`` m to the nearest obstacle."""
     return max(0.0, min(speed, (free - STOP_M) / TIME_S))
+
+
+def scale_twist(vx, vy, wz, free):
+    """The command (vx, vy, wz) slowed as ``free`` allows (see ``allowed``),
+    turn and translation by the same factor, so a held arc stays the same arc
+    and does not become a turn on the spot. Until 2026-12-13 only the
+    translation was cut, so an MPPI arc held for 'not looking' turned Alfie
+    in place at the arc's turn rate; on the first goal after the change he
+    turned ~90 deg away from the path (most likely this; the turn was not
+    recorded), and a camera turning with the base gives unsteady frames, which
+    keep the hold on. A command that only turns (speed < 0.01) is passed
+    unchanged."""
+    speed = math.hypot(vx, vy)
+    if speed < 0.01:
+        return vx, vy, wz
+    k = allowed(speed, free) / speed
+    if k >= 1.0:
+        return vx, vy, wz
+    return vx * k, vy * k, wz * k

@@ -336,25 +336,25 @@ class Guard(Node):
         self.frames.append(la.Frame(now, yaw, rate is not None and rate <= la.MAX_RATE,
                                     pitch >= la.DOWN_MIN, cells))
 
-    def _look_gate(self, vx, vy):
-        """(vx, vy) as far as the live depth clears them, and why they were
-        cut (None if they were not)."""
+    def _look_gate(self, vx, vy, wz):
+        """(vx, vy, wz) as far as the live depth clears the translation, and
+        why it was cut (None if it was not). See lookahead.scale_twist."""
         speed = math.hypot(vx, vy)
         if speed < 0.01:
-            return vx, vy, None
+            return vx, vy, wz, None
         try:
             tf = self.buffer.lookup_transform(self.odom, self.base, Time())
         except TransformException:
-            return 0.0, 0.0, 'no odometry'
+            return 0.0, 0.0, 0.0, 'no odometry'
         q, p = tf.transform.rotation, tf.transform.translation
         yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
         now = time.monotonic()
         free, why = la.check(self.frames, now, (p.x, p.y), yaw + math.atan2(vy, vx),
                              need_gaze=now >= self.yield_until)
-        scale = la.allowed(speed, free) / speed
-        if scale >= 1.0:
-            return vx, vy, None
-        return vx * scale, vy * scale, why or f'obstacle {free:.2f} m ahead'
+        out = la.scale_twist(vx, vy, wz, free)
+        if out == (vx, vy, wz):
+            return vx, vy, wz, None
+        return (*out, why or f'obstacle {free:.2f} m ahead')
 
     def _report(self, why):
         """Log when the look-ahead starts or stops holding the base back, and
@@ -409,7 +409,7 @@ class Guard(Node):
             else:
                 self.get_logger().info('drop-off: way clear again')
         if self.look_on and not blocked:
-            vx, vy, why = self._look_gate(vx, vy)
+            vx, vy, wz, why = self._look_gate(vx, vy, wz)
             if math.hypot(msg.linear.x, msg.linear.y) >= 0.01:
                 self._report(why)
         out = Twist()
