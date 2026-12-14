@@ -23,6 +23,10 @@ where Alfie has not looked.
     translation toward a drop seen in the last ``drop_memory_s`` within 0.8 m
     is zeroed, and so is one the look-ahead does not clear; turning in place
     always passes. If this node dies, Nav2 cannot drive: it fails safe.
+  * E-stop — when command_mux's e-stop latches (``/alfie/estop_state``: stop
+    button, joystick, a fault trip) every Nav2 goal is cancelled, and so is one
+    that starts driving while it is latched. The mux already drops the
+    velocities; this keeps Nav2 from driving on the moment the latch clears.
   * Localization log — when RTAB-Map's map -> odom correction moves Alfie on
     the map by more than a step (a relocalization after he was carried, or a
     wrong match), one line says how far and where to, so the journal has the
@@ -33,6 +37,7 @@ import math
 import threading
 import time
 
+from action_msgs.srv import CancelGoal
 import numpy as np
 import rclpy
 from geometry_msgs.msg import PointStamped, Twist
@@ -160,6 +165,12 @@ class Guard(Node):
         cmd_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.cmd_pub = self.create_publisher(Twist, '/alfie/cmd/base/nav', cmd_qos)
         self.create_subscription(Twist, 'cmd_vel_smoothed', self._on_cmd, 10)
+        # --- e-stop ---
+        self.estopped = False
+        self.cancel_t = 0.0
+        self.cancel_clis = [self.create_client(CancelGoal, f'{action}/_action/cancel_goal')
+                            for action in ('navigate_to_pose', 'navigate_through_poses')]
+        self.create_subscription(Bool, '/alfie/estop_state', self._on_estop, latched)
         # --- localization log ---
         self.map_fix = None
         self.create_timer(1.0, self._check_map_fix)
@@ -363,7 +374,29 @@ class Guard(Node):
 
     # --- velocity gate ------------------------------------------------------------------
 
+    def _on_estop(self, msg):
+        self.estopped = bool(msg.data)
+        if self.estopped:
+            self.cancel_t = 0.0
+            self._cancel_goals('e-stop engaged')
+
+    def _cancel_goals(self, why):
+        """End every Nav2 goal (at most once a second)."""
+        now = time.monotonic()
+        if now - self.cancel_t < 1.0:
+            return
+        self.cancel_t = now
+        for cli in self.cancel_clis:
+            if cli.service_is_ready():
+                cli.call_async(CancelGoal.Request())   # no id, no stamp: all goals
+        self.get_logger().warn(f'{why}: Nav2 goals cancelled')
+
     def _on_cmd(self, msg):
+        if self.estopped:
+            if msg.linear.x or msg.linear.y or msg.angular.z:
+                self._cancel_goals('a goal started driving while e-stopped')
+            self.cmd_pub.publish(Twist())
+            return
         vx, vy, wz, blocked = dr.gate(msg.linear.x, msg.linear.y, msg.angular.z,
                                       self._drops_in_base())
         if blocked != self.blocked:

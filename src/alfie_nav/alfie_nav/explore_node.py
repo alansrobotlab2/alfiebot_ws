@@ -47,7 +47,7 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.signals import SignalHandlerOptions
 from rclpy.time import Time
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from alfie_nav import keepout as ko
@@ -121,6 +121,9 @@ class Explore(Node):
         self.status_pub = self.create_publisher(String, 'explore/status', 10)
         self.goal_pub = self.create_publisher(PoseStamped, 'explore/goal', 10)
         self.nav = ActionClient(self, NavigateToPose, 'navigate_to_pose')
+        # command_mux's e-stop (stop button, joystick, a fault trip) ends the run:
+        # a cancelled goal alone would only send us on to the next one.
+        self.create_subscription(Bool, '/alfie/estop_state', self._on_estop, latched)
         self.create_timer(0.05, self._publish_head)
 
     # --- inputs -----------------------------------------------------------------
@@ -131,6 +134,14 @@ class Explore(Node):
 
     def _on_head(self, msg):
         self.head = (msg.servos[YAW].current_location, msg.servos[PITCH].current_location)
+
+    def _on_estop(self, msg):
+        if msg.data and not self.stop.is_set():
+            self.say('e-stop engaged: stopping')
+            handle = self.goal_handle
+            if handle is not None:
+                handle.cancel_goal_async()
+            self.stop.set()
 
     def _publish_head(self):
         if self.head_target is None:

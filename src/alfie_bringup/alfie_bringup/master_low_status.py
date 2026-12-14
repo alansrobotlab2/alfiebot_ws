@@ -257,6 +257,10 @@ class MasterLowStatusNode(Node):
             SpeechRequest, 'speechrequest',
             QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE))
         self.create_subscription(Bool, 'estop_state', self.estop_state_callback, qos_latched)
+        # The reSpeaker's mute button is the stop button (respeaker_control
+        # engages the e-stop on a press): named as the reason when it did.
+        self._stop_button = False
+        self.create_subscription(Bool, 'respeaker/stop_button', self._on_stop_button, qos_latched)
 
         # ---- Subscriptions --------------------------------------------------
         self.left_arm_sub = self.create_subscription(
@@ -313,12 +317,16 @@ class MasterLowStatusNode(Node):
         if first or not changed:
             return  # don't announce the latched state we start up into
         if engaged:
-            reason = self._estop_reason
+            reason = self._estop_reason or (
+                'Stop button pressed' if self._stop_button else None)
             self._say(f'E-stop engaged. {reason}.' if reason else 'E-stop engaged.')
         else:
             self._say('E-stop cleared.')
             self._tilt_tripped = False  # still tilted after a reset -> trip again
         self._estop_reason = None
+
+    def _on_stop_button(self, msg: Bool) -> None:
+        self._stop_button = bool(msg.data)
 
     def _say(self, text: str) -> None:
         msg = SpeechRequest()

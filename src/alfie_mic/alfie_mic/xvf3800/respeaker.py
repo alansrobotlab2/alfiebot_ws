@@ -43,7 +43,11 @@ PARAMETERS = {
     "AUDIO_MGR_REF_GAIN": (35, 1, 1, "rw", "float"),
     "AUDIO_MGR_SELECTED_AZIMUTHS": (35, 11, 2, "ro", "radians"),
 
-    # GPO_SERVICER_RESID (20) - LEDs + direction of arrival
+    # GPO_SERVICER_RESID (20) - output pins, LEDs + direction of arrival
+    # Pins X0D11, X0D30, X0D31, X0D33, X0D39. X0D30 is the mute line: high
+    # while the mute button has the mic cut (and its red LED lit).
+    "GPO_READ_VALUES": (20, 0, 5, "ro", "uint8"),
+    "GPO_WRITE_VALUE": (20, 1, 2, "wo", "uint8"),   # [pin number, level]
     "LED_EFFECT": (20, 12, 1, "rw", "uint8"),
     "LED_BRIGHTNESS": (20, 13, 1, "rw", "uint8"),
     "LED_GAMMIFY": (20, 14, 1, "rw", "uint8"),   # gamma correction on/off (smooths breath)
@@ -51,6 +55,10 @@ PARAMETERS = {
     "LED_COLOR": (20, 16, 1, "rw", "uint32"),
     "LED_DOA_COLOR": (20, 17, 2, "rw", "uint32"),  # (base_color, doa_color) for DOA mode
     "DOA_VALUE": (20, 18, 2, "ro", "uint16"),
+
+    # IO_CONFIG_SERVICER_RESID (36) - input pins X1D09 (the mute button, low
+    # while held), X1D13, X1D34
+    "GPI_READ_VALUES": (36, 0, 3, "ro", "uint8"),
 
     # PP_RESID (17) - post-processing: AGC / noise / echo suppression
     "PP_AGCONOFF": (17, 10, 1, "rw", "int32"),

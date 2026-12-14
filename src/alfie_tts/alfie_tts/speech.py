@@ -60,7 +60,7 @@ import sounddevice as sd
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 
@@ -96,6 +96,9 @@ MORE_FOLLOWS_TIMEOUT_S = 30.0
 MAX_PAUSE_S = 15.0
 # How often to check that the reSpeaker is still the default sink.
 SINK_CHECK_S = 2.0
+# After the stop button mutes us, requests are still taken for this long: the
+# "E-stop engaged" announcement the press itself causes gets said, then quiet.
+MUTE_GRACE_S = 2.0
 # PipeWire can fail to create the reSpeaker sink at all, leaving the card listed
 # but with no sink: at boot its open of the playback PCM races another process
 # probing the device ("playback open failed: Device or resource busy") and is
@@ -191,6 +194,15 @@ class AlfieTTS(Node):
                                  callback_group=control_group)
         self.create_subscription(Bool, 'tts/pause', self.pause_callback, reliable,
                                  callback_group=control_group)
+        # Alfie's stop button (the reSpeaker's mute button; respeaker_control,
+        # latched): while a press holds the stop, the speaker stays quiet too.
+        self._muted = False
+        self._mute_time = 0.0
+        self.create_subscription(
+            Bool, 'respeaker/stop_button', self.mute_callback,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL),
+            callback_group=control_group)
 
         threading.Thread(target=self._synth_loop, daemon=True).start()
         threading.Thread(target=self._play_loop, daemon=True).start()
@@ -362,6 +374,8 @@ class AlfieTTS(Node):
     # --- callbacks (never block) ---
 
     def speech_request_callback(self, msg):
+        if self._muted and time.monotonic() - self._mute_time > MUTE_GRACE_S:
+            return  # the stop button is pressed: nothing is said until it is released
         if msg.turn_id and msg.turn_id <= self._dropped_through:
             return  # a clause of a turn that was stopped
         self._max_turn_seen = max(self._max_turn_seen, msg.turn_id)
@@ -389,6 +403,16 @@ class AlfieTTS(Node):
         # ALSA plugin (no audio, `speaking` stuck high). The play thread sees the
         # new generation within one LEVEL_WINDOW_SAMPLES write (~24 ms) and
         # aborts the stream itself.
+
+    def mute_callback(self, msg):
+        muted = bool(msg.data)
+        if muted == self._muted:
+            return
+        self._muted = muted
+        if muted:
+            self._mute_time = time.monotonic()
+            self.stop_callback(msg)     # cut what is playing or queued
+        self.get_logger().info("Muted by the stop button." if muted else "Unmuted.")
 
     def pause_callback(self, msg):
         if bool(msg.data) != self._paused:
