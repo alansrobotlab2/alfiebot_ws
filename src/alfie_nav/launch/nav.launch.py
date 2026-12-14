@@ -153,9 +153,12 @@ def build(context):
              remappings=TF_REMAPS)]
     return nav2_nodes(context) + view + [
         LogInfo(msg=f'rtabmap: {what} {db}' + (f' ({grid})' if grid else '')),
+        # ROS log at WARN: at INFO it logs a statistics line every update
+        # (1 Hz), ~90 % of the nav service's log. Its own (ULogger) warnings,
+        # such as rejected loop closures, still print.
         Node(package='rtabmap_slam', executable='rtabmap', name='rtabmap', namespace=NS,
              output='screen', emulate_tty=True, respawn=True, respawn_delay=3.0,
-             parameters=params, arguments=args,
+             parameters=params, arguments=args, ros_arguments=['--log-level', 'warn'],
              remappings=TF_REMAPS + [
                  ('rgb/image', f'{DEPTH}/left/image_resize'),
                  ('depth/image', f'{DEPTH}/depth'),

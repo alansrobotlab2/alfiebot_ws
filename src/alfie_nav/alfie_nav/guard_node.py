@@ -51,7 +51,7 @@ from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image, PointCloud2
 from sensor_msgs_py import point_cloud2
 from std_msgs.msg import Bool, Header, String
-from std_srvs.srv import Trigger
+from std_srvs.srv import Empty, Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from alfie_nav import drops as dr
@@ -107,6 +107,7 @@ class Guard(Node):
         rate = float(p('drop_rate_hz', 10.0).value)
         self.look_on = bool(p('look_enabled', True).value)
         self.look_stride = int(p('look_stride', 2).value)
+        self.quiet_rtabmap = bool(p('quiet_rtabmap', True).value)
 
         # nav_helpers passes one TF buffer for all three nodes: in Python each
         # listener costs ~10 % of a core deserializing /alfie/tf.
@@ -174,6 +175,16 @@ class Guard(Node):
         # --- localization log ---
         self.map_fix = None
         self.create_timer(1.0, self._check_map_fix)
+        # --- RTAB-Map's own log ---
+        # RTAB-Map writes its own warnings (ULogger) straight to the console,
+        # past the ROS log level: while localizing it rejects a loop closure
+        # almost every update, one line a second. Its log_error service
+        # raises that logger to errors; asked again whenever RTAB-Map
+        # (re)appears, since a respawned one starts at warnings.
+        self.rtab_quieted = False
+        if self.quiet_rtabmap:
+            self.rtab_log = self.create_client(Empty, 'rtabmap/log_error')
+            self.create_timer(5.0, self._quiet_rtabmap)
 
         self.get_logger().info(
             f'guard: {len(self.zones.zones())} no-go zone(s) on map {self.map_name!r}; '
@@ -304,6 +315,13 @@ class Guard(Node):
             self.get_logger().warn(
                 f'localization: RTAB-Map moved Alfie {dist:.2f} m, {math.degrees(turn):.0f} deg '
                 f'on the map, to {where}')
+
+    def _quiet_rtabmap(self):
+        ready = self.rtab_log.service_is_ready()
+        if ready and not self.rtab_quieted:
+            self.rtab_log.call_async(Empty.Request())
+            self.get_logger().info("RTAB-Map's own log set to errors only")
+        self.rtab_quieted = ready
 
     # --- look before driving ------------------------------------------------------------
 
