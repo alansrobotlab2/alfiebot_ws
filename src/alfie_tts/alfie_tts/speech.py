@@ -44,8 +44,12 @@ Control:
 Out:
   `speaking` (Speaking), `tts/level` (RMS per ~24 ms window for the LED pulse),
   `tts/spoken` (String) each clause once its audio has been written out, so the
-  agent can tell the next turn what the listener actually heard.
+  agent can tell the next turn what the listener actually heard;
+  `tts/clause_start` (String, JSON {"text"}) as each clause starts playing,
+  for the gesture node to time reply gestures by.
 """
+import collections
+import json
 import os
 import queue
 import re
@@ -86,6 +90,20 @@ OUTPUT_DEVICE_PREFERENCE = ('pipewire', 'pulse')
 LEVEL_WINDOW_SAMPLES = 512
 # Silence written per loop while waiting for the next clause or while paused.
 IDLE_WRITE_S = 0.02
+# While waiting for audio, silence is written only once the stream holds less
+# than this much still to play. Writing it any earlier puts the silence behind
+# speech already buffered: every chunk that came a little late cut a gap into
+# the middle of a word, which made the first seconds of each reply stutter,
+# before the synth had a lead over playback.
+IDLE_MARGIN_S = 0.04
+# A clause starts playing only once this much of it is queued (counting what the
+# stream still holds of the clause before), or all of it is: the first chunk is
+# short (3 codec frames, ~85 ms once sox's tempo has kept its lookahead) and the
+# next comes ~0.25 s later at Libra's ~2x real time on the shared GPU, so
+# starting at once played a syllable and then a gap. Costs ~0.15 s of latency.
+PREBUFFER_S = 0.3
+# ...but a synth slower than that never holds a clause back longer than this.
+PREBUFFER_MAX_WAIT_S = 1.0
 # Appended to the end of every reply (not every clause) so the last syllable is
 # never the audio sitting in a buffer that gets cut (lloyd's tail_silence_ms).
 TAIL_SILENCE_S = 0.25
@@ -143,7 +161,12 @@ class AlfieTTS(Node):
         self._pause_time = 0.0
         self._requests = queue.Queue()
         self._audio = queue.Queue()
+        # audio items the prebuffer took ahead (play thread only; a stop's new
+        # generation makes them stale like anything else queued)
+        self._pending = collections.deque()
         self._volume = None
+        self._play_end = 0.0        # when the audio written so far ends (monotonic)
+        self._gaps, self._gap_s = 0, 0.0
 
         # Resolve and select the reSpeaker sink as the default PulseAudio sink.
         # (PulseAudio resamples our 24 kHz synthesis to the reSpeaker's 16 kHz.)
@@ -175,6 +198,9 @@ class AlfieTTS(Node):
         # Live speech amplitude (RMS 0..1) for the speaking-state LED pulse.
         self.level_pub = self.create_publisher(Float32, 'tts/level', best_effort)
         self.spoken_pub = self.create_publisher(String, 'tts/spoken', reliable)
+        # The moment each clause's audio starts (JSON {"text": heard}): the
+        # gesture node times the agent's <g:...> reply gestures by it.
+        self.clause_start_pub = self.create_publisher(String, 'tts/clause_start', reliable)
 
         self._load_libra()
 
@@ -519,9 +545,67 @@ class AlfieTTS(Node):
             samplerate=self.out_rate, channels=1, dtype='int16',
             latency=self.latency, device=self.output_device)
         stream.start()
+        self._play_end = time.monotonic()
+        self._gaps, self._gap_s = 0, 0.0
         return stream
 
+    def _write(self, stream, data):
+        """stream.write, keeping track of when what has been written ends."""
+        t = time.monotonic()
+        stream.write(data)
+        self._play_end = max(self._play_end, t) + len(data) / 2 / self.out_rate
+
+    def _ahead(self):
+        """Seconds of written audio not yet played (an estimate)."""
+        return self._play_end - time.monotonic()
+
+    def _write_idle(self, stream, idle, gap):
+        """Write silence if the stream is about to run dry; `gap` = in the
+        middle of a clause, so the silence is a stutter (counted)."""
+        if self._ahead() > IDLE_MARGIN_S:
+            return
+        if gap:
+            self._gaps += 1
+            self._gap_s += IDLE_WRITE_S
+        self._write(stream, idle)
+
+    def _next_audio(self, timeout):
+        if self._pending:
+            return self._pending.popleft()
+        return self._audio.get(timeout=timeout)
+
+    def _prebuffer(self, stream, item, idle):
+        """Hold a clause's first chunk until PREBUFFER_S of the clause is queued
+        (counting what the stream still has to play) or the clause has ended,
+        keeping the stream fed with silence meanwhile."""
+        gen = item[0]
+        have = len(item[2]) / self.out_rate
+        for p in self._pending:
+            if p[2] is None or p[5]:
+                return
+            have += len(p[2]) / self.out_rate
+        deadline = time.monotonic() + PREBUFFER_MAX_WAIT_S
+        while (have + max(self._ahead(), 0.0) < PREBUFFER_S
+               and time.monotonic() < deadline and gen == self._gen):
+            try:
+                nxt = self._audio.get(timeout=0.01)
+            except queue.Empty:
+                try:
+                    self._write_idle(stream, idle, False)
+                except Exception:
+                    return   # the stream failed; the clause's own write reports it
+                continue
+            self._pending.append(nxt)
+            if nxt[2] is None or nxt[5]:
+                return   # the clause (or the reply) is complete
+            have += len(nxt[2]) / self.out_rate
+
     def _close_stream(self, stream, drain):
+        if self._gaps:
+            self.get_logger().warn(
+                f"Synthesis fell behind playback: {self._gaps} gaps, "
+                f"{self._gap_s * 1000:.0f} ms of silence mid-clause.")
+            self._gaps, self._gap_s = 0, 0.0
         try:
             if drain:
                 stream.write(np.zeros(int(self.out_rate * TAIL_SILENCE_S), np.int16).tobytes())
@@ -538,6 +622,7 @@ class AlfieTTS(Node):
         gen = self._gen
         expecting_more = False
         more_deadline = 0.0
+        clause_open = False   # a clause's first chunk has been played
         while rclpy.ok():
             if stream is not None and gen != self._gen:
                 # Stopped mid-reply.
@@ -546,14 +631,15 @@ class AlfieTTS(Node):
                 self.publish_level(0.0)
                 self.publish_speaking(False)
             try:
-                item = self._audio.get(timeout=IDLE_WRITE_S if stream else 0.2)
+                item = self._next_audio(IDLE_WRITE_S if stream else 0.2)
             except queue.Empty:
                 if stream is None:
                     continue
                 waiting = expecting_more and time.monotonic() < more_deadline
                 if self._is_paused() or waiting or not self._requests.empty():
                     try:
-                        stream.write(idle)  # hold the stream (and `speaking`) open
+                        # hold the stream (and `speaking`) open
+                        self._write_idle(stream, idle, clause_open and not self._is_paused())
                     except Exception:
                         pass
                     continue
@@ -567,6 +653,8 @@ class AlfieTTS(Node):
             item_gen, text, audio, more, volume, final = item
             if item_gen != self._gen:
                 continue
+            if item_gen != gen:
+                clause_open = False
             gen = item_gen
             expecting_more = more
             more_deadline = time.monotonic() + MORE_FOLLOWS_TIMEOUT_S
@@ -582,6 +670,14 @@ class AlfieTTS(Node):
                     self.get_logger().error(f"Could not open output stream: {e}")
                     continue
                 self.publish_speaking(True)
+            if len(audio) and not clause_open:
+                self._prebuffer(stream, item, idle)
+                if gen != self._gen:
+                    continue
+                clause_open = True
+                self.clause_start_pub.publish(String(data=json.dumps({'text': text})))
+            if final:
+                clause_open = False
             if self._play_clause(stream, audio, gen) and final:
                 m = String()
                 m.data = text
@@ -597,7 +693,8 @@ class AlfieTTS(Node):
             if self._is_paused():
                 # Hold position; silence keeps the stream (and AEC reference) live.
                 try:
-                    stream.write(idle)
+                    self._write_idle(stream, idle, False)
+                    time.sleep(0.005)
                 except Exception:
                     return False
                 continue
@@ -606,7 +703,7 @@ class AlfieTTS(Node):
             rms = float(np.sqrt(np.mean(np.square(win.astype(np.float32))))) / 32768.0
             self.publish_level(rms)
             try:
-                stream.write(win.tobytes())
+                self._write(stream, win.tobytes())
             except Exception as e:
                 # A stop's abort() unblocks write() with an error; that's expected.
                 if gen == self._gen:
