@@ -70,3 +70,10 @@
       esdf_slice_height: 0.1
       esdf_slice_min_height: 0.1
       esdf_slice_max_height: 1.2
+      # Evidence before a voxel counts as an obstacle in the floor-plan grid.
+      # The default (1e-4) let one bad frame do it: on 2026-12-14 a blob
+      # appeared on open floor 2 m ahead as the head tipped down and boxed
+      # the planner in for a minute; up close the live depth showed nothing.
+      # Weights are 1/z^2 per frame (kInverseSquareWeight), decayed x0.95 at
+      # 5 Hz: 0.5 is one frame at 1 m, two at 2 m, three or four at 2.5 m.
+      esdf_integrator_min_weight: 0.5

@@ -2,7 +2,7 @@ import math
 
 import numpy as np
 
-from alfie_depth.depth_filter_node import (body_mask, dark_mask, edge_mask, floor_band, quat_matrix,
+from alfie_depth.depth_filter_node import (arm_mask, body_mask, dark_mask, edge_mask, floor_band, quat_matrix,
                                            rotation_angle, voxel_points)
 
 
@@ -180,3 +180,33 @@ def test_floor_band_puts_low_points_on_the_floor():
     z2[v2, 50] = 0.88                               # ~12 cm up at 0.88 m: above 0.04 + 0.057
     out2, n2 = floor_band(z2, k, rot, trans, 0.04, 0.065)
     assert n2 == 0 and out2[v2, 50] == np.float32(0.88)
+
+
+def test_arm_mask_drops_a_forearm_held_forward_and_keeps_the_rest():
+    # Camera 1.0 m up looking straight ahead (optical z = body x, optical x =
+    # body -y, optical y = body -z). A forearm from the elbow (0.06, 0.08, 0.54)
+    # out to the gripper (0.38, 0.08, 0.50), as in the "folded" posture.
+    rot = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
+    trans = (0.0, 0.0, 1.0)
+    k = (30.0, 30.0, 50.0, 50.0)
+    chains = [[(0.06, 0.08, 0.54), (0.30, 0.08, 0.52), (0.38, 0.08, 0.50)]]
+
+    def pix(x, y, zb):          # body point -> (row, col, depth)
+        return int(round(50 + 30 * (1.0 - zb) / x)), int(round(50 - 30 * y / x)), x
+
+    z = np.zeros((101, 101), np.float32)
+    r, c, d = pix(0.30, 0.08, 0.52)                 # on the forearm: dropped
+    z[r, c] = d
+    r2, c2, d2 = pix(1.20, 0.08, 0.52)              # same direction, 1.2 m out: kept
+    z[r2, c2] = d2
+    r3, c3, d3 = pix(0.30, -0.25, 0.52)             # beside him, not on an arm: kept
+    z[r3, c3] = d3
+    m = arm_mask(z, k, rot, trans, chains, 0.09)
+    assert m[r, c]
+    assert not m[r2, c2] and not m[r3, c3]
+    assert m.sum() == 1
+
+
+def test_arm_mask_without_arms_is_empty():
+    z = np.ones((10, 10), np.float32)
+    assert not arm_mask(z, (10.0, 10.0, 5.0, 5.0), np.eye(3), (0, 0, 0), [], 0.09).any()

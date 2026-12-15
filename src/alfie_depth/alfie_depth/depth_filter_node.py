@@ -36,7 +36,13 @@ setting removes about twice the slope on the half-resolution (wide) stream.
 
 Self filter. Depth points inside Alfie's own body column (a box around
 base_footprint, ``body_box``) are Alfie himself: his shoulders or arms when the
-head turns and looks down, or noise right under the cameras. Nothing else can
+head turns and looks down, or noise right under the cameras. So are points
+within ``arm_radius`` of his arms, wherever they are: capsules along each arm
+chain (``arm_chains``: shoulder, upper arm, elbow, wrist, hand, gripper, from
+TF at the frame's stamp). The box alone missed the "folded" rest posture
+(forearms forward from the elbow, grippers ~0.38 m out at 0.5 m up): with the
+head down the guard saw them as an obstacle at his front edge and held him
+for tens of seconds at a time, in open corridors (2026-12-14). Nothing else can
 be where he stands, so they are dropped. Mapped, one such cell put Alfie's own
 spot inside an obstacle in nvblox; Nav2 then refused every goal from there and
 every recovery said "Collision Ahead" (2026-12-11, come here / follow me). If
@@ -192,6 +198,48 @@ def body_mask(z, k, rot, trans, box):
     return inside
 
 
+def segment_distance(p, a, b):
+    """Distance from each point of ``p`` (N, 3) to the segment a-b."""
+    ab = b - a
+    den = float(ab @ ab)
+    t = np.zeros(len(p), np.float32) if den < 1e-12 else np.clip((p - a) @ ab / den, 0.0, 1.0)
+    return np.linalg.norm(p - (a + t[:, None] * ab), axis=1)
+
+
+def arm_mask(z, k, rot, trans, chains, radius):
+    """True where a valid depth pixel's point lies within ``radius`` of an
+    arm: ``chains`` is a list of point lists (each (3,) in the body frame,
+    shoulder to fingertip), consecutive points joined by capsules. ``k``,
+    ``rot``, ``trans`` as for body_mask."""
+    h, w = z.shape
+    out = np.zeros((h, w), bool)
+    pts = [np.asarray(c, np.float32) for c in chains if len(c) >= 2]
+    if not pts:
+        return out
+    allp = np.vstack(pts)
+    lo, hi = allp.min(0) - radius, allp.max(0) + radius
+    fx, fy, cx, cy = k
+    # No arm point is farther from the camera than this, and a pixel's depth
+    # is at most its distance: everything beyond is skipped before any maths.
+    reach = float(np.max(np.linalg.norm(allp - np.asarray(trans, np.float32), axis=1))) + radius
+    valid = np.isfinite(z) & (z > 0) & (z < reach)
+    vv, uu = np.nonzero(valid)
+    zz = z[vv, uu].astype(np.float32)
+    cam = np.stack([(uu - cx) / fx * zz, (vv - cy) / fy * zz, zz], axis=1)
+    body = cam @ np.asarray(rot, np.float32).T + np.asarray(trans, np.float32)
+    near = np.all((body > lo) & (body < hi), axis=1)
+    if not near.any():
+        return out
+    q = body[near]
+    hit = np.zeros(len(q), bool)
+    for c in pts:
+        for a, b in zip(c[:-1], c[1:]):
+            hit |= segment_distance(q, a, b) < radius
+    idx = np.nonzero(near)[0][hit]
+    out[vv[idx], uu[idx]] = True
+    return out
+
+
 def floor_band(z, k, rot, trans, band_m, band_per_m):
     """Depth with the points just above the floor put on it, and how many
     were. A valid pixel whose point (body frame, floor at z = 0) is above the
@@ -248,6 +296,16 @@ class DepthFilterNode(Node):
         # (nav2.yaml footprint), with ~5 cm to spare; floor to above the
         # shoulders. Arms reaching forward stick out of it.
         self.declare_parameter('body_box', [-0.18, 0.18, -0.20, 0.20, 0.03, 1.3])
+        # ... so the arms get capsules of their own, from TF (URDF links).
+        self.declare_parameter('arm_filter', True)
+        self.declare_parameter('arm_chains', [
+            'left_shoulder_link,left_arm_upper_link,left_arm_lower_link,left_wrist_link,'
+            'left_hand_link,left_gripper_active_link',
+            'right_shoulder_link,right_arm_upper_link,right_arm_lower_link,right_wrist_link,'
+            'right_hand_link,right_gripper_active_link'])
+        # Servo housings and the gripper's fingers: ~5 cm round the link axes,
+        # and stereo puts surfaces a few cm off.
+        self.declare_parameter('arm_radius', 0.09)
         self.declare_parameter('floor_band', True)
         self.declare_parameter('floor_band_m', 0.04)
         self.declare_parameter('floor_band_per_m', 0.065)
@@ -271,6 +329,9 @@ class DepthFilterNode(Node):
         self._self = gp('self_filter')
         self._body = gp('body_frame')
         self._box = [float(v) for v in gp('body_box')]
+        self._arms = gp('arm_filter')
+        self._chains = [[f.strip() for f in c.split(',') if f.strip()] for c in gp('arm_chains')]
+        self._arm_r = float(gp('arm_radius'))
         self._floor = gp('floor_band')
         self._band = (float(gp('floor_band_m')), float(gp('floor_band_per_m')))
         self._k = None
@@ -322,7 +383,8 @@ class DepthFilterNode(Node):
             f'{self._dark_below:.0f}, match {self._dark_match}), '
             f'edges {"on" if self._edge else "off"} (rel {self._edge_rel}, '
             f'dilate {self._dilate}), self filter {"on" if self._self else "off"} '
-            f'({self._body} box {self._box}), floor band '
+            f'({self._body} box {self._box}, arms {"on" if self._arms else "off"} '
+            f'r {self._arm_r}), floor band '
             f'{"on" if self._floor else "off"} ({self._band[0]} m + {self._band[1]} per m), map gate {"on" if self._gate else "off"} '
             f'(> {self._max_rate} rad/s), points {"on" if self._points else "off"}')
 
@@ -353,6 +415,28 @@ class DepthFilterNode(Node):
             return None
         q, t = tf.transform.rotation, tf.transform.translation
         return quat_matrix((q.x, q.y, q.z, q.w)), (t.x, t.y, t.z)
+
+    def _arm_points(self, stamp):
+        """Each arm chain's link origins in the body frame at ``stamp`` (the
+        latest TF if that is not there yet); a chain with a missing link is
+        left out."""
+        chains = []
+        for chain in self._chains:
+            pts = []
+            for frame in chain:
+                try:
+                    try:
+                        tf = self._tf.lookup_transform(self._body, frame, Time.from_msg(stamp))
+                    except TransformException:
+                        tf = self._tf.lookup_transform(self._body, frame, Time())
+                except TransformException:
+                    pts = []
+                    break
+                t = tf.transform.translation
+                pts.append((t.x, t.y, t.z))
+            if len(pts) >= 2:
+                chains.append(pts)
+        return chains
 
     def _rate(self, frame, stamp):
         """Camera rotation rate (rad/s) in the fixed frame, or None without TF."""
@@ -389,6 +473,10 @@ class DepthFilterNode(Node):
             body = self._body_tf(msg) if (self._self or self._floor) else None
             if self._self and body is not None:
                 me = body_mask(z, self._k, body[0], body[1], self._box)
+                if self._arms:
+                    chains = self._arm_points(msg.header.stamp)
+                    if chains:
+                        me |= arm_mask(z, self._k, body[0], body[1], chains, self._arm_r)
                 if me.any():
                     self._self_frames += 1
                     self._self_px += int(me.sum())
