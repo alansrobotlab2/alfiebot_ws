@@ -39,7 +39,13 @@ where Alfie has not looked.
     nav stopped turned the whole map by the difference (60 deg on 2026-12-14,
     the idle head had looked away). The guard gives RTAB-Map the saved base
     pose through ``initialpose``, as a view pose for the head as it is now,
-    and gives it again if the head moved before RTAB-Map took it.
+    and gives it again if the head moved before RTAB-Map took it. The file
+    also has the odometry pose at the time, so a move made while nav was down
+    is added on: the idle body turn faced a talker during a nav restart
+    (2026-12-14), and the old pose put him back 26 deg off. Wheel odometry
+    restarts with the bringup, so the move is used only from the same boot
+    and if it is under ``ODOM_MOVE_MAX_M`` (carried, the wheels see nothing,
+    but the gyro sees him turned).
 """
 from collections import deque
 import json
@@ -76,6 +82,7 @@ MAP_SHIFT_M, MAP_SHIFT_RAD = 0.3, 0.2    # a relocalization, not a loop closure'
 POSE_SAVE_M, POSE_SAVE_RAD = 0.02, math.radians(1.0)    # write the pose file this often
 POSE_OK_M, POSE_OK_RAD = 0.05, math.radians(3.0)        # restored: this close to the file
 RESTORE_EVERY_S, RESTORE_TRIES = 3.0, 5                 # RTAB-Map takes it at its next update (1 Hz)
+ODOM_MOVE_MAX_M = 1.5        # a bigger move since the save: odometry restarted, not him
 
 
 def pose_path(map_name, map_dir='~/alfie_maps'):
@@ -92,12 +99,34 @@ def load_pose(path):
         return None
 
 
-def save_pose(path, pose):
+def load_pose_odom(path):
+    """(odom pose (x, y, yaw), boot id) saved with the pose, or None."""
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return tuple(float(v) for v in d['odom'][:3]), str(d['boot'])
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return None
+
+
+def boot_id():
+    try:
+        with open('/proc/sys/kernel/random/boot_id') as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+def save_pose(path, pose, odom=None, boot=None):
     x, y, yaw = pose
+    d = {'x': round(x, 4), 'y': round(y, 4), 'yaw': round(yaw, 5),
+         'time': time.strftime('%Y-%m-%d %H:%M:%S')}
+    if odom is not None:
+        d['odom'] = [round(odom[0], 4), round(odom[1], 4), round(odom[2], 5)]
+        d['boot'] = boot if boot is not None else boot_id()
     tmp = path + '.tmp'
     with open(tmp, 'w') as f:
-        json.dump({'x': round(x, 4), 'y': round(y, 4), 'yaw': round(yaw, 5),
-                   'time': time.strftime('%Y-%m-%d %H:%M:%S')}, f)
+        json.dump(d, f)
     os.replace(tmp, path)
 
 
@@ -119,6 +148,22 @@ def on_map(fix, odom_pose):
     return (fx + x * math.cos(fa) - y * math.sin(fa),
             fy + x * math.sin(fa) + y * math.cos(fa),
             math.remainder(fa + a, 2 * math.pi))
+
+
+def relative(a, b):
+    """Pose ``b`` seen from pose ``a`` (both x, y, yaw in one frame)."""
+    c, s = math.cos(a[2]), math.sin(a[2])
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    return c * dx + s * dy, -s * dx + c * dy, math.remainder(b[2] - a[2], 2 * math.pi)
+
+
+def moved_since(saved, saved_odom, odom_now, max_m=ODOM_MOVE_MAX_M):
+    """The saved map pose with what odometry says he did since, or None when
+    odometry can't be trusted for it (a move over ``max_m``: it restarted)."""
+    step = relative(saved_odom, odom_now)
+    if math.hypot(step[0], step[1]) > max_m:
+        return None
+    return on_map(saved, step)
 
 
 def map_shift(old, new, odom_pose):
@@ -226,6 +271,9 @@ class Guard(Node):
         self.pose_file = pose_path(self.map_name)
         self.saved_pose = load_pose(self.pose_file)
         self.restore_to = self.saved_pose if self.restore else None
+        self.restore_odom = load_pose_odom(self.pose_file) if self.restore else None
+        self.boot = boot_id()
+        self.saved_has_odom = False
         self.restore_tries, self.restore_t = 0, 0.0
         self.pose_warned = False
         self.initial_pub = self.create_publisher(PoseWithCovarianceStamped, 'initialpose', 1)
@@ -370,18 +418,41 @@ class Guard(Node):
                     f'localization: RTAB-Map moved Alfie {dist:.2f} m, '
                     f'{math.degrees(turn):.0f} deg on the map, to {_where(pose)}')
         if self.restore_to is not None:
+            if self.restore_odom is not None:
+                self._add_odom_move(odom_pose)
             self._restore(pose)
         else:
-            self._keep_pose(pose)
+            self._keep_pose(pose, odom_pose)
 
-    def _keep_pose(self, pose):
-        if self.saved_pose is not None:
+    def _add_odom_move(self, odom_pose):
+        """Once: add to the pose to restore what odometry saw him do since it was
+        saved (nav was down meanwhile)."""
+        (saved_odom, boot), self.restore_odom = self.restore_odom, None
+        if boot != self.boot:
+            return
+        moved = moved_since(self.restore_to, saved_odom, odom_pose)
+        if moved is None:
+            self.get_logger().info('localization: odometry restarted since the pose was '
+                                   'saved; restoring it as saved')
+            return
+        dist, turn = pose_diff(self.restore_to, moved)
+        if dist > 0.02 or turn > math.radians(1.0):
+            self.get_logger().info(
+                f'localization: he moved {dist:.2f} m, turned {math.degrees(turn):.0f} deg '
+                f'while nav was down (odometry): restoring {_where(moved)}')
+        self.restore_to = moved
+
+    def _keep_pose(self, pose, odom_pose=None):
+        # A file from before odometry was kept, or a restore just done: write
+        # it now, not at the next move (a turn before that must be added on).
+        if self.saved_pose is not None and self.saved_has_odom:
             dist, turn = pose_diff(self.saved_pose, pose)
             if dist < POSE_SAVE_M and turn < POSE_SAVE_RAD:
                 return
         try:
-            save_pose(self.pose_file, pose)
+            save_pose(self.pose_file, pose, odom_pose, self.boot)
             self.saved_pose = pose
+            self.saved_has_odom = odom_pose is not None
         except OSError as e:
             if not self.pose_warned:
                 self.get_logger().warn(f'could not save the pose to {self.pose_file}: {e}')
@@ -464,7 +535,7 @@ class Guard(Node):
         """(vx, vy, wz) as far as the live depth clears the translation, and
         why it was cut (None if it was not). See lookahead.scale_twist."""
         speed = math.hypot(vx, vy)
-        if speed < 0.01:
+        if speed < la.TRANSLATING:
             return vx, vy, wz, None
         try:
             tf = self.buffer.lookup_transform(self.odom, self.base, Time())
@@ -534,7 +605,7 @@ class Guard(Node):
                 self.get_logger().info('drop-off: way clear again')
         if self.look_on and not blocked:
             vx, vy, wz, why = self._look_gate(vx, vy, wz)
-            if math.hypot(msg.linear.x, msg.linear.y) >= 0.01:
+            if math.hypot(msg.linear.x, msg.linear.y) >= la.TRANSLATING:
                 self._report(why)
         out = Twist()
         out.linear.x, out.linear.y, out.angular.z = float(vx), float(vy), float(wz)

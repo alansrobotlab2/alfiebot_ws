@@ -57,15 +57,20 @@
       yaw_goal_tolerance: 0.2
     FollowPath:
       # Turn first: whenever the path 0.5 m ahead lies more than
-      # angular_dist_threshold off his heading (a new goal, a replanned path, a
-      # sharp corner), the shim turns him in place until it is within
+      # angular_dist_threshold off his heading (a new goal, a sharp corner),
+      # the shim turns him in place until it is within
       # angular_disengage_threshold, and only then hands over to MPPI. At the
       # goal it turns him in place to the goal's heading. Until 2026-12-12 MPPI
       # ran alone with the Omni model: it strafed and backed up to 0.10 m/s
-      # into space the camera was not pointed at.
+      # into space the camera was not pointed at. At 0.4 rad (23 deg) the
+      # 1 Hz replans around inflation kept tripping it: stop, turn, look, go,
+      # every 10-25 s on a cross-house goal (2026-12-14). Under 0.7 MPPI
+      # curves onto the path while driving; the head looks up to 0.45 rad
+      # into the bend and the guard accepts 40 deg, so the camera still
+      # covers where he goes.
       plugin: "nav2_rotation_shim_controller::RotationShimController"
       primary_controller: "nav2_mppi_controller::MPPIController"
-      angular_dist_threshold: 0.4
+      angular_dist_threshold: 0.7
       angular_disengage_threshold: 0.15
       forward_sampling_distance: 0.5
       # Under depth_filter's 1 rad/s motion gate, so nvblox keeps getting
@@ -74,7 +79,12 @@
       max_angular_accel: 2.0
       simulate_ahead_time: 1.0
       rotate_to_goal_heading: true
-      rotate_to_heading_once: false
+      # Only at the start of a goal (a replanned path to the same goal does
+      # not count). Re-armed on every path, it fought MPPI at corners: MPPI
+      # turned him into the new corridor early, the shim saw the path 0.5 m
+      # ahead still running the old way and turned him back, six times in
+      # 90 s at one corner (2026-12-14). MPPI takes the corners.
+      rotate_to_heading_once: true
       # --- MPPI (the shim's primary controller reads the same namespace) ---
       time_steps: 56
       model_dt: 0.05
@@ -224,6 +234,13 @@
     transform_tolerance: 0.3
     resolution: 0.05
     track_unknown_space: true
+    # The static layer reads the planning map (alfie_nav map_filter: RTAB-Map's
+    # grid with specks removed and the Map Editor's edits), which has a "soft"
+    # value (70) for furniture: a cost the planner goes round when there is
+    # room. Non-trinary keeps it: cost = value/100 * 254, 100 lethal.
+    # RTAB-Map itself only writes 0, 100 and -1, so those are as before.
+    trinary_costmap: false
+    lethal_cost_threshold: 100
     footprint: "[[0.13, 0.145], [0.13, -0.145], [-0.13, -0.145], [-0.13, 0.145]]"
     footprint_padding: 0.02
     plugins: ["static_layer", "nvblox_layer", "drop_layer", "inflation_layer"]
@@ -249,7 +266,7 @@
       filter_info_topic: /alfie/nav/costmap_filter_info
     static_layer:
       plugin: "nav2_costmap_2d::StaticLayer"
-      map_topic: /alfie/nav/map         # RTAB-Map's 2D grid
+      map_topic: /alfie/nav/map_planning   # RTAB-Map's 2D grid, cleaned (map_filter)
       map_subscribe_transient_local: True
     nvblox_layer:
       plugin: "nvblox::nav2::NvbloxCostmapLayer"
@@ -277,7 +294,11 @@
     costmap_update_timeout: 1.0
     GridBased:
       plugin: "nav2_navfn_planner::NavfnPlanner"
-      tolerance: 0.3
+      # A goal clicked on furniture or against a wall ends at the nearest
+      # reachable spot within this. At 0.3, a goal on the edge of a table
+      # failed once he was close: what nvblox saw of it (inscribed out to
+      # 0.15 m) left no free cell inside 0.3 m (2026-12-14).
+      tolerance: 0.5
       use_astar: false
       allow_unknown: true   # the stereo map has holes; the local costmap catches what is really there
 

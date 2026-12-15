@@ -75,3 +75,22 @@ def test_level_until_he_drives_then_down_with_a_glance_up():
     assert gaze_pitch(4.1, 0.4, 4.0, 0.8) == 0.4
     assert gaze_pitch(7.5, 0.4, 4.0, 0.8) == 0.0
     assert gaze_pitch(3.5, 0.4, 4.0, 0.0) == 0.4            # glances off
+
+
+def test_a_pause_to_turn_keeps_the_head_down():
+    # Before he has driven this goal: level, looking far along the path.
+    assert gaze_pitch(None, 0.4, 4.0, 0.8, None, 8.0) == 0.0
+    # Stopped 2 s ago to turn onto the path: still down, so the guard has its
+    # down frames the moment he drives on.
+    assert gaze_pitch(None, 0.4, 4.0, 0.8, 2.0, 8.0) == 0.4
+    # Standing a while (blocked, recovering): level again.
+    assert gaze_pitch(None, 0.4, 4.0, 0.8, 9.0, 8.0) == 0.0
+
+
+def test_nav_head_and_the_guard_agree_when_he_translates():
+    """The guard checks the way for any ask from lookahead.TRANSLATING on;
+    nav_head must look along the travel from the same speed."""
+    from alfie_nav import lookahead as la
+    from alfie_nav import nav_head_node as nh
+    assert nh.MOVING == la.TRANSLATING
+    assert la.scale_twist(la.TRANSLATING, 0.0, 0.0, 0.0) == (0.0, 0.0, 0.0)   # checked

@@ -44,7 +44,9 @@ def test_costmaps_share_footprint_and_obstacle_source():
     frame = 'nav2_costmap_global_frame'
     assert ({k: v for k, v in local['nvblox_layer'].items() if k != frame}
             == {k: v for k, v in glob['nvblox_layer'].items() if k != frame})
-    assert glob['static_layer']['map_topic'] == '/alfie/nav/map'
+    # the planning map: RTAB-Map's grid through map_filter (specks, Map Editor edits)
+    assert glob['static_layer']['map_topic'] == '/alfie/nav/map_planning'
+    assert glob['trinary_costmap'] is False   # keeps the editor's soft value
 
 
 def test_nvblox_layer_is_told_its_costmap_frame():
@@ -408,3 +410,19 @@ def test_recoveries_do_not_spin():
         backup = next(root.iter('BackUp'))
         assert float(backup.get('backup_speed')) <= 0.10   # velocity smoother's reverse cap
         assert name in launch
+
+
+def test_a_goal_keeps_its_path_until_it_is_blocked():
+    """navigate_to_pose replans only when the path is invalid or the goal
+    changed, not every second (route flipping, 2026-12-14)."""
+    import xml.etree.ElementTree as ET
+    here = os.path.join(os.path.dirname(__file__), '..')
+    root = ET.parse(os.path.join(here, 'behavior_trees',
+                                 'alfie_navigate_to_pose_w_replanning_and_recovery.xml')).getroot()
+    fb = next(e for e in root.iter('Fallback') if e.get('name') == 'ReplanIfNeeded')
+    keep, plan = list(fb)
+    assert keep.tag == 'ReactiveSequence' and plan.tag == 'ComputePathToPose'
+    valid = next(keep.iter('IsPathValid'))
+    assert int(valid.get('server_timeout')) >= 100        # 20 ms default times out
+    assert [e.tag for e in keep.iter('Inverter')][0] == 'Inverter'
+    assert next(keep.iter('GlobalUpdatedGoal')) is not None

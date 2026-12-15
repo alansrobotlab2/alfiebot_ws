@@ -11,10 +11,13 @@ and points it where the base is about to go. The guard lets the base translate
 only where the camera has just looked (lookahead.py), so the two belong
 together.
 
-    standing or turning in place: level, along the planned path lookahead_m
+    standing or turning in place: along the planned path lookahead_m
         ahead, as far round as the neck goes (turn_yaw_rad). The head gets
         there before the base does, and holds the view still while the base
-        turns under it.
+        turns under it. Level before he first drives; after that pitched
+        down as when driving, until he has stood pause_down_s, so a pause to
+        turn onto the path does not leave the guard waiting for the head to
+        tip down again (it held him ~1 s at every restart, 2026-12-14).
     driving: along the direction the base is asked to move (forward, or
         backward for Nav2's backup recovery), at most drive_yaw_rad into the
         path's bend, so the strip ahead stays in the image. Pitched
@@ -51,10 +54,12 @@ from geometry_msgs.msg import Twist
 from std_msgs.msg import Bool
 from tf2_ros import Buffer, TransformException, TransformListener
 
+from alfie_nav.lookahead import TRANSLATING
+
 YAW_SIGN = -1.0
 ACTIVE = (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING)
 YIELD_S = 1.0       # a head_yield holds the head off this long
-MOVING = 0.02       # m/s asked of the base: above this he is driving
+MOVING = TRANSLATING    # m/s asked of the base: from this on he is driving (the guard's)
 DRIVE_HOLD_S = 1.0  # ... and stays "driving" this long after (MPPI pauses to turn)
 
 
@@ -96,12 +101,14 @@ def gaze_bearing(path, travel, last, drive_yaw, turn_yaw):
     return want
 
 
-def gaze_pitch(driving_s, look_down, glance_every, glance_s):
+def gaze_pitch(driving_s, look_down, glance_every, glance_s, paused_s=None, pause_down_s=0.0):
     """Head pitch (rad, + = down) after ``driving_s`` of driving (None: not
-    driving). Level while he stands or turns; down while he drives, with a
-    level glance at the end of every ``glance_every`` seconds."""
+    driving). Down while he drives, with a level glance at the end of every
+    ``glance_every`` seconds. Standing or turning: still down if he drove
+    ``paused_s`` ago (None: not yet this goal) and that is under
+    ``pause_down_s``, otherwise level."""
     if driving_s is None:
-        return 0.0
+        return look_down if paused_s is not None and paused_s < pause_down_s else 0.0
     if glance_s > 0.0 and driving_s % glance_every >= glance_every - glance_s:
         return 0.0
     return look_down
@@ -118,6 +125,7 @@ class NavHead(Node):
         self.turn_yaw = float(p('turn_yaw_rad', 3.0).value)
         self.glance_every = float(p('glance_every_s', 4.0).value)
         self.glance_s = float(p('glance_s', 0.8).value)
+        self.pause_down = float(p('pause_down_s', 8.0).value)
         self.lookahead = float(p('lookahead_m', 1.0).value)
         self.speed = float(p('speed', 1.5).value)
         self.always = bool(p('always', False).value)
@@ -164,7 +172,7 @@ class NavHead(Node):
             self.yield_until = time.monotonic() + YIELD_S
 
     def _on_cmd(self, msg):
-        if math.hypot(msg.linear.x, msg.linear.y) > MOVING:
+        if math.hypot(msg.linear.x, msg.linear.y) >= MOVING:
             self.travel = math.atan2(msg.linear.y, msg.linear.x)
             self.asked_t = time.monotonic()
 
@@ -194,6 +202,7 @@ class NavHead(Node):
             if not active:
                 self.path = None
                 self.driving_since = None
+                self.asked_t = 0.0      # the next goal starts level
         if not active:
             return
         yielding = time.monotonic() < self.yield_until
@@ -211,7 +220,8 @@ class NavHead(Node):
         bearing = gaze_bearing(self._bearing(), self.travel, self.yaw_cmd * YAW_SIGN,
                                self.drive_yaw, self.turn_yaw)
         pitch = gaze_pitch(None if self.driving_since is None else now - self.driving_since,
-                           self.look_down, self.glance_every, self.glance_s)
+                           self.look_down, self.glance_every, self.glance_s,
+                           None if self.asked_t == 0.0 else now - self.asked_t, self.pause_down)
         self.yaw_cmd = YAW_SIGN * bearing
         cmd = HeadCmd()
         for i, target in enumerate((self.yaw_cmd, pitch, 0.0)):

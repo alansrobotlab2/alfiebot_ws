@@ -6,7 +6,18 @@
 -->
 <!--
   Alfie: Nav2's navigate_to_pose_w_replanning_and_recovery.xml with the recoveries changed
-  (alfie_nav, 2026-12-13). Everything else is as shipped with Jazzy 1.3.
+  (alfie_nav, 2026-12-13) and replanning only when needed (2026-12-14). Everything else is
+  as shipped with Jazzy 1.3.
+
+  Replanning: the path is kept until it is no longer valid (an obstacle on it, checked at
+  1 Hz with IsPathValid) or the goal changes, as in Nav2's
+  navigate_w_replanning_only_if_path_becomes_invalid.xml. Replanned every second, NavFn
+  flipped between two routes of nearly the same length round the furniture between the
+  office door and the north corridor (4.6 m north of it, 4.8-5.2 m east of it): a few cm
+  of nvblox change decided it. The shim turned him towards one, MPPI towards the other, and
+  he stood there until the progress checker gave up (2026-12-14). IsPathValid gets 200 ms:
+  at bt_navigator's default 20 ms the planner server's answers time out (as the costmap
+  clears do), which reads as invalid and brings back the replan every second.
 
   Recoveries, in turn: clear both costmaps; wait 3 s; back up 0.15 m.
   - No Spin. The stock Spin turns 90 deg left whichever side the path is on,
@@ -29,7 +40,15 @@
         <PlannerSelector selected_planner="{selected_planner}" default_planner="GridBased" topic_name="planner_selector"/>
         <RateController hz="1.0">
           <RecoveryNode number_of_retries="1" name="ComputePathToPose">
-            <ComputePathToPose goal="{goal}" path="{path}" planner_id="{selected_planner}" error_code_id="{compute_path_error_code}"/>
+            <Fallback name="ReplanIfNeeded">
+              <ReactiveSequence name="KeepThePath">
+                <Inverter>
+                  <GlobalUpdatedGoal/>
+                </Inverter>
+                <IsPathValid path="{path}" server_timeout="200"/>
+              </ReactiveSequence>
+              <ComputePathToPose goal="{goal}" path="{path}" planner_id="{selected_planner}" error_code_id="{compute_path_error_code}"/>
+            </Fallback>
             <Sequence>
               <WouldAPlannerRecoveryHelp error_code="{compute_path_error_code}"/>
               <ClearEntireCostmap name="ClearGlobalCostmap-Context" service_name="global_costmap/clear_entirely_global_costmap"/>

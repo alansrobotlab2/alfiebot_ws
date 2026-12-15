@@ -38,8 +38,8 @@ mapping launch by hand.
 **Processes.** Nav2's servers share one `component_container_isolated`
 (`nav2_container`), except `controller_server`: loaded into the shared
 container, MPPI segfaults while it creates its critics, so it runs alone.
-`guard`, `nav_head` and `view_frame` share one Python process (`nav_helpers`)
-with one TF buffer; with `use_nav2:=false` only `view_frame` runs. Measured
+`guard`, `nav_head`, `view_frame` and `map_filter` share one Python process
+(`nav_helpers`) with one TF buffer; with `use_nav2:=false` only `view_frame` runs. Measured
 idle on the Orin, that's 0.81 GB and ~1 core over 5 processes, down from
 1.24 GB and ~1.35 cores over 13.
 
@@ -122,21 +122,25 @@ ros2 action send_goal /alfie/nav/navigate_to_pose nav2_msgs/action/NavigateToPos
 Alfie sees only where the head points, and nvblox forgets what he saw about
 40 s later (see "Known limits"), so he drives the way he looks:
 
-- **Turn, look, then drive.** With a new goal (or a replanned path that leads
-  off more than 0.4 rad) the base turns in place to face the path
-  (`RotationShimController`), then MPPI drives it forward. At the goal it turns
+- **Turn, look, then drive.** With a new goal (when the path leads off more
+  than 0.7 rad) the base turns in place to face the path
+  (`RotationShimController`, once per goal), then MPPI drives it forward and
+  takes the corners. At the goal it turns
   in place to the goal's heading.
 - **Forward only.** MPPI runs the DiffDrive model with `vx_min` 0: no strafing,
   no reversing. Up to 0.25 m/s and 0.8 rad/s (0.6 rad/s for turns in place).
   Only Nav2's backup recovery reverses (0.10 m/s), after the head has looked
   behind.
-- **The head leads** (`nav_head`). Standing or turning, it looks level along
-  the path, as far round as the neck goes, so it is on the new direction before
-  the base is. Driving, it looks where the base moves, 23° down (the floor
-  shows from 0.5 m ahead), with a level glance of 0.8 s every 4 s.
+- **The head leads** (`nav_head`). Standing or turning, it looks along the
+  path, as far round as the neck goes, so it is on the new direction before
+  the base is: level before he first drives, and still 23° down in a pause of
+  under 8 s after driving, so he drives on without waiting for the head.
+  Driving, it looks where the base moves, 23° down (the floor shows from 0.5 m
+  ahead), with a level glance of 0.8 s every 4 s.
 - **The guard checks the live depth** before any translation passes (see
   "Safety"). So setting off takes about a second after the turn: the head tips
   down, two frames show the floor ahead, then he goes.
+- **The path is kept until something blocks it.** A goal is planned once and replanned only when an obstacle lands on the path (checked every second) or the goal changes (`behavior_trees/`). Replanned every second, the planner flipped between two routes of nearly equal length round the furniture, and he turned back and forth until the progress checker gave up. Waypoints (navigate_through_poses) still replan every 3 s.
 - VR, joystick and GR00T all outrank `nav` in the mux. Taking the controls stops Nav2 driving, and the mux's e-stop gate applies as usual.
 
 Until 2026-12-12 MPPI ran the Omni model: it strafed and reversed at up to
@@ -187,14 +191,18 @@ him where he was picked up until RTAB-Map recognizes the new place.
   (`~/alfie_maps/<map>.pose.json`, localization mode only): the pose RTAB-Map
   keeps itself is of `view_footprint`, so with the head turned another way than
   at shutdown it turned the whole map by the difference (60 deg, 2026-12-14).
-  The log says `localization: back where he stood when nav stopped`. Carried
-  while nav was down, he still needs a look-around.
+  The log says `localization: back where he stood when nav stopped`. A move
+  made while nav was down (the idle body turn facing a talker, a push) is added
+  from odometry, which the file also keeps (same boot, under 1.5 m; the log
+  says `he moved ... while nav was down`). Carried while nav was down, the
+  wheels see nothing, so he still needs a look-around.
 
 ## Visualizing (Foxglove)
 
 | What | Topic | Frame |
 |---|---|---|
 | 2D map (RTAB-Map) | `/alfie/nav/map` | map |
+| 2D map the planner uses (cleaned, see "Map editor") | `/alfie/nav/map_planning` | map |
 | 3D map, colored points | `/alfie/nav/cloud_map` | map |
 | 3D map, obstacles only | `/alfie/nav/cloud_obstacles` | map |
 | Trajectory / graph | `/alfie/nav/mapPath`, `/alfie/nav/mapGraph` | map |
@@ -257,6 +265,64 @@ flat floor produced 69 false drop cells in 74 s, at 0.20 m 14, at 0.35 m none
 (details at `DROP_Z` in `drops.py`). No-go zones are the real protection at a
 step or at stairs, and they only bind Nav2: VR, joystick and GR00T driving
 ignore them.
+
+## Map editor: the planning map
+
+RTAB-Map's grid holds stereo specks (about 130 single occupied cells in `home`,
+each inflated into a 0.3 m blob that narrows passages) and furniture that
+moves. `map_filter` (in `nav_helpers`; `map_filter_node.py`, logic in
+`mapedit.py`) republishes it for the planner as `/alfie/nav/map_planning`
+(latched), with two changes:
+
+1. **Speck filter**: occupied 8-connected blobs of at most `speck_max_cells`
+   cells become free (0 = off; `home`: 1 removes 130 cells, 3 removes 250 in
+   183 blobs).
+2. **Hand edits**, drawn in the Foxglove **Map Editor** panel, which override
+   everything, later over earlier: **free** (erase), **wall** (100, lethal),
+   **soft** (`soft_value`, 70: furniture, a cost the planner avoids when there
+   is room) and **raw** (RTAB-Map's own value, speck filter undone: keep a real
+   chair leg, or un-edit).
+
+The edits live in `~/alfie_maps/<map>.mapedits.json` (written atomically, with
+the speck size), as rectangles and brush strokes in map-frame metres; the
+database is never touched, and they go on again whenever RTAB-Map republishes.
+The file also records the grid they were drawn on: a grid that moved or resized
+gets a warning (in the log and the panel) and the edits stay at their map
+coordinates; a grid whose walls no longer match (under 60 % of the saved wall
+blocks, i.e. the map was rebuilt) gets the speck filter only until the edits
+are saved again. Localization is visual, so none of this affects it, and the
+local costmap (depth only) ignores it: it only steers global planning.
+
+Soft cells need the global costmap's static layer to read costs, not just
+lethal/free. These are costmap parameters, beside `track_unknown_space`, not
+under `static_layer`:
+
+```yaml
+/alfie/nav/global_costmap/global_costmap:
+  ros__parameters:
+    trinary_costmap: false          # value v < 100 -> cost v/100*254 (default true: all free)
+    lethal_cost_threshold: 100      # the default: only 100 is lethal
+    static_layer:
+      map_topic: /alfie/nav/map_planning
+```
+
+With those, free 0 -> 0, soft 70 -> 177, wall 100 -> 254 (lethal), unknown -1
+-> NO_INFORMATION as before. RTAB-Map writes only 0, 100 and -1, so nothing
+else changes. Inflation only spreads from lethal cells, so a soft cell is a
+cost of its own: NavFn plans through it at 50 + 0.8 * 177 = 192 per cell
+against 50 for free floor, about a 4x detour. The keepout filter is unaffected.
+
+The panel talks to the node over the Foxglove bridge (no HTTP), in the node's
+namespace: `map_editor/state` (std_msgs/String JSON, latched: edits, speck
+size, soft value, rev, grid, warnings), `map_editor/request` (`{"id",
+"action": "save", "edits", "speck_max_cells", "base_rev"}`; a stale `base_rev`
+is refused), `map_editor/reply` (`{"id", "ok", "error"?, "rev"?}`) and
+`map_editor/pose` (PoseStamped, map -> base_footprint at 2 Hz, only while
+subscribed). Idle the node stats the edits file once a second (a hand edit is
+picked up) and does nothing else. Parameters: `map`, `map_dir`,
+`speck_max_cells` (until the file sets it; default 0), `soft_value` (70),
+`occupied_threshold` (50), `pose_rate_hz` (2). `ros2 run alfie_nav map_filter`
+runs it on its own.
 
 ## Parameters
 

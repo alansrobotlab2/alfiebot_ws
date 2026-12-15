@@ -28,6 +28,11 @@ import math
 import numpy as np
 
 # Camera: 480x288 depth, fx 174 (108 deg across), fy 143 (90 deg up-down).
+# m/s asked of the base: from this on it translates. The guard checks the way
+# for it and nav_head looks along it; until 2026-12-14 nav_head counted only
+# above 0.02, so for an MPPI ask of 0.01-0.02 the guard wanted the head along
+# the travel and nav_head kept it on the path, 60 deg off: 12 s standing.
+TRANSLATING = 0.01
 GAZE_HALF = math.radians(40.0)   # of 54: the strip ahead is inside the image out to ~1 m
 MAX_RATE = 1.0        # rad/s camera rotation; faster frames are blurred (depth_filter's gate)
 DOWN_MIN = 0.2        # rad the camera must pitch down for a "down" frame: floor from ~0.75 m
@@ -134,10 +139,10 @@ def scale_twist(vx, vy, wz, free):
     in place at the arc's turn rate; on the first goal after the change he
     turned ~90 deg away from the path (most likely this; the turn was not
     recorded), and a camera turning with the base gives unsteady frames, which
-    keep the hold on. A command that only turns (speed < 0.01) is passed
+    keep the hold on. A command that only turns (speed < TRANSLATING) is passed
     unchanged."""
     speed = math.hypot(vx, vy)
-    if speed < 0.01:
+    if speed < TRANSLATING:
         return vx, vy, wz
     k = allowed(speed, free) / speed
     if k >= 1.0:

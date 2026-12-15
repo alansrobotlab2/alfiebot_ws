@@ -152,3 +152,29 @@ def test_pose_file_round_trip(tmp_path):
     assert load_pose(path) == (0.63, 0.22, -1.87)
     (tmp_path / 'bad.pose.json').write_text('{"x": 1')
     assert load_pose(str(tmp_path / 'bad.pose.json')) is None
+
+
+def test_pose_file_keeps_the_odometry_pose(tmp_path):
+    from alfie_nav.guard_node import load_pose, load_pose_odom, save_pose
+    path = str(tmp_path / 'home.pose.json')
+    save_pose(path, (1.92, 5.46, 0.37))
+    assert load_pose_odom(path) is None                  # an old file: no odometry
+    save_pose(path, (1.92, 5.46, 0.37), (8.95, 3.39, 0.18), 'boot-a')
+    assert load_pose(path) == (1.92, 5.46, 0.37)
+    assert load_pose_odom(path) == ((8.95, 3.39, 0.18), 'boot-a')
+
+
+def test_a_turn_while_nav_was_down_is_added_to_the_restored_pose():
+    """2026-12-14: the idle body turn faced a talker during a nav restart,
+    odometry 10 -> -16 deg; the pose saved before it put him back 26 deg off."""
+    from alfie_nav.guard_node import moved_since, pose_diff
+    saved = (1.92, 5.46, math.radians(21.5))
+    got = moved_since(saved, (8.95, 3.39, math.radians(10.3)), (8.95, 3.39, math.radians(-16.3)))
+    dist, _ = pose_diff(saved, got)
+    assert dist < 1e-9 and abs(math.degrees(got[2]) - (21.5 - 26.6)) < 1e-6
+    # a drive of 0.5 m forward in odometry, facing odom's 90 deg = map's 101.2 deg
+    got = moved_since(saved, (0.0, 0.0, math.radians(90)), (0.0, 0.5, math.radians(90)))
+    assert abs(got[0] - (1.92 + 0.5 * math.cos(math.radians(21.5)))) < 1e-9
+    assert abs(got[1] - (5.46 + 0.5 * math.sin(math.radians(21.5)))) < 1e-9
+    # odometry restarted (bringup): a 9 m "move" is not trusted
+    assert moved_since(saved, (8.95, 3.39, 0.18), (0.0, 0.0, 0.0)) is None
