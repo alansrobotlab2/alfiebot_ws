@@ -147,7 +147,7 @@ class GestureNode(Node):
         g('back_watch_margin', 0.03)
         g('back_rest_enabled', True)
         g('back_rest', 0.34)
-        g('back_rest_tol', 0.01)
+        g('back_rest_tol', 0.004)   # < a clip's 0.01 m back offset (robot_init settles to 0.005)
         g('style_gestures', ['sad:sigh'])
         g('style_cooldown_s', 300.0)
         p = lambda n: self.get_parameter(n).value  # noqa: E731
@@ -354,12 +354,16 @@ class GestureNode(Node):
                 return self._refuse(name, why, origin)
             start = self.perf.current()
             base = None
-            if self._back_needs_rest(start):
-                # Nothing holds the back and it is away from rest: the clip is
-                # authored at the rest height, so the lead-in takes it there,
-                # the clip's back offsets apply on top, and it stays there.
+            to_rest = self._back_needs_rest(start)
+            if self._back_free(start):
+                # Nothing holds the back: the clip is authored at the rest
+                # height, so its back offsets apply on top of rest and it
+                # returns to rest, never to wherever the back happened to be
+                # (a clip cut off at its peak would otherwise ratchet the next
+                # one up to the 0.35 m stop). A back away from rest goes
+                # there in the lead-in.
                 base = {'back': [self.back_rest]}
-                if 'back' not in clip['tracks']:
+                if to_rest and 'back' not in clip['tracks']:
                     clip = copy.deepcopy(clip)
                     clip['tracks']['back'] = {'relative': True,
                                               'keys': [{'t': 0.0, 'q': [0.0], 'ease': 'ease'}]}
@@ -371,8 +375,8 @@ class GestureNode(Node):
             pid = self.perf.start(plan, name=name + (' (mirrored)' if mirror else ''))
             self.get_logger().info(f'gesture {name}{" mirrored" if mirror else ""} '
                                    f'({plan.duration:.1f} s){" for " + origin if origin else ""}'
-                                   + (f', back from {float(start["back"][0]):.2f} m to rest'
-                                      if base else ''))
+                                   + (f', back from {float(start["back"][0]):.3f} m to rest'
+                                      if to_rest else ''))
             self._publish_status()
             return (True, f'playing {name}', float(plan.duration + self.perf.rest_hold_s), pid)
 
@@ -454,12 +458,15 @@ class GestureNode(Node):
         seen = [t for t in seen if t is not None]
         return now - max(seen) if seen else float('inf')
 
+    def _back_free(self, cur):
+        """True when back rest is on and no higher source holds the back."""
+        return (self.back_rest_enabled and cur is not None
+                and self._back_free_for() >= BUSY_WITHIN_S)
+
     def _back_needs_rest(self, cur):
         """True when nothing holds the back and it is away from its rest height
         (measured and commanded). Clips are authored at the rest height."""
-        if not self.back_rest_enabled or cur is None:
-            return False
-        if self._back_free_for() < BUSY_WITHIN_S:
+        if not self._back_free(cur):
             return False
         back = float(cur['back'][0])
         low = self.perf.low
