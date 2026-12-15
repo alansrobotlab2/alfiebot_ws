@@ -189,3 +189,13 @@ def test_posture_classify(kit):
     assert postures.classify('right_arm', [0, 0.05, 1.49, -0.15, 0, 0]) == 'hanging'
     assert postures.classify('right_arm', [-0.07, 0.05, -1.5, 0.04, 0, 0]) == 'folded'
     assert postures.classify('right_arm', [0, -1.2, -0.3, 0, 0, 0]) is None
+
+
+def test_a_nav_goal_counts_while_it_runs_or_is_being_cancelled():
+    from types import SimpleNamespace as NS
+    from action_msgs.msg import GoalStatus as G
+    from alfie_gestures.gesture_node import goal_active
+    assert not goal_active([])
+    assert not goal_active([NS(status=G.STATUS_SUCCEEDED), NS(status=G.STATUS_ABORTED)])
+    for st in (G.STATUS_ACCEPTED, G.STATUS_EXECUTING, G.STATUS_CANCELING):
+        assert goal_active([NS(status=G.STATUS_SUCCEEDED), NS(status=st)])

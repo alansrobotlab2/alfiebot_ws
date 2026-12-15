@@ -25,8 +25,8 @@ Asking for a gesture
 What it refuses: anything while the e-stop is latched or a GR00T task runs;
 a clip whose tracks a higher source is driving (VR, servotool, the editor, an
 item held after a task, Nav2 looking ahead); a clip with arms while the base
-is moving (unless the clip says ``while_driving``); a clip that would collide
-or reach below the floor from where the robot is now.
+is moving or a Nav2 goal runs (unless the clip says ``while_driving``); a clip
+that would collide or reach below the floor from where the robot is now.
 
 Postures (config/postures.yaml)
   * Settling: an arm is only let go of at a rest posture, where it stays with
@@ -34,7 +34,16 @@ Postures (config/postures.yaml)
   * Idle postures (``idle_postures_enabled``): ``active_posture`` while people
     are around (speech heard or spoken in the last ``quiet_after_s``),
     ``quiet_posture`` after that. Changed only when the arms are free, have
-    been for ``idle_holdoff_s``, and the robot is not driving.
+    been for ``idle_holdoff_s``, and the robot is not driving and has had no
+    Nav2 goal for ``idle_holdoff_s``.
+  * Nav posture (``nav_posture``, hanging): while a Nav2 goal runs
+    (navigate_to_pose / navigate_through_poses), free arms go there (the
+    ``rest_<posture>`` clip, played while driving) and stay. Folded forearms
+    reach ~0.23 m past the footprint Nav2 plans with and into the camera's
+    view of the floor ahead, and folded is not limp-stable under the base's
+    stops: the arms folded at every stall of a goal (nav's commands quiet
+    1.5 s looked like parked), the guard read them as an obstacle and held
+    him, and they sagged and folded again (2026-12-14).
   * Catch: when a source in ``catch_sources`` (VR, a held item, GR00T) lets go
     of an arm that is still torqued away from a posture, the arm is taken
     within a few hundred ms and settled to the nearest posture instead of
@@ -71,6 +80,7 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, Empty, String
 from geometry_msgs.msg import Twist
+from action_msgs.msg import GoalStatus, GoalStatusArray
 
 from alfie_msgs.msg import RobotLowState, Speaking
 
@@ -94,8 +104,20 @@ DRIVERS = ('nav', 'joy', 'vr', 'groot')
 BUSY_WITHIN_S = 0.6        # a higher source that published this recently owns its track
 CATCH_GONE_S = 0.25        # a catch source this quiet has let go
 DRIVING_HOLDOFF_S = 1.5
+NAV_ACTIONS = ('navigate_to_pose', 'navigate_through_poses')
+NAV_ACTIVE = (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING,
+              GoalStatus.STATUS_CANCELING)
+# A goal Nav2 still lists as active counts only while nav's base commands keep
+# coming (the guard publishes them throughout a goal, zeros while it holds):
+# a Nav2 that died mid-goal never sends the status that ends it.
+NAV_STALE_S = 30.0
 CUE_TTL_S = 30.0
 _TAG = re.compile(r'<[^<>]{1,40}>')
+
+
+def goal_active(status_list):
+    """True when a GoalStatusArray's list has a goal that is still running."""
+    return any(s.status in NAV_ACTIVE for s in status_list)
 
 
 def _norm_text(s):
@@ -121,6 +143,7 @@ class GestureNode(Node):
         g('quiet_after_s', 900.0)
         g('idle_holdoff_s', 60.0)
         g('catch_sources', ['hold', 'vr', 'groot'])
+        g('nav_posture', 'hanging')          # '' leaves the arms alone during goals
         g('back_watch_margin', 0.03)
         g('back_rest_enabled', True)
         g('back_rest', 0.34)
@@ -135,6 +158,7 @@ class GestureNode(Node):
         self.quiet_after = float(p('quiet_after_s'))
         self.idle_holdoff = float(p('idle_holdoff_s'))
         self.catch_sources = list(p('catch_sources'))
+        self.nav_posture = str(p('nav_posture'))
         self.back_margin = float(p('back_watch_margin'))
         self.back_rest_enabled = bool(p('back_rest_enabled'))
         self.back_rest = float(p('back_rest'))
@@ -153,7 +177,8 @@ class GestureNode(Node):
                      back=np.array([[0.34]])) for n in base_post.names()]
         self.collider = Collider(self.robot, safe_poses=safe)
         self.postures = T.Postures(collider=self.collider)
-        for name in (self.active_posture, self.quiet_posture):
+        for name in (self.active_posture, self.quiet_posture) + \
+                ((self.nav_posture,) if self.nav_posture else ()):
             if name not in self.postures.poses:
                 raise ValueError(f'unknown posture {name!r} (postures: {self.postures.names()})')
         self.library = Library(p('clips_dir') or None)
@@ -176,6 +201,10 @@ class GestureNode(Node):
         self.groot_active = False
         self.groot_seen = 0.0
         self.driving_until = 0.0
+        self.nav_goals = {a: False for a in NAV_ACTIONS}
+        self.nav_seen = 0.0        # last base command from nav (any, zeros too)
+        self.nav_until = 0.0       # idle postures wait until then after a goal
+        self.nav_retry_at = 0.0
         # Quiet until someone speaks: the arms stay as bringup left them (folded)
         self.last_activity = -1e9
         self.editor_alive = 0.0
@@ -191,7 +220,11 @@ class GestureNode(Node):
         self.create_subscription(String, 'groot_client/status', self._on_groot,
                                  QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))
         for src in DRIVERS:
-            self.create_subscription(Twist, f'cmd/base/{src}', self._on_drive, be)
+            self.create_subscription(Twist, f'cmd/base/{src}',
+                                     self._on_nav_drive if src == 'nav' else self._on_drive, be)
+        for action in NAV_ACTIONS:
+            self.create_subscription(GoalStatusArray, f'nav/{action}/_action/status',
+                                     lambda m, a=action: self._on_nav_status(a, m), 10)
         self.create_subscription(Speaking, 'speaking', self._on_speaking, be)
         self.create_subscription(Bool, 'vad/speech', self._on_vad, be)
         self.create_subscription(Empty, 'gesture/stop', lambda _m: self.stop('stop'), rel)
@@ -215,7 +248,8 @@ class GestureNode(Node):
             + ', '.join(f'{n} (back >= {self.postures.min_back[n]:.3f} m)'
                         for n in self.postures.names())
             + f'; idle postures {"on" if self.idle_enabled else "off"} '
-            f'({self.active_posture} / {self.quiet_posture} after {self.quiet_after:.0f} s)'
+            f'({self.active_posture} / {self.quiet_posture} after {self.quiet_after:.0f} s'
+            f'{", " + self.nav_posture + " during Nav2 goals" if self.nav_posture else ""})'
             + (f'; back rests at {self.back_rest:.3f} m' if self.back_rest_enabled else ''))
 
     def _info(self, text):
@@ -244,6 +278,18 @@ class GestureNode(Node):
     def _on_drive(self, msg):
         if abs(msg.linear.x) + abs(msg.linear.y) + abs(msg.angular.z) > 1e-3:
             self.driving_until = time.monotonic() + DRIVING_HOLDOFF_S
+
+    def _on_nav_drive(self, msg):
+        self.nav_seen = time.monotonic()
+        self._on_drive(msg)
+
+    def _on_nav_status(self, action, msg):
+        self.nav_goals[action] = goal_active(msg.status_list)
+
+    def _nav_active(self, now=None):
+        """A Nav2 goal runs: counts as driving even while the base waits."""
+        now = now if now is not None else time.monotonic()
+        return any(self.nav_goals.values()) and now - self.nav_seen < NAV_STALE_S
 
     def _on_speaking(self, msg):
         if msg.is_speaking:
@@ -277,9 +323,11 @@ class GestureNode(Node):
             busy = self.watch.fresh(track, BUSY_WITHIN_S)
             if busy:
                 return f'{track.replace("_", " ")} is in use ({", ".join(sorted(busy))})'
-        if any(t in M.ARMS for t in tracks) and not while_driving \
-                and time.monotonic() < self.driving_until:
-            return 'the base is moving'
+        if any(t in M.ARMS for t in tracks) and not while_driving:
+            if time.monotonic() < self.driving_until:
+                return 'the base is moving'
+            if self._nav_active():
+                return 'a Nav2 goal is running'
         return None
 
     # --- playing ---------------------------------------------------------------------
@@ -334,14 +382,15 @@ class GestureNode(Node):
         self._publish_status()
         return (False, why, 0.0, 0)
 
-    def _rest(self, posture, arms, origin, quiet=False, use_clip=True):
+    def _rest(self, posture, arms, origin, quiet=False, use_clip=True, while_driving=False):
         """Arms to a rest posture. Plays the posture's clip (``rest_<posture>``,
         editable in the gesture editor) when there is one; the back watch, which
-        can't wait, passes ``use_clip=False`` for the direct move."""
+        can't wait, passes ``use_clip=False`` for the direct move. The nav
+        posture passes ``while_driving``: it is wanted because he drives."""
         if posture not in self.postures.poses:
             return (False, f'no posture {posture!r}; postures: {", ".join(self.postures.names())}',
                     0.0, 0)
-        why = self._blocked(list(arms))
+        why = self._blocked(list(arms), while_driving)
         if why:
             return self._refuse(f'rest:{posture}', why, origin) if not quiet else (False, why, 0.0, 0)
         cur = self.perf.current()
@@ -573,9 +622,14 @@ class GestureNode(Node):
                     self.get_logger().warn(f'back going to {back_cmd:.2f} m: folding the '
                                            f'hanging arm(s) ({", ".join(hanging)})')
                 return
+            if self._nav_active(now):
+                self.nav_until = now + self.idle_holdoff
+                if self.nav_posture and now >= self.nav_retry_at:
+                    self._nav_rest(cur, back, free, now)
+                return
             if now < self.idle_retry_at:
                 return
-            if now - self.editor_alive < 10.0 or now < self.driving_until:
+            if now - self.editor_alive < 10.0 or now < self.driving_until or now < self.nav_until:
                 return
             # Back to its rest height once nothing has driven it for a while
             # (a task, VR, servotool or a held item left it elsewhere)
@@ -606,6 +660,23 @@ class GestureNode(Node):
             if not ok:
                 self._info(f'idle posture {want}: {why}')
                 self.idle_retry_at = now + 30.0
+
+    def _nav_rest(self, cur, back, free, now):
+        """During a Nav2 goal: free arms not yet in the nav posture go there."""
+        posture = self.nav_posture
+        arms = [a for a in free if self.postures.classify(a, cur[a]) != posture]
+        if not arms or now - self.editor_alive < 10.0:
+            return
+        # With the back watch's margin, so the two can't take turns
+        need = self.postures.min_back.get(posture, 0.0) + self.back_margin
+        if back < need:
+            self._info(f'nav posture {posture}: the back is at {back:.2f} m, needs {need:.2f}')
+            self.nav_retry_at = now + 5.0
+            return
+        ok, why, _, _ = self._rest(posture, arms, 'nav goal', quiet=True, while_driving=True)
+        if not ok:
+            self.get_logger().warn(f'nav posture {posture}: {why}', throttle_duration_sec=30.0)
+            self.nav_retry_at = now + 5.0
 
     def _publish_status(self):
         cur = self.perf.measured()

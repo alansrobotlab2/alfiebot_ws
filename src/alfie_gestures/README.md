@@ -176,7 +176,8 @@ sends the rest of that gesture home, and never resumes it.
 It refuses a gesture when:
 - the e-stop is latched or a GR00T task runs;
 - a track the gesture needs is held by a higher source;
-- it moves the arms while the base drives (unless `while_driving`);
+- it moves the arms while the base drives or a Nav2 goal runs, even while
+  Nav2 waits (unless `while_driving`);
 - it would collide from where the robot is.
 
 Arms are only let go of at a rest posture. The postures are limp-stable, so
@@ -187,8 +188,14 @@ turns the torque off: no holding current, no heat.
   someone has spoken or Alfie has, `quiet_posture` (folded) after `quiet_after_s`
   (15 min) of quiet. At boot the arms stay folded until someone speaks. Changes
   wait until the arms have been free for `idle_holdoff_s` (60 s), the base is
-  still, and the gesture editor holds nothing (it says so on
+  still, no Nav2 goal has run for `idle_holdoff_s`, and the gesture editor holds nothing (it says so on
   `gesture/editor/alive` while it holds control or moves the arms).
+- **Nav posture** (`nav_posture`, hanging; `''` to leave the arms alone):
+  while a Nav2 goal runs, free arms go there through the `rest_hanging` clip
+  (played while driving) and stay. Folded forearms reach past the footprint
+  Nav2 plans with and into the camera's view of the floor ahead, and they sag
+  under the base's stops. A goal counts only while nav's base commands keep
+  coming (30 s), so a Nav2 that died mid-goal doesn't freeze the idle postures.
 - **Catch:** when VR, a held item or GR00T lets go of an arm that is still
   torqued away from rest (`catch_sources`), the arm is taken before its board's
   watchdog drops it and settled to the nearest posture. servotool and the editor
