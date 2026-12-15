@@ -18,6 +18,13 @@ fail *resumed* when its node dies; e-stop must fail *stopped*):
     - set   via topic  `estop`        (std_msgs/Empty, RELIABLE + TRANSIENT_LOCAL)
     - clear via service `estop_reset`  (std_srvs/Trigger) — the only way to clear
     - state on topic   `estop_state`   (std_msgs/Bool, latched)
+A latched publisher replays its last `estop` to every new subscriber, so a mux
+restarted long after a stop was reset would come up stopped by it. For its
+first estop_replay_window_sec the mux ignores a stop sent more than
+estop_replay_grace_sec before it started (a stop sent while it was down still
+counts). The source time comes from the message info, which rclpy's events
+executor can't deliver: `estop` is subscribed on a small side node that no
+executor spins, and taken from it on each forward tick (<= one tick of delay).
 While latched, all cmd/* inputs are ignored and the mux actively drives a stop
 (hold at current pose, or limp) every tick. After reset, the resume fence ignores
 any source whose last message predates the reset, so commanders must publish fresh
@@ -32,6 +39,7 @@ RobotLowState for GR00T data capture).
 Config: alfie_bringup/config/command_mux.yaml (overrides the built-in defaults).
 """
 
+import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
@@ -172,6 +180,9 @@ class CommandMuxNode(Node):
         self.estop_hold_speed = float(self._p('estop_hold_speed', 1.0))
         self.estop_back_accel = float(self._p('estop_back_accel', 0.05))
         self.resume_fence = bool(self._p('resume_fence', True))
+        self.estop_replay_grace_ns = int(float(self._p('estop_replay_grace_sec', 5.0)) * 1e9)
+        self.estop_replay_window_ns = int(float(self._p('estop_replay_window_sec', 30.0)) * 1e9)
+        self.start_wall_ns = time.time_ns()  # wall clock: what source timestamps use
 
         # Base velocity / acceleration limits (<= 0 disables that limit)
         self.base_max_linear_vel = float(self._p('base_max_linear_vel', 0.6))
@@ -213,7 +224,19 @@ class CommandMuxNode(Node):
         self.current_cmd_vel_pub = self.create_publisher(Twist, 'low/current_cmd_vel', self.qos_cmd)
 
         # ---- E-stop wiring --------------------------------------------------
-        self.create_subscription(Empty, 'estop', self._on_estop, qos_latched)
+        # On a side node no executor spins, taken in _drain_estop: the replay
+        # check needs the message info (source time), which the events executor
+        # can't pass. No global arguments: the launch's __node remap would give
+        # it this node's name. Depth 10: several publishers' replays and a live
+        # stop can land between two ticks.
+        self._estop_node = rclpy.create_node(
+            'command_mux_estop', namespace=self.get_namespace(), context=self.context,
+            use_global_arguments=False, start_parameter_services=False)
+        self._estop_sub = self._estop_node.create_subscription(
+            Empty, 'estop', lambda _m: None,
+            QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                       history=HistoryPolicy.KEEP_LAST))
         self.estop_state_pub = self.create_publisher(Bool, 'estop_state', qos_latched)
         self.create_service(Trigger, 'estop_reset', self._on_reset)
         self.create_subscription(
@@ -370,6 +393,7 @@ class CommandMuxNode(Node):
     # ========================================================================
 
     def _forward(self) -> None:
+        self._drain_estop()
         if self.estopped:
             self._publish_estop_commands()
             return
@@ -454,6 +478,32 @@ class CommandMuxNode(Node):
     # ========================================================================
     # E-stop
     # ========================================================================
+
+    def _drain_estop(self) -> None:
+        """Handle every `estop` waiting on the side node (as rclpy's executors and
+        wait_for_message take them)."""
+        sub = self._estop_sub
+        for _ in range(20):
+            with sub.handle:
+                taken = sub.handle.take_message(sub.msg_type, sub.raw)
+            if taken is None:
+                return
+            self._on_estop_msg(*taken)
+
+    def _on_estop_msg(self, msg: Empty, info) -> None:
+        now = time.time_ns()
+        age = self.start_wall_ns - info['source_timestamp']
+        if (age > self.estop_replay_grace_ns
+                and now - self.start_wall_ns < self.estop_replay_window_ns):
+            self.get_logger().info(
+                f'ignoring an e-stop sent {age / 1e9:.0f} s before this mux started '
+                '(a latched sample, replayed)')
+            return
+        self._on_estop(msg)
+
+    def destroy_node(self):
+        self._estop_node.destroy_node()
+        return super().destroy_node()
 
     def _on_estop(self, _msg: Empty) -> None:
         if not self.estopped:
