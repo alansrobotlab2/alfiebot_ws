@@ -74,7 +74,9 @@ rest of the time. It does not drive the base.
   fresh source and, if there is none, the module firmware watchdog torques the
   servos off ~500 ms later — a held arm falls. Same as any commander dying.
   Lower the arm before releasing.
-* **E-stop** is always one click away and latches in the mux. Reset is a
+* **E-stop** is always one click away and latches in the mux. The arms and head
+  go limp, the base stops and the back holds; every held subsystem is released,
+  whoever engaged the stop. Reset is a
   deliberate `estop_reset` service call; the mux's resume fence then ignores any
   source that hasn't published since.
 * Commanded values are clamped server-side to the URDF joint limits and to

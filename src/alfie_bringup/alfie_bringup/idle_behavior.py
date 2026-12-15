@@ -378,6 +378,12 @@ class IdleBehaviorNode(Node):
             self.create_subscription(Empty, 'barge_in', lambda _m: self._eye_ack(), qos)
             self.create_subscription(Empty, 'barge_in/soft', lambda _m: self._eye_ack(), qos)
         self.head_pub = self.create_publisher(HeadCmd, 'cmd/head/idle', qos)
+        self.estopped = False        # command_mux's latch: the head is limp
+        self.create_subscription(
+            Bool, 'estop_state', self._on_estop_state,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                       history=HistoryPolicy.KEEP_LAST))
         self.booting = False         # robot_init initializing / waiting_groot
         self.boot_t0 = 0.0
         self.eye_ready_t0 = None     # start of the ready flashes
@@ -620,8 +626,13 @@ class IdleBehaviorNode(Node):
     def _on_higher_source(self, _msg: HeadCmd) -> None:
         self.higher_seen = self._now()
 
+    def _on_estop_state(self, msg: Bool) -> None:
+        self.estopped = bool(msg.data)
+
     def _outranked(self, now: float) -> bool:
-        return now - self.higher_seen < self.higher_timeout
+        """Not ours to move: a higher source has the head, or the e-stop is
+        latched (the head is limp; track it, so a reset resumes from there)."""
+        return self.estopped or now - self.higher_seen < self.higher_timeout
 
     def _settled(self, now: float) -> bool:
         if self.cur is None or self.target is None:

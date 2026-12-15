@@ -25,8 +25,8 @@ stalls the servo rather than forcing through it). A joint that trails its
 setpoint by more than stuck_tolerance for stuck_sec, or misses its goal by
 settle_sec after the ramp ends, fails the sequence. So does a back fault code, a
 failed calibration, a board going silent, or the e-stop engaging. On failure the
-mux e-stop is latched (estop_on_failure) so everything holds where it stopped,
-error_sound plays, and the node exits non-zero. The back is never calibrated after an arm failure.
+mux e-stop is latched (estop_on_failure) so everything stops (arms and head limp,
+back held), error_sound plays, and the node exits non-zero. The back is never calibrated after an arm failure.
 
 On success the node stops publishing: the head falls back to the idle behavior,
 and the arm boards' 500 ms watchdog lets the arms go limp in the tuck. With

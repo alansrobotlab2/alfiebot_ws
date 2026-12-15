@@ -320,6 +320,10 @@ class ServoBridge:
     def _on_estop_state(self, msg: Bool) -> None:
         with self._lock:
             self.estop_engaged = bool(msg.data)
+            if self.estop_engaged:
+                # Whoever engaged it: the servos are limp and fall, so a target
+                # kept through the stop would snap them back on the reset.
+                self.release_all('e-stop engaged')
 
     # ======================================================================
     # Feedback helpers

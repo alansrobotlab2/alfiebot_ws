@@ -155,3 +155,25 @@ def test_another_head_source_takes_over():
     assert sim.az == 0.0
     sim.run(1.0)
     assert sim.node.turn is None
+
+
+def test_estop_lets_the_head_fall_and_resumes_from_there():
+    sim = Sim(0.0)
+    node = sim.node
+    sim.run(0.5)
+    sent = []
+    node.head_pub = types.SimpleNamespace(publish=sent.append)
+    node._on_estop_state(types.SimpleNamespace(data=True))
+    servo = lambda v: types.SimpleNamespace(current_location=v)  # noqa: E731
+    fallen = types.SimpleNamespace(servos=[servo(0.2), servo(0.6), servo(0.0)])
+    for _ in range(50):
+        sim.t += DT
+        node._on_head_state(fallen)
+        node._tick_attend()
+    assert sent == [], 'nothing sent while stopped'
+    assert node.sp[:2] == pytest.approx([0.2, 0.6])
+    node._on_estop_state(types.SimpleNamespace(data=False))
+    sim.t += DT
+    node._tick_attend()
+    first = [s.target_location for s in sent[0].servos[:2]]
+    assert first == pytest.approx([0.2, 0.6], abs=0.05), 'no snap back to the old pose'

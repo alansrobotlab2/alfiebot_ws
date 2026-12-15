@@ -622,3 +622,22 @@ def test_body_timer_firing_is_an_event_and_timers_are_listed():
     time.sleep(0.02)
     node.timers[2]()
     assert events == ["the tea timer went off"]
+
+
+def test_estop_ends_the_hold():
+    """The arms go limp on an e-stop: a reset must not swing them back up."""
+    from alfie_msgs.msg import RobotLowState
+    from alfie_agent.body import Body
+    node, stop = FakeNode(), [False]
+    b = Body(node, announce=lambda t: None, estopped=lambda: stop[0])
+    b._low_state = (time.monotonic(), RobotLowState())
+    assert b.start_hold() == "ok" and b.holding()
+    sent = b.hold_pubs[0].msgs
+    assert sent
+    stop[0] = True
+    time.sleep(0.2)
+    assert not b.holding()
+    n = len(sent)
+    stop[0] = False                     # the reset
+    time.sleep(0.2)
+    assert len(sent) == n

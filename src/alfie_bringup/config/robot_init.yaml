@@ -52,7 +52,7 @@
     back_tolerance: 0.005        # m
     back_timeout_margin: 10.0    # s beyond height / speed
 
-    # Latch the command_mux e-stop on any failure (holds everything in place).
+    # Latch the command_mux e-stop on any failure (arms and head limp, back held).
     estop_on_failure: true
 
     # GR00T: with wait_for_groot (set by alfie_bringup from launch_groot) the

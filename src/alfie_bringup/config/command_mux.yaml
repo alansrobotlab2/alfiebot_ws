@@ -37,7 +37,10 @@
     head_max_torque: 500.0         # same cap on the head servos
 
     # E-stop behavior
-    estop_hold: true               # true = hold at current pose; false = limp (torque off)
+    # false = the arms, grippers and head go limp (torque off): they fall, and an
+    # item in hand is dropped. true = they hold the current pose. The base stops
+    # and the back is held in both: unpowered, the back would drop.
+    estop_hold: false
     # Eyes alternate left/right while latched: a dim blink reads as "stopped but
     # powered" from a distance, where a steady stare looked like normal running.
     estop_eye_pwm: 1               # duty of the lit eye (0..4095); 0 = dark

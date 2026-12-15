@@ -26,9 +26,13 @@ counts). The source time comes from the message info, which rclpy's events
 executor can't deliver: `estop` is subscribed on a small side node that no
 executor spins, and taken from it on each forward tick (<= one tick of delay).
 While latched, all cmd/* inputs are ignored and the mux actively drives a stop
-(hold at current pose, or limp) every tick. After reset, the resume fence ignores
-any source whose last message predates the reset, so commanders must publish fresh
-setpoints (prevents snap-to-stale-target).
+every tick: the arms, grippers and head go limp (estop_hold: true holds them at
+the current pose instead), the base stops. The back is held either way: BackCmd
+has no torque switch, and its gearbox back-drives, so an unpowered back would
+drop the whole upper body. After reset, the resume fence ignores any source whose
+last message predates the reset, so commanders must publish fresh setpoints. The
+arms have fallen meanwhile: a source must start again from the measured pose, not
+from the target it had before the stop (prevents snap-to-stale-target).
 
 Base velocity limiting: the winning base Twist is clamped to base_max_*_vel and
 slewed at base_max_*_accel before it reaches low/mecanumdrive, whichever source
@@ -69,7 +73,7 @@ ARM_GRIPPER_INDEX = 5   # ArmCmd.joint_cmd order: ..., wrist_roll, gripper
 # firmware turns 0 into full torque.
 SERVO_TORQUE_FULL = 1000.0
 
-# Servo slices in RobotLowState.servo_state (for e-stop hold-at-current-pose)
+# Servo slices in RobotLowState.servo_state (for the estop_hold e-stop)
 LEFT_ARM_SLICE = slice(0, NUM_ARM_SERVOS)                                  # 0-5
 RIGHT_ARM_SLICE = slice(NUM_ARM_SERVOS, 2 * NUM_ARM_SERVOS)                # 6-11
 HEAD_SLICE = slice(2 * NUM_ARM_SERVOS, 2 * NUM_ARM_SERVOS + NUM_HEAD_SERVOS)  # 12-14
@@ -174,7 +178,7 @@ class CommandMuxNode(Node):
         self.arm_max_torque = float(self._p('arm_max_torque', SERVO_TORQUE_FULL))
         self.gripper_max_torque = float(self._p('gripper_max_torque', 200.0))
         self.head_max_torque = float(self._p('head_max_torque', 500.0))
-        self.estop_hold = bool(self._p('estop_hold', True))
+        self.estop_hold = bool(self._p('estop_hold', False))
         self.estop_eye_pwm = int(self._p('estop_eye_pwm', 1))
         self.estop_eye_flash_hz = float(self._p('estop_eye_flash_hz', 1.0))
         self.estop_hold_speed = float(self._p('estop_hold_speed', 1.0))
@@ -195,7 +199,7 @@ class CommandMuxNode(Node):
         # ---- E-stop state ---------------------------------------------------
         self.estopped = False
         self.reset_ns = 0            # resume-fence cutoff
-        self.state: Optional[RobotLowState] = None  # latest pose (for hold)
+        self.state: Optional[RobotLowState] = None  # latest pose (for the e-stop holds)
 
         # ---- QoS profiles ---------------------------------------------------
         self.qos_cmd = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
@@ -550,9 +554,17 @@ class CommandMuxNode(Node):
         self._reset_base_slew()
         self.pub['base'].publish(Twist())
 
-        hold = self.estop_hold and self.state is not None
-        if hold:
-            st = self.state
+        st = self.state
+        if st is not None:
+            # Back: stop where it is now. Without this it would run on to its last
+            # setpoint until its firmware watchdog brakes it (500 ms).
+            bc = BackCmd()
+            bc.position = st.back_state.current_position
+            bc.velocity = 0.0
+            bc.acceleration = self.estop_back_accel
+            self.pub['back'].publish(bc)
+
+        if self.estop_hold and st is not None:
             la = ArmCmd(); la.joint_cmd = self._cap_arm_torque(
                 self._hold_servos(st.servo_state[LEFT_ARM_SLICE]))
             ra = ArmCmd(); ra.joint_cmd = self._cap_arm_torque(
@@ -564,15 +576,8 @@ class CommandMuxNode(Node):
             head.servos = self._cap_head_torque(self._hold_servos(st.servo_state[HEAD_SLICE]))
             head.eye_pwm = self._estop_eye_pwm()
             self.pub['head'].publish(head)
-
-            bc = BackCmd()
-            bc.position = st.back_state.current_position
-            bc.velocity = 0.0
-            bc.acceleration = self.estop_back_accel
-            self.pub['back'].publish(bc)
         else:
-            # Limp: torque off arms + head. Back is starved so its firmware
-            # watchdog holds the actuator at its current position.
+            # Limp: torque off the arms, grippers and head.
             la = ArmCmd(); la.joint_cmd = [self._disabled_servo() for _ in range(NUM_ARM_SERVOS)]
             ra = ArmCmd(); ra.joint_cmd = [self._disabled_servo() for _ in range(NUM_ARM_SERVOS)]
             self.pub['left_arm'].publish(la)

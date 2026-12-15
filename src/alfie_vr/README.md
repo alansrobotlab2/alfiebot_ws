@@ -27,7 +27,7 @@ The node publishes to the per-subsystem command_mux inputs `/alfie/cmd/<subsyste
 - A device counts as lost when no data has arrived for `link_timeout` (0.3 s). The browser also sends an explicit release when the XR session ends, the page is hidden, or a controller disconnects. Closing the websocket releases immediately.
 - On claim, targets are seeded from the measured pose (`/alfie/robotlowstate`), so nothing moves until you move.
 - Published arm and head joint targets are rate-limited to `max_joint_speed` (4 rad/s). Joint targets are clamped to the URDF limits; head targets to `head_*_limit`.
-- **E-stop** (`/alfie/estop_state`): VR input is ignored and every claimed subsystem holds the measured pose, so after reset VR resumes from where the robot actually is.
+- **E-stop** (`/alfie/estop_state`): VR input is ignored, and the arms and head go limp (the back holds). The targets follow the measured pose meanwhile, so after reset VR resumes from where the robot actually is.
 - `hold_timeout < 0` (default) holds arms/back until a new VR session takes over. A positive value releases them after that many seconds without VR input. Note that released arms go limp (firmware watchdog) unless another source commands them.
 
 ## VR Controller Mapping

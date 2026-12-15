@@ -834,7 +834,7 @@ class GrootClientNode(Node):
         if self._robot_estopped and self._state not in (ClientState.IDLE,
                                                         ClientState.E_STOP):
             self.get_logger().warn('Robot e-stop engaged: stopping inference')
-            # No servo-disable: the mux is holding the pose (and a held can).
+            # No servo-disable: the mux has the servos limp already.
             self._deactivate(send_stop=False, reason='estop')
 
     def _estop_callback(self, msg: Bool):

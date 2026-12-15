@@ -216,7 +216,7 @@ class Performer:
         return bool(ids)
 
     def drop(self, why='dropped'):
-        """Stop publishing everything at once (e-stop: the mux holds the pose)."""
+        """Stop publishing everything at once (e-stop: the mux has the servos limp)."""
         for pid, name in self.playing().items():
             self.events.append((pid, name, why))
         self.lanes.clear()

@@ -1116,7 +1116,7 @@ class Body:
     def start_hold(self):
         """Hold the arms and back where they are (an item in hand) on the mux's
         ``hold`` source, then stand the policy client down: its servo disable
-        no longer reaches the arms. Lasts until release_hold."""
+        no longer reaches the arms. Lasts until release_hold or the e-stop."""
         with self._lock:
             low = self._low_state[1] if self._fresh(self._low_state) else None
         if low is None:
@@ -1140,7 +1140,14 @@ class Body:
     def _hold_loop(self, hold):
         while not hold["stop"].wait(0.02):
             if self._estopped():
-                continue
+                # The arms are limp and the item has fallen: end the hold, or a
+                # reset would swing the arms back up to it.
+                with self._lock:
+                    if self._hold is hold:
+                        self._hold = None
+                self.node.get_logger().warn('e-stop: the hold is over')
+                self._event("dropped what you were holding, because the e-stop engaged")
+                return
             j, g = hold["joints"], hold["grip"]
             arms = []
             for side, grip in ((j[0:5], g[0]), (j[6:11], g[1])):

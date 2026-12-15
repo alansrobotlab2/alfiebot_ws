@@ -505,9 +505,10 @@ class AlfieTeleopVRNode(Node):
     def estop_state_callback(self, msg: Bool):
         """React to the command_mux e-stop latch.
 
-        While latched, VR input is ignored and every claimed subsystem holds the
-        measured pose, so after reset VR resumes from where the robot actually is
-        (the mux's resume fence then admits our fresh hold commands).
+        While latched, VR input is ignored and the targets of every claimed
+        subsystem follow the measured pose (control_tick): the arms and head are
+        limp and fall, so after reset VR resumes from where the robot actually is
+        (the mux's resume fence then admits our fresh commands).
         """
         engaged = bool(msg.data)
         with self.cmd_lock:
@@ -516,7 +517,7 @@ class AlfieTeleopVRNode(Node):
                 if state is not None:
                     self._hold_current_pose(state)
                 self.cmd_vel = Twist()
-                self.get_logger().warn('E-stop latched: VR holding current pose')
+                self.get_logger().warn('E-stop latched: VR input ignored')
             elif not engaged and self.estop_active:
                 for arm in self.arms.values():
                     if arm is not None:
@@ -550,7 +551,9 @@ class AlfieTeleopVRNode(Node):
             self._update_link_state(goals, now)
             self._update_mode(state, now)
             # OBSERVE: GR00T drives; VR input other than the takeover click is ignored
-            if state is not None and not self.estop_active and self.mode != 'OBSERVE':
+            if state is not None and self.estop_active:
+                self._hold_current_pose(state)    # limp: keep up with where they fall
+            elif state is not None and self.mode != 'OBSERVE':
                 self._apply_vr_input(goals, state, dt)
             self._publish(now, dt)
 

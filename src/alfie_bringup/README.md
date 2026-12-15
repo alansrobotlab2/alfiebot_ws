@@ -156,6 +156,16 @@ EKF got no gyro at all.
 A group that crash-loops gives up after 5 starts in 5 minutes and shows
 `failed`; `alfie start <group>` tries again.
 
+### What the e-stop does
+
+However it is engaged (stop button, joystick, a tool, a fault trip), command_mux
+latches it: the arms, grippers and head go limp, the base stops and the back
+holds its height. The arms fall, and an item in hand is dropped. The back is not
+relaxed on purpose: its gearbox back-drives, so without power the whole upper
+body would come down. `estop_hold: true` in `config/command_mux.yaml` makes the
+arms and head hold their pose instead. After a reset every source starts again
+from where the arms and head are, not from where they were before the stop.
+
 ### robot_init failed
 
 `alfie@init` shows `failed` and the e-stop is latched. Inspect the robot,
