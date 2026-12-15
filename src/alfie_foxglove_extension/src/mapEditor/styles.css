@@ -1,0 +1,308 @@
+/* Map Editor panel. Everything is scoped under .mapedit. */
+
+.mapedit {
+  --bg: #15171c;
+  --panel: #1c1f26;
+  --line: #2c313b;
+  --text: #e3e6ec;
+  --muted: #8d95a3;
+  --accent: #5b8def;
+  --bad: #ef5b5b;
+  --warn: #e0a93b;
+  --ok: #3fb96f;
+  --hover: #232733;
+  position: relative;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font:
+    12.5px/1.4 system-ui,
+    -apple-system,
+    "Segoe UI",
+    sans-serif;
+}
+
+.mapedit[data-theme="light"] {
+  --bg: #f6f7f9;
+  --panel: #ffffff;
+  --line: #dde1e7;
+  --text: #1d2229;
+  --muted: #6b7380;
+  --accent: #2f6fe0;
+  --bad: #d64545;
+  --warn: #b7791f;
+  --ok: #1f9d55;
+  --hover: #eef1f5;
+}
+
+.mapedit .me-app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  outline: none;
+}
+
+.mapedit .me-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 6px 8px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+
+.mapedit .me-group {
+  display: flex;
+  gap: 2px;
+}
+
+.mapedit .me-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.mapedit .me-btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.mapedit .me-btn.on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, var(--bg));
+}
+
+.mapedit .me-btn.primary:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+
+.mapedit .me-btn.danger {
+  border-color: var(--bad);
+  background: var(--bad);
+  color: #fff;
+}
+
+.mapedit .me-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.mapedit .me-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  border: 1px solid rgb(128 128 128 / 60%);
+}
+
+.mapedit .me-cls-free .me-swatch {
+  background: rgb(228 231 235);
+}
+
+.mapedit .me-cls-wall .me-swatch {
+  background: rgb(22 24 28);
+}
+
+.mapedit .me-cls-soft .me-swatch {
+  background: rgb(236 150 40);
+}
+
+.mapedit .me-cls-raw .me-swatch {
+  background: linear-gradient(135deg, rgb(228 231 235) 50%, rgb(22 24 28) 50%);
+}
+
+.mapedit .me-field,
+.mapedit .me-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.mapedit select,
+.mapedit .me-num {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font: inherit;
+  padding: 2px 4px;
+}
+
+.mapedit .me-num {
+  width: 52px;
+}
+
+.mapedit input[type="range"] {
+  width: 110px;
+}
+
+.mapedit .me-muted {
+  color: var(--muted);
+}
+
+.mapedit .me-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+}
+
+.mapedit .me-banners {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 8px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+
+.mapedit .me-banner {
+  padding: 3px 8px;
+  border-left: 3px solid var(--warn);
+}
+
+.mapedit .me-banner.bad {
+  border-left-color: var(--bad);
+}
+
+.mapedit .me-canvas-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: #30343b;
+}
+
+.mapedit .me-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  cursor: crosshair;
+}
+
+.mapedit .me-canvas.tool-pan {
+  cursor: grab;
+}
+
+.mapedit .me-canvas.tool-brush {
+  cursor: none;
+}
+
+.mapedit .me-legend {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  display: flex;
+  gap: 10px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  background: rgb(0 0 0 / 55%);
+  color: #fff;
+  font-size: 11px;
+  pointer-events: none;
+}
+
+.mapedit .me-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.mapedit .me-legend i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  border: 1px solid rgb(255 255 255 / 40%);
+}
+
+.mapedit .me-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  padding: 4px 8px;
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+}
+
+.mapedit .me-dirty {
+  color: var(--warn);
+}
+
+/* The overlay: dialogs and toasts, above the panel. */
+.mapedit .me-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.mapedit .me-modal-bg {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgb(0 0 0 / 45%);
+  pointer-events: auto;
+  z-index: 10;
+}
+
+.mapedit .me-modal {
+  width: min(420px, calc(100% - 24px));
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 14px 16px;
+  box-shadow: 0 10px 30px rgb(0 0 0 / 35%);
+}
+
+.mapedit .me-modal h3 {
+  margin: 0 0 8px;
+  font-size: 15px;
+}
+
+.mapedit .me-modal p {
+  margin: 0 0 8px;
+  color: var(--muted);
+}
+
+.mapedit .me-modal-btns {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.mapedit .me-toasts {
+  position: absolute;
+  right: 12px;
+  bottom: 60px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  z-index: 20;
+}
+
+.mapedit .me-toast {
+  max-width: 360px;
+  padding: 7px 11px;
+  border-radius: 6px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--ok);
+  box-shadow: 0 4px 14px rgb(0 0 0 / 25%);
+}
+
+.mapedit .me-toast.bad {
+  border-left-color: var(--bad);
+}

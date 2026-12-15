@@ -74,3 +74,14 @@ export function robotHostname(
   }
   return undefined;
 }
+
+/** RTAB-Map's 2D grid and the map_filter node's cleaned copy of it (alfie_nav), nav_msgs/OccupancyGrid. */
+export const MAP_TOPIC = "/alfie/nav/map";
+export const MAP_PLANNING_TOPIC = "/alfie/nav/map_planning";
+/** The guard's keepout mask (alfie_nav), nav_msgs/OccupancyGrid, 100 = keep out. */
+export const KEEPOUT_MASK_TOPIC = "/alfie/nav/keepout_mask";
+/** map_filter: std_msgs/String JSON state (latched), requests and replies; robot pose (PoseStamped). */
+export const MAP_EDITOR_STATE_TOPIC = "/alfie/nav/map_editor/state";
+export const MAP_EDITOR_REQUEST_TOPIC = "/alfie/nav/map_editor/request";
+export const MAP_EDITOR_REPLY_TOPIC = "/alfie/nav/map_editor/reply";
+export const MAP_EDITOR_POSE_TOPIC = "/alfie/nav/map_editor/pose";

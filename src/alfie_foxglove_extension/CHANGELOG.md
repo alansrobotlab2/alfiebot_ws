@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.0
+
+- Map Editor panel: cleans the Nav2 planning map by hand. Shows RTAB-Map's
+  grid (/alfie/nav/map) raw, cleaned or as a diff on a 2D canvas (pan, zoom,
+  no WebGL), with brush and rectangle tools for free / wall / soft / raw, a
+  speck-filter size with a live preview of what it removes, undo / redo, save
+  and revert, the robot's pose and the keepout zones (read-only). The preview
+  is the map_filter node's own algorithm, and the panel warns if what the node
+  published differs from it. Talks to map_filter (alfie_nav, in nav_helpers)
+  over the bridge on /alfie/nav/map_editor/{state,request,reply,pose}; needs
+  the alfie_nav of the same change.
+
 ## 0.6.1
 
 - Gesture Editor: the 3D robot takes the URDF colours as sRGB, as Foxglove's

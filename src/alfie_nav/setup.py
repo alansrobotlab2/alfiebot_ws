@@ -28,5 +28,6 @@ setup(
         'explore = alfie_nav.explore_node:main',
         'guard = alfie_nav.guard_node:main',
         'nav_helpers = alfie_nav.nav_helpers:main',
+        'map_filter = alfie_nav.map_filter_node:main',
     ]},
 )

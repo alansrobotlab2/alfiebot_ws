@@ -9,6 +9,7 @@ Custom Foxglove panels for Alfie, packaged as one Foxglove extension.
 | Servo Tool | `alfie_tools` servotool node (HTTP API + SSE, port 7870) |
 | Gesture Editor | `alfie_gestures` gesture_editor node (HTTP API + SSE, port 7890) |
 | Alfie Services | `alfie_bringup` service_manager node (topics over the Foxglove bridge) |
+| Map Editor | `alfie_nav` map_filter node, in nav_helpers (topics over the Foxglove bridge) |
 
 Servo Tool and Gesture Editor are the only front ends of their nodes: the
 nodes serve an API and no page of their own. The episode manager, servotool
@@ -169,6 +170,43 @@ moves the arms and back, `hw` drops the boards for a few seconds, `foxglove`
 disconnects the panel until it reconnects). Stopping `foxglove`, or
 everything, isn't offered: it would cut the panel off. Use `alfie` in a shell
 for those.
+
+## Map Editor panel
+
+Cleans the map Nav2's global planner uses (alfie_nav README, "Map editor"):
+RTAB-Map's 2D grid with the speck filter and hand edits that the map_filter
+node applies before republishing it as `/alfie/nav/map_planning`. Nothing to
+configure: map_filter runs inside `nav_helpers` whenever Nav2 does
+(`alfie@nav`), and everything goes over the bridge as topics, like Alfie
+Services (`clientPublish` must be on; it is).
+
+- **Views**: Raw (RTAB-Map's grid; red = what the speck filter would remove),
+  Cleaned (what the planner will get; edited cells tinted when **Edits** is
+  on), Diff (red removed, blue added wall, orange soft, teal unknown made free).
+- **Tools**: Brush (size in cells) and Rect, painting **Free** (erase),
+  **Wall** (lethal), **Soft** (furniture: a cost the planner avoids when
+  there is room) or **Raw** (back to RTAB-Map's value, speck filter undone:
+  keep a real chair leg). Later strokes win.
+- **Specks ≤ N**: occupied blobs of at most N cells become free (0 = off);
+  shows how many blobs and cells that removes.
+- **Undo / Redo / Revert / Save**: nothing reaches the robot until Save, which
+  writes `~/alfie_maps/<map>.mapedits.json` and republishes the planning map at
+  once. If the file changed on the robot meanwhile, the panel says so and the
+  save is refused; Revert loads it.
+- The robot is the green arrow (`/alfie/nav/map_editor/pose`, grey when
+  stale); no-go zones (`/alfie/nav/keepout_mask`) are purple, read-only
+  (**Keepout**). A red banner means the published planning map differs from
+  the preview, or the node suspended the edits because the map was rebuilt.
+
+Mouse: wheel zooms about the cursor, middle/right drag (or Space + drag, or the
+Pan tool) pans. Keys while the panel has focus: B brush, R rect, H pan, 1-4
+free / wall / soft / raw, [ ] brush size, V cycle views, F fit, K keepout,
+Ctrl+Z / Ctrl+Shift+Z undo / redo, Ctrl+S save, Esc cancel a stroke.
+
+The planner only uses the cleaned map once the global costmap's static layer
+reads `/alfie/nav/map_planning` with `trinary_costmap: false` (alfie_nav
+README); until then the editor still saves, and only the planning topic
+changes.
 
 ## AlfieVR panel
 
