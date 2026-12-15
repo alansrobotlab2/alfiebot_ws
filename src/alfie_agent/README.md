@@ -600,7 +600,11 @@ name per tracked face.
   Alfie say a short time-of-day hello (`conversation.greeting`), but only when
   idle: no turn or speech, nobody talking, no task or GR00T run, no e-stop. A
   greeting it can't say within 15 s is dropped. `greet_enabled` (`true`) turns
-  greetings off.
+  greetings off. Like any unprompted line that leaves him listening (timers,
+  task notices), the greeting opens a proper conversation (full prompt, as a
+  wake would) and the next turn is told he said it (`conversation.greeting_note`),
+  so "Good morning, Alfie" is taken as greeting him back, not as a fresh hello.
+  The follow-up window runs from the end of the line.
 
 ## Attention
 

@@ -39,6 +39,15 @@ def test_first_clause_is_cut_early_at_a_comma():
     assert got[0] == "The forecast for tomorrow,"
 
 
+def test_a_short_tail_after_the_comma_is_not_cut_off():
+    # "Good morning, / Alan!" as two clauses paused before the name.
+    for size in (1, 3, 50):
+        assert _clauses("<g:wave> Good morning, Alan!", size) == [
+            "<g:wave> Good morning, Alan!"]
+        assert _clauses("Good afternoon, Alan! How did the test run go?", size) == [
+            "Good afternoon, Alan!", "How did the test run go?"]
+
+
 def test_short_later_clauses_are_joined():
     assert _clauses("Here is the answer to that. Yes. It is four.") == [
         "Here is the answer to that.", "Yes. It is four."]

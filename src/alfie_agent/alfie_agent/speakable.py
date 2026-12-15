@@ -127,8 +127,12 @@ class ClauseStream:
     """Feed deltas; get back clauses ready to speak."""
 
     def __init__(self, first_soft_chars: int = 20, min_chars: int = 24,
-                 max_chars: int = 240) -> None:
+                 max_chars: int = 240, soft_tail_chars: int = 12) -> None:
         self.first_soft_chars = first_soft_chars
+        #: The early cut waits until this much has come after the comma with
+        #: the sentence still going: "Good morning, Alan!" cut at its comma
+        #: put a pause before the name (two TTS requests).
+        self.soft_tail_chars = soft_tail_chars
         self.min_chars = min_chars
         self.max_chars = max_chars
         self._raw = ""
@@ -233,7 +237,8 @@ class ClauseStream:
             break
         if best < 0 and not self._emitted_any and len(p) >= self.first_soft_chars:
             for m in _SOFT.finditer(p):
-                if m.end() >= self.first_soft_chars // 2:
+                if m.end() >= self.first_soft_chars // 2 and \
+                        len(p) - m.end() >= self.soft_tail_chars:
                     return m.end()
         if best < 0 and len(p) >= self.max_chars:
             cut = max(p.rfind(",", 0, self.max_chars), p.rfind(" ", 0, self.max_chars))

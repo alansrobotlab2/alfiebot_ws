@@ -501,6 +501,7 @@ class AgentNode(Node):
         self._fillers = 0           # fillers/progress lines spoken this turn
         self._heard = []            # clauses of the active turn TTS finished playing
         self._interrupt_note = None  # told to the next turn after an interruption
+        self._unprompted_notes = []  # what he said unprompted, told to the next turn
         self._last_reply = ''
         self._reply_said = []       # clauses of the current reply, for echo rejection
 
@@ -570,17 +571,21 @@ class AgentNode(Node):
         self.detection_pub.publish(d)
         self.get_logger().info(f'Listening ({why}).')
 
-    def _open_conversation(self, why, signal=True):
+    def _open_conversation(self, why, signal=True, wake=True):
         """Open (or extend) the listening window; a closed window starts a new
         episode with the recent-memory window folded into its system prompt.
-        ``signal``: show a newly opened window on the ring and the eyes."""
+        ``signal``: show a newly opened window on the ring and the eyes.
+        ``wake``: opened by a wake (word, attention, wave), whose own words
+        may follow; False when Alfie spoke first (an announcement), so the
+        listener's short answer is not taken for a misheard wake phrase."""
         now = time.monotonic()
         fresh = not self._window_open(now)
         if fresh and signal:
             self._signal_listening(why)
         self._listen_until = max(self._listen_until, now + self.followup_window_s)
-        self._wake_time = now
-        self._wake_fresh = fresh
+        if wake:
+            self._wake_time = now
+        self._wake_fresh = fresh and wake
         self._closed = False
         self._quiet_until = 0.0
         self._signoff = None
@@ -600,6 +605,7 @@ class AgentNode(Node):
                 self._episode_turns = []
                 self._episode_model_groups = []
                 self._episode_system_prompt = episode_prompt
+                self._unprompted_notes = []
             if self.warm_episode and not self._groot_quiet():
                 threading.Thread(target=self._warm_episode_prefix,
                                  args=(episode_prompt,), daemon=True).start()
@@ -645,7 +651,9 @@ class AgentNode(Node):
             self._speak_end = now
             self._paused = False
             with self._lock:
-                active = bool(self._episode_turns)
+                # An unprompted line the listener may answer counts as a
+                # conversation: the window runs from the end of it.
+                active = bool(self._episode_turns or self._unprompted_notes)
             if active and not self._closed:
                 # A question keeps him listening longer — unless it was "what
                 # do you mean?": then the talk may not be his at all.
@@ -995,7 +1003,9 @@ class AgentNode(Node):
         with self._lock:
             self._turn += 1
             my_turn = self._turn
-            note, self._interrupt_note = self._interrupt_note, None
+            notes = self._unprompted_notes + [self._interrupt_note]
+            self._unprompted_notes, self._interrupt_note = [], None
+        note = ' '.join(n for n in notes if n) or None
         # Who said it: decided here, once per turn, and remembered so the next
         # turn can tell when the speaker has changed.
         who = self.roster.hear(self._heard_speaker, self._heard_utt, now,
@@ -1103,14 +1113,20 @@ class AgentNode(Node):
         """Queue something to say unprompted (any thread); spoken from _on_tick."""
         self._announcements.append(text)
 
-    def _speak_announcement(self, text, listen=True):
+    def _speak_announcement(self, text, listen=True, note=None):
         """Say ``text`` unprompted. ``listen``: leave a follow-up window open
-        behind it, as after a reply (not while a closer's quiet period runs)."""
+        behind it, as after a reply (not while a closer's quiet period runs),
+        in a conversation that knows he said it: a closed window opens a new
+        episode (full prompt, as a wake would), and the next turn is told
+        about the line (``note``, or a plain one), so an answer to it is
+        taken as one: "Good morning, Alfie" after his own "Good morning,
+        Alan!" is greeting him back, not opening the conversation."""
         with self._lock:
             self._turn += 1
             turn_id = self._turn
         self.get_logger().info(f'Announce: {text}')
-        self.convlog.event('say', turn=turn_id, text=text)
+        now = time.monotonic()
+        listen = listen and now >= self._quiet_until
         out = SpeechRequest()
         out.text = text
         out.volume = SPEAK_VOLUME
@@ -1118,16 +1134,17 @@ class AgentNode(Node):
         out.more_follows = True
         self.speech_pub.publish(out)
         self._end_reply(turn_id)
+        if listen:
+            # After the request is out: a new episode loads memory first.
+            self._open_conversation('announcement', wake=False)
+            with self._lock:
+                self._unprompted_notes.append(note or (
+                    f'You said this unprompted a moment ago: "{strip_voice_tags(text)}". '
+                    'What they say now may be an answer to it.'))
+        self.convlog.event('say', turn=turn_id, text=text)
         self._last_reply = text
         # His own line leaking past the AEC is echo, like a reply's.
         self._reply_said = [strip_voice_tags(text)]
-        now = time.monotonic()
-        if not listen or now < self._quiet_until:
-            return
-        if not self._window_open(now):
-            self._signal_listening('announcement')
-        self._closed = False
-        self._listen_until = max(self._listen_until, now + self.followup_window_s)
 
     def _end_reply(self, turn_id):
         out = SpeechRequest()
@@ -1726,8 +1743,11 @@ class AgentNode(Node):
                 or self.body.task_running() or self.body.groot_active()):
             return
         self._greet = None
-        self._speak_announcement(convo.pet_greeting(name) if is_pet
-                                 else convo.greeting(name))
+        if is_pet:
+            self._speak_announcement(convo.pet_greeting(name))
+            return
+        line = convo.greeting(name)
+        self._speak_announcement(line, note=convo.greeting_note(name, line))
 
     def _on_estop_state(self, msg):
         engaged = bool(msg.data)
@@ -1780,6 +1800,8 @@ class AgentNode(Node):
         with self._lock:
             if self._window_open(now):
                 return                      # window still open / turn running
+            # An unprompted line nobody answered is stale once the window shuts.
+            self._unprompted_notes = []
             if not self._episode_turns or not self.compaction_enabled:
                 # Nothing to compact: the conversation (if any) is over.
                 if not self._episode_turns and not (self._generating or self._speaking):

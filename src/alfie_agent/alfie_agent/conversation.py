@@ -427,6 +427,17 @@ def greeting(name: str, hour: int | None = None, pick=None) -> str:
     return (pick or random.choice)(lines).format(n=name)
 
 
+def greeting_note(name: str, line: str) -> str:
+    """Tell the next turn that Alfie said hello first (``line`` to ``name``).
+
+    Without it the model never knew: "Good morning, Alfie" got "Good morning,
+    Alan!" back, the same greeting twice, as if he had not spoken first.
+    """
+    return (f'You greeted {name} unprompted a moment ago, when they came into '
+            f'view: "{line}". If they are greeting you back, the hello is done: '
+            "don't greet them again; carry on from it as the one who spoke first.")
+
+
 def pet_greeting(name: str, pick=None) -> str:
     """Say hello to a known pet that just turned up (alfie_face ``pets/arrived``)."""
     import random
