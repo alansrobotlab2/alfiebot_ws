@@ -44,6 +44,17 @@ outranks it, so this only shows through when nothing else owns the head/eyes.
                 envelope (`tts/level`). Face polling
                 pauses while a higher-priority head source is active or the
                 LLM is generating, so it doesn't steal GPU.
+                Body turn: once the head has settled on a speaker or a face
+                more than `body_turn_min_rad` off centre, for
+                `body_turn_delay_sec`, the base turns in place to face them
+                (`cmd/base/idle`, the lowest base priority) while the head
+                counter-rotates by the IMU's measured yaw, so the gaze stays
+                on the person and ends centred over a body that faces them.
+                The turn stops on a "stop", when any other head or base
+                source publishes, when the IMU goes quiet, after
+                `body_turn_max_sec`, or when the body doesn't turn as
+                commanded (on the stand, blocked): then it rests
+                `body_turn_stall_cooldown_sec` before trying again.
 """
 
 import bisect
@@ -57,8 +68,9 @@ from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPo
 from alfie_bringup.spin import spin
 from rcl_interfaces.msg import SetParametersResult
 
+from geometry_msgs.msg import Twist
 from std_msgs.msg import Bool, Empty, Float32, Float32MultiArray, String
-from sensor_msgs.msg import CompressedImage
+from sensor_msgs.msg import CompressedImage, Imu
 from alfie_msgs.msg import Doa, EyeCmd, Faces, HeadCmd, HeadState, ServoCmd, Speaking
 from alfie_msgs.srv import Detect
 
@@ -215,6 +227,34 @@ class IdleBehaviorNode(Node):
         self.declare_parameter('higher_head_sources',
                                ['init', 'tool', 'editor', 'vr', 'groot', 'nav', 'gesture', 'agent'])
         self.declare_parameter('higher_source_timeout', 0.5)
+        # attend: body turn. After the head has localized someone off to the
+        # side, the base turns in place to face them and the head unwinds by
+        # the same angle (IMU yaw), keeping the gaze on them.
+        self.declare_parameter('body_turn_enabled', True)
+        self.declare_parameter('body_turn_min_rad', 0.35)    # head yaw off centre (~20 deg)
+        self.declare_parameter('body_turn_delay_sec', 1.0)   # head settled on them this long first
+        self.declare_parameter('body_turn_stop_rad', 0.05)   # done: head this close to centre
+        # A face or DOA fix this recent (long enough to cover a DOA turn's travel).
+        self.declare_parameter('body_turn_attention_sec', 6.0)
+        self.declare_parameter('body_turn_kp', 1.5)          # rad/s per rad of head yaw left
+        self.declare_parameter('body_turn_max_rate', 0.6)    # rad/s
+        self.declare_parameter('body_turn_min_rate', 0.15)   # rad/s; slower stalls the wheels
+        self.declare_parameter('body_turn_accel', 1.0)       # rad/s^2, up and down
+        self.declare_parameter('body_turn_max_sec', 10.0)     # give up on one turn after this
+        self.declare_parameter('body_turn_cooldown_sec', 2.0)  # between turns
+        # Stall: over each `body_turn_stall_sec`, the IMU must show at least
+        # `body_turn_stall_ratio` of the commanded turn (on the stand, wheels
+        # blocked, or a wrong sign); else stop and wait this long.
+        self.declare_parameter('body_turn_stall_sec', 1.0)
+        self.declare_parameter('body_turn_stall_ratio', 0.3)
+        self.declare_parameter('body_turn_stall_cooldown_sec', 30.0)
+        self.declare_parameter('body_turn_stop_word_cooldown_sec', 10.0)  # after a "stop"
+        self.declare_parameter('body_imu_topic', 'imu')
+        self.declare_parameter('body_imu_timeout_sec', 0.3)
+        # Anything on these base topics (zeros too: the mux would still pick
+        # them over idle) means the base is someone else's.
+        self.declare_parameter('higher_base_sources', ['vr', 'joy', 'groot', 'nav'])
+        self.declare_parameter('base_busy_sec', 1.0)
 
         g = self.get_parameter
         self.rate = float(g('rate_hz').value)
@@ -306,6 +346,23 @@ class IdleBehaviorNode(Node):
         self.nod_refractory = float(g('nod_refractory_sec').value)
         self.nod_onset_ratio = float(g('nod_onset_ratio').value)
         self.nod_min_level = float(g('nod_min_level').value)
+        self.body_enabled = bool(g('body_turn_enabled').value)
+        self.body_min = float(g('body_turn_min_rad').value)
+        self.body_delay = float(g('body_turn_delay_sec').value)
+        self.body_stop = float(g('body_turn_stop_rad').value)
+        self.body_attention = float(g('body_turn_attention_sec').value)
+        self.body_kp = float(g('body_turn_kp').value)
+        self.body_max_rate = float(g('body_turn_max_rate').value)
+        self.body_min_rate = min(float(g('body_turn_min_rate').value), self.body_max_rate)
+        self.body_accel = max(0.05, float(g('body_turn_accel').value))
+        self.body_max_sec = float(g('body_turn_max_sec').value)
+        self.body_cooldown = float(g('body_turn_cooldown_sec').value)
+        self.body_stall_sec = float(g('body_turn_stall_sec').value)
+        self.body_stall_ratio = float(g('body_turn_stall_ratio').value)
+        self.body_stall_cooldown = float(g('body_turn_stall_cooldown_sec').value)
+        self.body_stop_word_cooldown = float(g('body_turn_stop_word_cooldown_sec').value)
+        self.body_imu_timeout = float(g('body_imu_timeout_sec').value)
+        self.base_busy_sec = float(g('base_busy_sec').value)
 
         # ---- Publishers -----------------------------------------------------
         self.eyes_pub = self.create_publisher(EyeCmd, 'cmd/eyes/idle', qos)
@@ -367,6 +424,20 @@ class IdleBehaviorNode(Node):
         self.higher_seen = 0.0
         self.face_pending_since = None
         self.last_face_call = 0.0
+        # Body turn
+        self.body_yaw = 0.0         # IMU yaw, unwrapped (rad, CCW+); 0 until the IMU speaks
+        self.body_raw = None        # last wrapped IMU yaw
+        self.body_t = -1e9          # its arrival time
+        self.body_applied = 0.0     # body yaw the head frame was last shifted to
+        self.turn = None            # None | 'turning' | 'stopping'
+        self.turn_t0 = 0.0
+        self.turn_why = ''
+        self.turn_az = 0.0          # commanded base yaw rate (rad/s, CCW+)
+        self.turn_tick_t = 0.0
+        self.turn_stop_t = 0.0
+        self.turn_win = (0.0, 0.0, 0.0)  # stall window: (start, body yaw, commanded turn)
+        self.turn_cooldown_until = 0.0
+        self.base_busy = -1e9       # last message from a higher base source
 
         if self.head_enabled and self.head_mode == 'attend':
             self.create_subscription(HeadState, 'low/headstate', self._on_head_state, qos)
@@ -398,6 +469,16 @@ class IdleBehaviorNode(Node):
             if self.face_enabled and self.face_backend == 'yunet':
                 self._init_yunet(str(g('yunet_model').value), float(g('yunet_score').value),
                                  str(g('face_image_topic').value), qos)
+            # The IMU's yaw also corrects face aims and the DOA stillness check
+            # for base rotation, so it is read whether or not the body turns.
+            self.create_subscription(Imu, str(g('body_imu_topic').value), self._on_imu, qos)
+            if self.body_enabled:
+                self.base_pub = self.create_publisher(Twist, 'cmd/base/idle', qos)
+                for src in g('higher_base_sources').value:
+                    self.create_subscription(
+                        Twist, f'cmd/base/{src}', self._on_base_busy, qos)
+                self.create_subscription(
+                    String, 'wakeword/detection', self._on_detection_body, 10)
 
         self.start_ns = self.get_clock().now().nanoseconds
         self.create_timer(1.0 / self.rate, self._tick)
@@ -444,7 +525,7 @@ class IdleBehaviorNode(Node):
         self.cur = [msg.servos[YAW].current_location, msg.servos[PITCH].current_location]
         self.cur_roll = msg.servos[ROLL].current_location
         now = self._now()
-        self.pose_hist.append((now, self.cur[0], self.cur[1]))
+        self.pose_hist.append((now, self.cur[0], self.cur[1], self.body_yaw))
         if self.target is None:
             self.target = list(self.cur)  # start from wherever the head is
         if (self.still_ref is None or abs(self.cur[0] - self.still_ref[0]) > 0.01
@@ -566,10 +647,12 @@ class IdleBehaviorNode(Node):
             self.target_changed = now
 
     def _yaw_still(self, now: float, window: float = 0.5, tol: float = 0.05) -> bool:
-        """Head yaw stayed within `tol` over the last `window` s (array not turning)."""
+        """The array's heading (body + head yaw) stayed within `tol` over the last
+        `window` s: neither the head nor the base turned it. A body turn the head
+        counter-rotates leaves it still, and its DOA good."""
         if self.cur is None or not self.pose_hist or now - self.pose_hist[0][0] < window:
             return False
-        recent = [y for t, y, _ in self.pose_hist if t >= now - window]
+        recent = [b + self.yaw_sign * y for t, y, _, b in self.pose_hist if t >= now - window]
         return bool(recent) and max(recent) - min(recent) < tol
 
     def _unwind(self, yaw: float) -> float:
@@ -678,16 +761,20 @@ class IdleBehaviorNode(Node):
 
     # ---- faces (NanoOWL) ----------------------------------------------------
     def _pose_at(self, t: float):
-        """[yaw, pitch] at wall time t, interpolated from the pose history."""
+        """Head [yaw, pitch] at wall time t, interpolated from the pose history,
+        with yaw in today's servo frame: a direction seen then, aimed at now, is
+        off by however far the base has turned since (counter-rotated here)."""
         h = self.pose_hist
         if not h or t >= h[-1][0]:
             return list(self.cur)
         if t <= h[0][0]:
-            return [h[0][1], h[0][2]]
-        i = bisect.bisect_left(h, (t,))
-        (t0, y0, p0), (t1, y1, p1) = h[i - 1], h[i]
-        a = (t - t0) / (t1 - t0) if t1 > t0 else 0.0
-        return [y0 + a * (y1 - y0), p0 + a * (p1 - p0)]
+            y, p, b = h[0][1], h[0][2], h[0][3]
+        else:
+            i = bisect.bisect_left(h, (t,))
+            (t0, y0, p0, b0), (t1, y1, p1, b1) = h[i - 1], h[i]
+            a = (t - t0) / (t1 - t0) if t1 > t0 else 0.0
+            y, p, b = y0 + a * (y1 - y0), p0 + a * (p1 - p0), b0 + a * (b1 - b0)
+        return [y + self.yaw_sign * (b - self.body_yaw), p]
 
     def _maybe_request_face(self, now: float) -> None:
         if self.face_backend == 'yunet':
@@ -866,6 +953,141 @@ class IdleBehaviorNode(Node):
         yaw = self.fa[YAW] + self.fv[YAW] * h if self.face_refine_yaw else self.target[0]
         self._set_target(yaw, self.fa[PITCH] + self.fv[PITCH] * h, now)
 
+    # ---- body turn ----------------------------------------------------------
+    def _on_imu(self, msg: Imu) -> None:
+        q = msg.orientation
+        if not (q.w or q.x or q.y or q.z):
+            return
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        if self.body_raw is not None:
+            self.body_yaw += _wrap(yaw - self.body_raw)  # unwrapped: turns can pass +/-pi
+        self.body_raw = yaw
+        self.body_t = self._now()
+
+    def _on_base_busy(self, _msg: Twist) -> None:
+        self.base_busy = self._now()
+
+    def _on_detection_body(self, msg: String) -> None:
+        if msg.data.strip() != 'stop':
+            return
+        now = self._now()
+        self.turn_cooldown_until = max(self.turn_cooldown_until,
+                                       now + self.body_stop_word_cooldown)
+        if self.turn == 'turning':
+            self._turn_end('"stop" heard', self.body_stop_word_cooldown, now)
+
+    def _turn_ready(self, now: float, fresh: bool) -> bool:
+        """The head has localized someone off to the side and nothing else wants the base."""
+        return (fresh and now >= self.turn_cooldown_until
+                and now - self.base_busy > self.base_busy_sec
+                and now - self.last_attention < self.body_attention
+                and now >= self.follow_until       # not chasing a moving face
+                and now - self.target_changed > self.body_delay
+                and self._settled(now)
+                and abs(self.target[0]) > self.body_min)
+
+    def _turn_start(self, now: float) -> None:
+        self.turn = 'turning'
+        self.turn_t0 = self.turn_tick_t = now
+        self.turn_az = 0.0
+        self.body_applied = self.body_yaw
+        self.turn_win = (now, self.body_yaw, 0.0)
+        err = self.yaw_sign * self.target[0]
+        self._detail(f'body turn: {math.degrees(abs(err)):.0f} deg '
+                     f'{"left" if err > 0 else "right"} to face them')
+
+    def _turn_end(self, why: str, cooldown: float, now: float, soft: bool = False) -> None:
+        """Stop turning: ramp down (`soft`, the turn is done) or zero at once."""
+        self.turn = 'stopping'
+        self.turn_stop_t = now
+        if not soft:
+            self.turn_az = 0.0
+        self.turn_cooldown_until = max(self.turn_cooldown_until, now + cooldown)
+        if soft:
+            self._detail(f'body turn: done in {now - self.turn_t0:.1f} s')
+        elif cooldown >= self.body_stall_cooldown:
+            self.get_logger().warn(f'body turn stopped: {why}; not turning for {cooldown:.0f} s')
+        else:
+            self._detail(f'body turn stopped: {why}')
+
+    def _shift_yaw(self, dy: float) -> None:
+        """Move every yaw the head is aiming with by dy (servo rad): the base turned
+        under it, and the person is now dy away from where the servo had them."""
+        self.target[0] = _clamp(self.target[0] + dy, *self.yaw_lim)
+        if self.sp is not None:
+            self.sp[YAW] += dy
+            self.sm[YAW] += dy
+        self.fa[YAW] += dy
+        if self.speaker_yaw is not None:
+            self.speaker_yaw += dy
+        t, aims = self.face_prev
+        self.face_prev = (t, [(a[0] + dy, a[1]) for a in aims])
+
+    def _tick_body(self, now: float, compensate: bool = True) -> None:
+        """Turn the base toward where the head looks, the head unwinding as it goes.
+
+        The head's whole yaw state (target, ramp, smoothing, followed face) is
+        shifted by the IMU's measured turn each tick, so the gaze holds on the
+        person whatever the base actually does; the base is steered by how far
+        the head target still is from centre."""
+        if not self.body_enabled:
+            return
+        fresh = now - self.body_t < self.body_imu_timeout
+        if self.turn is None:
+            self.body_applied = self.body_yaw
+            if compensate and self._turn_ready(now, fresh):
+                self._turn_start(now)
+            else:
+                return
+        dt = _clamp(now - self.turn_tick_t, 0.0, 0.1)
+        self.turn_tick_t = now
+        if compensate and fresh:
+            d = self.body_yaw - self.body_applied
+            if d:
+                self._shift_yaw(-self.yaw_sign * d)
+        self.body_applied = self.body_yaw
+        a = self.body_accel * dt
+        if self.turn == 'turning':
+            err = self.yaw_sign * self.target[0]  # rad the body still has to turn, CCW+
+            if not fresh:
+                self._turn_end('IMU quiet', self.body_cooldown, now)
+            elif now - self.base_busy < self.base_busy_sec:
+                self._turn_end('another base source is driving', self.body_cooldown, now)
+            elif now - self.turn_t0 > self.body_max_sec:
+                self._turn_end(f'not done after {self.body_max_sec:.0f} s',
+                               self.body_stall_cooldown, now)
+            elif abs(err) < self.body_stop:
+                self._turn_end('', self.body_cooldown, now, soft=True)
+            else:
+                mag = min(self.body_max_rate, self.body_kp * abs(err),
+                          math.sqrt(2.0 * self.body_accel * abs(err)))
+                vd = math.copysign(max(self.body_min_rate, mag), err)
+                self.turn_az += _clamp(vd - self.turn_az, -a, a)
+                self._turn_stall_check(now, dt)
+        if self.turn == 'stopping':
+            self.turn_az -= _clamp(self.turn_az, -a, a)
+            # Keep unwinding the head while the base coasts to a stop.
+            if self.turn_az == 0.0 and now - self.turn_stop_t > 0.5:
+                self.turn = None
+                return  # stop publishing: the mux drops idle after its timeout
+        cmd = Twist()
+        cmd.angular.z = float(self.turn_az)
+        self.base_pub.publish(cmd)
+
+    def _turn_stall_check(self, now: float, dt: float) -> None:
+        """End the turn if the IMU shows too little of the commanded rotation."""
+        t0, b0, cmd = self.turn_win
+        cmd += self.turn_az * dt
+        if now - t0 < self.body_stall_sec:
+            self.turn_win = (t0, b0, cmd)
+            return
+        moved = self.body_yaw - b0
+        self.turn_win = (now, self.body_yaw, 0.0)
+        if abs(cmd) > 0.1 and moved * math.copysign(1.0, cmd) < self.body_stall_ratio * abs(cmd):
+            self._turn_end(f'turned {math.degrees(moved):+.0f} deg of '
+                           f'{math.degrees(cmd):+.0f} commanded (on the stand? blocked?)',
+                           self.body_stall_cooldown, now)
+
     # ---- main loop ----------------------------------------------------------
     def _tick(self) -> None:
         t = self._elapsed()
@@ -891,6 +1113,9 @@ class IdleBehaviorNode(Node):
             return  # no head state yet; don't command a pose blind
         now = self._now()
         if self._outranked(now):
+            if self.turn == 'turning':
+                self._turn_end('another head source took over', self.body_cooldown, now)
+            self._tick_body(now, compensate=False)  # finish the stop on the base
             # Someone else owns the head: track its pose so we resume from there
             # instead of snapping back to our old target.
             self.target = list(self.cur)
@@ -903,6 +1128,7 @@ class IdleBehaviorNode(Node):
             self.sp = [self.cur[0], self.cur[1], self.cur_roll]
             self.sm, self.smv = list(self.cur), [0.0, 0.0]
             self.sp_t = now
+        self._tick_body(now)
         speaking = now < self.speaking_until
         if speaking:
             # Hold the face/attention timers (and skip face polling: mid-nod frames
