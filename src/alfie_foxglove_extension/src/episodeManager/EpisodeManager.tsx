@@ -535,8 +535,9 @@ export function EpisodeManager({
             </p>
             <p className="dim mono">{loadError}</p>
             <p className="dim">
-              Is <code>ros2 run alfie_gr00t episode_manager</code> running, and the URL right in the
-              panel settings? Retrying…
+              Is the <code>episode_manager</code> service running (Alfie Services panel, or{" "}
+              <code>alfie start episode_manager</code>), and the URL right in the panel settings?
+              Retrying…
             </p>
           </div>
         ) : (

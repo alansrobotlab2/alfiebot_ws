@@ -150,6 +150,14 @@ panel, unbuffered so its `/api/stream` Server-Sent Events arrive live. Like the
 episode manager, the node decides which origins may call it
 (`allowed_origins`, default `https://app.foxglove.dev`).
 
+### Gesture editor API (`/gestures/`)
+
+`https://ROBOT_IP:8082/gestures/` proxies to the gesture editor node
+(`ros2 run alfie_gestures gesture_editor`, port 7890) for the Foxglove
+**Gesture Editor** panel: the API, its `/api/stream` Server-Sent Events
+(unbuffered) and the robot's meshes for the 3D view. Same origin rules as
+servotool (`allowed_origins`, default `https://app.foxglove.dev`).
+
 ## Configuration Details
 
 The proxy configuration (`foxglove-proxy.conf`) includes:
@@ -245,6 +253,7 @@ sudo tail -f /var/log/nginx/error.log
 | 8082 | WSS | nginx proxy (external) | Yes |
 | 7880 | HTTP | episode_manager (also at 8082 `/episodes/`) | No |
 | 7870 | HTTP | servotool (also at 8082 `/servotool/`) | No |
+| 7890 | HTTP | gesture_editor (also at 8082 `/gestures/`) | No |
 
 ## Firewall Configuration
 

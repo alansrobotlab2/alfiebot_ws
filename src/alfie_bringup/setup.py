@@ -55,6 +55,7 @@ setup(
             'stereo_camera_info_pub = alfie_bringup.stereo_camera_info_pub:main',
             'robot_init = alfie_bringup.robot_init:main',
             'pico_link_monitor = alfie_bringup.pico_link_monitor:main',
+            'service_manager = alfie_bringup.service_manager:main',
         ],
     },
 )

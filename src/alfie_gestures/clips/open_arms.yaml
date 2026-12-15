@@ -1,0 +1,26 @@
+name: open_arms
+description: "Arms open to the sides, palms up: welcome, here you go."
+tags: [social, greeting]
+spoken: true
+end: start
+while_driving: false
+lead: 0.9
+return: 1.0
+tracks:
+  left_arm:
+    keys:
+      - {t: 0.000, q: [0.6000, -0.6000, 0.6000, 0.0000, 1.0000, 0.6000], ease: ease}
+      - {t: 1.000, q: [0.6000, -0.6000, 0.6000, 0.0000, 1.0000, 0.6000], ease: ease}
+  right_arm:
+    keys:
+      - {t: 0.000, q: [-0.6000, -0.6000, 0.6000, 0.0000, -1.0000, 0.6000], ease: ease}
+      - {t: 1.000, q: [-0.6000, -0.6000, 0.6000, 0.0000, -1.0000, 0.6000], ease: ease}
+  head:
+    keys:
+      - {t: 0.000, q: [0.0000, -0.1000, 0.0000]}
+      - {t: 1.000, q: [0.0000, -0.1000, 0.0000]}
+  back:
+    keys:
+      - {t: 0.000, q: [0.0000]}
+      - {t: 0.400, q: [0.0100], ease: ease}
+      - {t: 1.000, q: [0.0100], ease: ease}

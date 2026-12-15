@@ -1,0 +1,19 @@
+name: shade_eyes
+description: "Hand flat over the brow, head scanning left and right: looking for something far away."
+tags: [task, search]
+spoken: false
+end: start
+while_driving: false
+lead: 0.9
+return: 1
+tracks:
+  right_arm:
+    keys:
+      - {t: 0.000, q: [0.4750, -1.4600, -0.5630, 0.3060, -0.4000, 0.0000], ease: ease}
+      - {t: 3.800, q: [0.4750, -1.4600, -0.5630, 0.3060, -0.4000, 0.0000], ease: ease}
+  head:
+    keys:
+      - {t: 0.000, q: [0.0000, -0.0500, 0.0000], ease: ease}
+      - {t: 1.200, q: [0.4500, -0.0500, 0.0000], ease: ease}
+      - {t: 2.600, q: [-0.4500, -0.0500, 0.0000], ease: ease}
+      - {t: 3.800, q: [0.0000, -0.0500, 0.0000], ease: ease}

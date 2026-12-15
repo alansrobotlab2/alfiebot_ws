@@ -11,7 +11,8 @@ senses — what Alfie does about sounds and body language (alfie_senses).
   * A raised or waving hand, while Alfie is free: "Yes, Alan?" with the
     listening window open, and with ``wave_action: come`` (the default) he
     drives over first (the come_here errand, aimed at that person), with the
-    listening window opened as he sets off.
+    listening window opened as he sets off. When he answers where he is, he
+    waves back (the ``wave`` gesture).
   * Someone lying down for LYING_CHECK_S: "Alan, are you OK?". An answer
     that sounds fine ends it; one that asks for help, or no answer twice,
     raises the alarm: announced three times and sent to ``notify``.
@@ -106,10 +107,11 @@ class Senses:
     ``notify(text)`` pushes a message (or only logs)."""
 
     def __init__(self, *, announce, idle, look, where, come, ask, notify, log,
-                 wave_action='come', ack=None, clock=time.monotonic):
+                 wave_action='come', ack=None, clock=time.monotonic, gesture=None):
         self.announce, self.idle, self.look, self.where = announce, idle, look, where
         self.come, self.ask, self.notify, self.log = come, ask, notify, log
         self.wave_action, self.ack, self.clock = wave_action, ack, clock
+        self.gesture = gesture             # (name) -> None, fire and forget
         self.events = deque(maxlen=50)       # (wall time, label, words, score)
         self.pending = []                    # (monotonic, text) to say when free
         self._waves = {}                     # track -> last handled
@@ -186,6 +188,8 @@ class Senses:
                 return
         if b.get('bearing') is not None:
             self.look(b['bearing'])
+        if self.gesture is not None:
+            self.gesture('wave')             # wave back (refused if the arms are busy)
         self.announce(f'Yes, {name}?' if name else 'Yes?', listen=True)
 
     def _check_on(self, b):

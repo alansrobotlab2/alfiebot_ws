@@ -1,0 +1,27 @@
+name: wipe_brow
+description: "Wipe the brow with the back of the hand, then sag: phew, that was hard."
+tags: [affect, relief]
+spoken: true
+end: start
+while_driving: false
+lead: 0.8
+return: 1
+tracks:
+  right_arm:
+    keys:
+      - {t: 0.000, q: [0.7800, -1.3160, -0.5610, 0.1020, 0.0000, 0.0000], ease: ease}
+      - {t: 0.700, q: [0.0240, -1.4100, -0.6830, 0.0780, 0.0000, 0.0000]}
+      - {t: 1.300, q: [-0.3500, -1.0000, 0.4000, 0.0000, 0.0000, 0.0000], ease: ease}
+      - {t: 1.600, q: [-0.3500, -1.0000, 0.4000, 0.0000, 0.0000, 0.0000], ease: ease}
+  head:
+    keys:
+      - {t: 0.000, q: [0.0000, 0.1000, 0.0000], ease: ease}
+      - {t: 0.700, q: [0.0000, 0.1000, 0.0000]}
+      - {t: 1.600, q: [0.0000, 0.1500, 0.0000], ease: ease}
+      - {t: 2.200, q: [0.0000, 0.1500, 0.0000], ease: ease}
+  back:
+    keys:
+      - {t: 0.000, q: [0.0000]}
+      - {t: 1.200, q: [0.0000]}
+      - {t: 2.000, q: [-0.0200], ease: ease}
+      - {t: 2.200, q: [-0.0200], ease: ease}

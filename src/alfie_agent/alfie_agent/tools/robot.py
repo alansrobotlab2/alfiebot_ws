@@ -96,13 +96,28 @@ def _turn_head(params):
             if side != "straight ahead" else side}
 
 
+def _body_gestures():
+    """name -> description of the arm / body gestures in the gesture library
+    (alfie_gestures clips/), read when the tool list is built."""
+    try:
+        from alfie_gestures.library import Library
+        good, _bad = Library().all()
+    except Exception:   # noqa: BLE001 - no gesture package: head gestures only
+        return {}
+    return {n: c["description"] for n, c in good.items()}
+
+
 def _gesture(params):
     if (e := _need_body()):
         return e
     name = str(params.get("name") or "").strip().lower().replace(" ", "_")
-    if name not in hm.GESTURES:
-        return _err(f"gestures are: {', '.join(hm.GESTURES)}")
-    return _body.gesture(name)
+    if name in hm.GESTURES:
+        return _body.gesture(name)
+    clips = _body_gestures()
+    if name not in clips:
+        return _err(f"gestures are: {', '.join(list(hm.GESTURES) + sorted(clips))}")
+    hand = str(params.get("hand") or "").strip().lower()
+    return _body.play_gesture(name, mirror=hand == "left", origin="agent")
 
 
 def _timer(params):
@@ -248,7 +263,7 @@ _TOOLS = [
             "properties": {"name": {"type": "string"}},
             "required": ["name"],
         },
-    },
+    },  # list_tools adds the body gestures from the gesture library
     {
         "name": "timer",
         "description": "Timers: action set (minutes/seconds, or at a clock "
@@ -336,7 +351,33 @@ _HANDLERS = {"robot_status": _robot_status, "turn_head": _turn_head,
 
 
 def list_tools():
-    return list(_TOOLS)
+    tools = [dict(t) for t in _TOOLS]
+    body = _body_gestures()
+    if body:
+        for t in tools:
+            if t["name"] == "gesture":
+                t["description"] = (
+                    "Head gesture (nod, shake, tilt, look_around) or a body gesture: "
+                    + "; ".join(f"{n} ({d.rstrip('.')})" if d else n
+                                for n, d in sorted(body.items()))
+                    + ". Body gestures use the right hand; hand: left for the left.")
+                t["parameters"] = {
+                    "type": "object",
+                    "properties": {"name": {"type": "string"},
+                                   "hand": {"type": "string", "enum": ["right", "left"]}},
+                    "required": ["name"],
+                }
+    return tools
+
+
+def spoken_gestures():
+    """The body gestures a reply may carry as <g:NAME> tags."""
+    try:
+        from alfie_gestures.library import Library
+        good, _bad = Library().all()
+    except Exception:   # noqa: BLE001
+        return []
+    return sorted(n for n, c in good.items() if c.get("spoken"))
 
 
 def call_tool(name, arguments):

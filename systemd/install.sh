@@ -8,7 +8,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 UNIT_DIR="$HOME/.config/systemd/user"
-ALL_GROUPS=(hw init camera odom audio foxglove groot_server groot agent perception depth nav)
+ALL_GROUPS=(hw init camera odom audio foxglove groot_server groot agent perception depth nav episode_manager servotool gesture_editor)
 
 if [ "$EUID" -eq 0 ]; then
   echo "Run as alfie, not root: these are user services." >&2; exit 1

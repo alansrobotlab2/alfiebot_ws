@@ -34,13 +34,16 @@ Plain systemd works too: `systemctl --user restart alfie@depth`,
 | `camera` | stereo camera, calibrated CameraInfo |
 | `odom` | imu_bridge, EKF |
 | `audio` | TTS, audio publisher, reSpeaker control, LED ring |
-| `foxglove` | foxglove_bridge |
+| `foxglove` | foxglove_bridge, service_manager (the Foxglove Alfie Services panel's backend) |
 | `groot_server` | GR00T inference server (1-4 min to load) |
-| `groot` | GR00T client, episode recorder, episode manager, VR teleop |
+| `groot` | GR00T client, episode recorder, VR teleop |
 | `agent` | MLC LLM (~25 GB GPU), agent, ASR, wakeword |
 | `perception` | room, face, pet, NanoOWL, senses |
 | `depth` | stereo depth + nvblox, via its supervisor |
 | `nav` | RTAB-Map localization + Nav2 |
+| `episode_manager` | GR00T episode manager, backend of the Foxglove Episode Manager panel |
+| `servotool` | servotool, backend of the Foxglove Servo Tool panel; asleep until a panel connects |
+| `gesture_editor` | gesture editor, backend of the Foxglove Gesture Editor panel; asleep until a panel connects |
 
 Each group is `src/alfie_bringup/launch/bringup_<group>.launch.py`. Why some
 things share a group: the LLM and the agent are restarted together (a lone
@@ -48,6 +51,24 @@ agent restart can wedge the LLM engine); the GR00T server is apart from the
 client because it takes minutes to load. Order between groups doesn't matter:
 nodes wait for each other over ROS (robot_init waits for the boards, the
 startup sound for the GR00T client).
+
+The three tool groups at the end are Foxglove panels' backends. They're
+separate groups so a tool can be restarted (or disabled) without touching the
+robot. servotool and the gesture editor hold no subscriptions or timers until
+a panel connects, and drop them again 30 s after the last panel leaves; they
+move the robot only after "Take control" in their panel.
+
+## The Alfie Services panel
+
+The Foxglove extension's **Alfie Services** panel shows every group (boot,
+state, since, CPU, memory, restarts) and starts, stops and restarts them, and
+shows a group's recent log. Its backend is `service_manager`, in the
+`foxglove` group, which runs the same `systemctl --user` commands as `alfie`
+(with `--no-block`, so a job finishes even when it restarts the panel's own
+connection). Group names and descriptions come from `alfie` and the table
+above, so a new group shows up without changing either. From the panel you
+can't stop `foxglove` itself or everything at once: either would cut the panel
+off. Do those in a shell.
 
 ## Files
 
@@ -117,7 +138,7 @@ Don't run both: two copies of every node fight over the boards and the camera.
 
 ## Other services here
 
-- `foxglove-proxy.conf`: nginx in front of Foxglove, the episode manager and
-  the servo tool on https port 8082 (`FOXGLOVE-PROXY.md`).
+- `foxglove-proxy.conf`: nginx in front of Foxglove, the episode manager,
+  the servo tool and the gesture editor on https port 8082 (`FOXGLOVE-PROXY.md`).
 - `zram-swap/`, `nvme-irq-heartbeat/`: system services with their own
   `install.sh` (sudo).

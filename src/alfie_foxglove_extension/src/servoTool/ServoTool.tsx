@@ -1,4 +1,4 @@
-// Servo tool UI, a port of the servotool node's web UI (alfie_tools/servotool/web).
+// Servo tool UI: the front end of the servotool node (alfie_tools/servotool).
 //
 // The page shows ONE physical servo at a time, picked with the target + servo
 // dropdowns: angle control down the left, that servo's register map on the
@@ -312,8 +312,8 @@ export function ServoTool({
           {configError != undefined && (
             <>
               <p className="hint">
-                No answer ({configError}). servotool is a bench tool and is not started by
-                bringup; run <code>ros2 run alfie_tools servotool</code> on the robot. Retrying.
+                No answer ({configError}). Is the <code>servotool</code> service running (Alfie
+                Services panel, or <code>alfie start servotool</code>)? Retrying.
               </p>
               <p className="hint">
                 From the Foxglove web app the panel goes through the nginx proxy (

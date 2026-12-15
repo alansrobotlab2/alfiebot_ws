@@ -1,7 +1,7 @@
 """Bringup group "hw": the body and its safety plumbing. The micro-ROS agents
 for the five Picos, robot_state_publisher, board status, the USB link
-monitor, the command mux (with its latched e-stop), the idle behaviour and
-Jetson stats. Everything else leans on it.
+monitor, the command mux (with its latched e-stop), the idle behaviour, the
+gesture node (gestures and idle arm postures) and Jetson stats. Everything else leans on it.
 
 Runs as the alfie@hw user service (systemd/README.md); alfie_bringup.py
 includes it for a one-shot manual launch.
@@ -122,6 +122,23 @@ def generate_launch_description():
             respawn=True
         ),
 
+        # Gestures and idle arm postures (alfie_gestures): plays gesture clips
+        # for the agent and its reflexes, keeps the arms folded or hanging when
+        # nothing else uses them, and settles an arm a task or VR lets go of
+        # instead of letting it drop. Here in hw (not with the agent) so an
+        # agent or LLM restart can't leave an arm raised. Mux source "gesture"
+        # (35): below every task source and Nav2, above the agent's looks.
+        Node(
+            package='alfie_gestures',
+            namespace='alfie',
+            executable='gesture_node',
+            name='gesture_node',
+            output='screen',
+            emulate_tty=True,
+            sigterm_timeout='5',
+            sigkill_timeout='10',
+            respawn=True
+        ),
         Node(
             package='alfie_bringup',
             namespace='alfie',

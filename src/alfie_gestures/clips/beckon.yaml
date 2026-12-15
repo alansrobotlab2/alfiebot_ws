@@ -1,0 +1,16 @@
+name: beckon
+description: "Palm up, curl the forearm in twice: come here."
+tags: [social]
+spoken: true
+end: start
+while_driving: false
+lead: 0.8
+return: 0.9
+tracks:
+  right_arm:
+    keys:
+      - {t: 0.000, q: [0.0000, -0.9000, 0.3000, 0.0000, -1.4000, 0.6000], ease: ease}
+      - {t: 0.400, q: [0.0000, -0.9000, -0.7000, 0.0000, -1.4000, 0.6000]}
+      - {t: 0.800, q: [0.0000, -0.9000, 0.3000, 0.0000, -1.4000, 0.6000]}
+      - {t: 1.200, q: [0.0000, -0.9000, -0.7000, 0.0000, -1.4000, 0.6000]}
+      - {t: 1.600, q: [0.0000, -0.9000, 0.3000, 0.0000, -1.4000, 0.6000], ease: ease}

@@ -1,9 +1,9 @@
 // REST + SSE client and shared helpers for the servo tool panel.
 //
 // The backend is the servotool node in alfie_tools
-// (alfie_tools/servotool/server/http_server.py). This panel is a second front
-// end for it; the node's own web UI keeps working alongside. Safety lives on
-// the node, not here: control ownership, the operator deadman, and clamping to
+// (alfie_tools/servotool/server/http_server.py), and this panel is its only
+// front end: the node serves no page of its own. Safety lives on the node, not
+// here: control ownership, the operator deadman, and clamping to
 // URDF limits and max_speed all happen server-side.
 
 import { useEffect, useState } from "react";

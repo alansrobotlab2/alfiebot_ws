@@ -1,8 +1,8 @@
 # One Alfie bringup group: alfie@<group> runs
 #   ros2 launch alfie_bringup bringup_<group>.launch.py
 # as a user service. Groups: hw init camera odom audio foxglove groot_server
-# groot agent perception depth nav. All are part of alfie.target, which starts
-# at boot. Control them with `alfie` (systemd/alfie; see systemd/README.md).
+# groot agent perception depth nav episode_manager servotool gesture_editor.
+# All are part of alfie.target, which starts at boot. Control them with `alfie` (systemd/alfie; see systemd/README.md).
 # Installed by systemd/install.sh (copied, so rerun it after editing).
 
 [Unit]

@@ -1,9 +1,9 @@
-"""Stdlib HTTP server for servotool: static React app + JSON API + SSE stream.
+"""Stdlib HTTP server for servotool: JSON API + SSE state stream.
 
-Deliberately dependency-free. The robot's Jetson has no node/npm and no web
-framework installed, so the frontend is plain (build-free) React served from
-disk and the backend is http.server. That keeps `ros2 run alfie_tools servotool`
-working on a fresh image with nothing but a ROS install.
+The front end is the Servo Tool panel in the Foxglove extension
+(alfie_foxglove_extension/src/servoTool); this node serves no page of its own.
+Deliberately dependency-free, so `ros2 run alfie_tools servotool` works on a
+fresh image with nothing but a ROS install.
 
 Live state goes out over Server-Sent Events rather than websockets: one-way,
 trivially proxied, and reconnects on its own in every browser.
@@ -20,16 +20,11 @@ would deliver it - and here that POST moves the arms.
 """
 
 import json
-import mimetypes
-import os
-import posixpath
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, Iterable, Optional, Set
 from urllib.parse import urlparse
-
-WEB_ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'web')
 
 # Cap concurrent event streams so a pile of stale browser tabs cannot pin the
 # ROS callback thread with snapshot serialization.
@@ -115,6 +110,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:          # noqa: N802 - http.server API
         path = urlparse(self.path).path
+        if path.startswith('/api/'):
+            self.bridge.client_seen()         # a client: wake the ROS side if it sleeps
         try:
             if path == '/api/config':
                 self._json(self.bridge.describe())
@@ -122,8 +119,11 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(self.bridge.snapshot())
             elif path == '/api/stream':
                 self._stream()
+            elif path in ('/', '/health'):
+                self._json({'ok': True, 'service': 'servotool',
+                            'ui': 'the Servo Tool panel in Foxglove'})
             else:
-                self._static(path)
+                self._error(404, f'not found: {path}')
         except (BrokenPipeError, ConnectionResetError):
             pass                        # browser navigated away mid-response
 
@@ -155,6 +155,7 @@ class _Handler(BaseHTTPRequestHandler):
                 and self._origin_allowed() is None):
             self._error(403, 'origin not allowed')
             return
+        self.bridge.client_seen()
         handler: Optional[Callable[[Dict[str, Any]], Any]] = {
             '/api/heartbeat': self._post_heartbeat,
             '/api/select': self._post_select,
@@ -270,6 +271,7 @@ class _Handler(BaseHTTPRequestHandler):
             period = 1.0 / self.server.stream_rate
             next_tick = time.monotonic()
             while not self.server.shutting_down:
+                self.bridge.client_seen()     # an open stream keeps the ROS side awake
                 payload = json.dumps(self.bridge.snapshot(), separators=(',', ':'))
                 self.wfile.write(f'data: {payload}\n\n'.encode('utf-8'))
                 self.wfile.flush()
@@ -279,25 +281,6 @@ class _Handler(BaseHTTPRequestHandler):
             pass                        # tab closed / network went away
         finally:
             self.server.release_stream()
-
-    # -- static files ------------------------------------------------------
-
-    def _static(self, path: str) -> None:
-        rel = posixpath.normpath(path).lstrip('/')
-        if rel in ('', '.'):
-            rel = 'index.html'
-
-        full = os.path.normpath(os.path.join(WEB_ROOT, rel))
-        # normpath collapses "..", so a prefix check is enough to keep requests
-        # inside the web root.
-        if not full.startswith(WEB_ROOT + os.sep) or not os.path.isfile(full):
-            self._error(404, f'not found: {path}')
-            return
-
-        content_type, _ = mimetypes.guess_type(full)
-        with open(full, 'rb') as handle:
-            body = handle.read()
-        self._send(200, body, content_type or 'application/octet-stream')
 
 
 class ServoToolServer(ThreadingHTTPServer):

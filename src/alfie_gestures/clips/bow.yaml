@@ -1,0 +1,19 @@
+name: bow
+description: "A small bow: head down, back down a little. Thank you, at your service."
+tags: [social]
+spoken: true
+end: start
+while_driving: false
+tracks:
+  head:
+    keys:
+      - {t: 0.000, q: [0.0000, 0.0000, 0.0000]}
+      - {t: 0.500, q: [0.0000, 0.3500, 0.0000], ease: ease}
+      - {t: 1.100, q: [0.0000, 0.3500, 0.0000], ease: ease}
+      - {t: 1.800, q: [0.0000, 0.0000, 0.0000], ease: ease}
+  back:
+    keys:
+      - {t: 0.000, q: [0.0000]}
+      - {t: 0.700, q: [-0.0200], ease: ease}
+      - {t: 1.100, q: [-0.0200], ease: ease}
+      - {t: 1.800, q: [0.0000], ease: ease}

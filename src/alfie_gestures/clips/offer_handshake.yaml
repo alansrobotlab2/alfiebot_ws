@@ -1,0 +1,17 @@
+name: offer_handshake
+description: "Hold out the right hand to shake: nice to meet you."
+tags: [social, greeting]
+spoken: true
+end: start
+while_driving: false
+lead: 0.9
+return: 0.9
+tracks:
+  right_arm:
+    keys:
+      - {t: 0.000, q: [-0.0730, -0.2730, 0.1210, 0.0000, 0.0000, 0.5000], ease: ease}
+      - {t: 2.500, q: [-0.0730, -0.2730, 0.1210, 0.0000, 0.0000, 0.5000], ease: ease}
+  head:
+    keys:
+      - {t: 0.000, q: [0.0000, 0.1200, 0.0000], ease: ease}
+      - {t: 2.500, q: [0.0000, 0.1200, 0.0000], ease: ease}

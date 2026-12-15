@@ -1,0 +1,19 @@
+name: sigh
+description: "Sink a little and drop the head: oh well, that's a shame."
+tags: [affect, sad]
+spoken: true
+end: start
+while_driving: true
+tracks:
+  head:
+    keys:
+      - {t: 0.000, q: [0.0000, 0.0000, 0.0000]}
+      - {t: 1.000, q: [0.0000, 0.2500, 0.0000], ease: ease}
+      - {t: 1.600, q: [0.0000, 0.2500, 0.0000], ease: ease}
+      - {t: 2.600, q: [0.0000, 0.0000, 0.0000], ease: ease}
+  back:
+    keys:
+      - {t: 0.000, q: [0.0000]}
+      - {t: 1.000, q: [-0.0300], ease: ease}
+      - {t: 1.600, q: [-0.0300], ease: ease}
+      - {t: 2.600, q: [0.0000], ease: ease}

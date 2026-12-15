@@ -135,8 +135,9 @@ source install/setup.bash
 
 ### 2. Start the data recorder
 
-The recorder runs in the `alfie@groot` bringup service, with the GR00T client,
-episode manager and VR teleop (`alfie restart groot`). To run it on its own,
+The recorder runs in the `alfie@groot` bringup service, with the GR00T client
+and VR teleop (`alfie restart groot`); the episode manager has its own,
+`alfie@episode_manager`. To run it on its own,
 stop that service first (`alfie stop groot`, which also stops VR teleop), or
 two recorders answer the same start/stop:
 

@@ -1,0 +1,31 @@
+name: doze
+description: "Head slowly sinks, eyes fade, then snaps up awake: nodding off."
+tags: [idle, sleepy]
+spoken: false
+end: start
+while_driving: false
+tracks:
+  head:
+    keys:
+      - {t: 0.000, q: [0.0000, 0.0000, 0.0000]}
+      - {t: 2.500, q: [0.0000, 0.3500, 0.0500], ease: ease}
+      - {t: 3.300, q: [0.0000, 0.3700, 0.0500], ease: ease}
+      - {t: 3.600, q: [0.0000, -0.0500, 0.0000], ease: ease}
+      - {t: 3.900, q: [0.1000, -0.0500, 0.0000]}
+      - {t: 4.200, q: [-0.1000, -0.0500, 0.0000]}
+      - {t: 4.600, q: [0.0000, 0.0000, 0.0000], ease: ease}
+  back:
+    keys:
+      - {t: 0.000, q: [0.0000]}
+      - {t: 2.500, q: [-0.0150], ease: ease}
+      - {t: 3.300, q: [-0.0150], ease: ease}
+      - {t: 4.000, q: [0.0000], ease: ease}
+  eyes:
+    keys:
+      - {t: 0.000, q: [1, 1]}
+      - {t: 2.500, q: [0, 0], ease: linear}
+      - {t: 3.300, q: [0, 0]}
+      - {t: 3.600, q: [4, 4], ease: step}
+      - {t: 3.800, q: [0, 0], ease: step}
+      - {t: 3.950, q: [4, 4], ease: step}
+      - {t: 4.600, q: [1, 1], ease: linear}

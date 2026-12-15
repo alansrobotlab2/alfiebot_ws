@@ -1,0 +1,13 @@
+name: rest_folded
+description: "Forearms folded up in front: the quiet rest posture and the GR00T task start pose. Played for idle posture changes and rest:folded."
+tags: [rest]
+spoken: false
+end: folded
+while_driving: false
+tracks:
+  left_arm:
+    keys:
+      - {t: 0.000, q: [0.0000, 0.1000, -1.4800, -0.1400, 0.0000, 0.0000], ease: ease}
+  right_arm:
+    keys:
+      - {t: 0.000, q: [0.0000, 0.1200, -1.4800, -0.1400, 0.0000, 0.0000], ease: ease}

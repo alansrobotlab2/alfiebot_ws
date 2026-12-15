@@ -1,9 +1,10 @@
-"""Bringup group "groot": the GR00T client, episode recorder, episode
-manager and VR teleop (the ways a policy run or a demonstration starts).
+"""Bringup group "groot": the GR00T client, episode recorder and VR teleop
+(the ways a policy run or a demonstration starts). The episode manager has
+its own group (bringup_episode_manager.launch.py).
 
 Runs as the alfie@groot user service (systemd/README.md); alfie_bringup.py
-includes it for a one-shot manual launch, where launch_groot,
-launch_recorder and launch_episode_manager can each switch a part off.
+includes it for a one-shot manual launch, where launch_groot and
+launch_recorder can each switch a part off.
 """
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
@@ -36,13 +37,6 @@ def generate_launch_description():
             'dataset', default_value='',
             description='Session folder the episode recorder writes into '
                         '(~/alfie_data/raw/<session>); empty = today\'s session'),
-        # Episode manager serves the GR00T episode review/relabel API on :7880,
-        # for its own web UI and the Foxglove Episode Manager panel (through the
-        # nginx proxy at https://<robot>:8082/episodes, systemd/foxglove-proxy.conf).
-        DeclareLaunchArgument(
-            'launch_episode_manager', default_value='true',
-            description='Start the GR00T episode manager (alfie_gr00t episode_manager)'),
-
         # VR teleop: serves the WebXR UI (HTTPS 8443, WebSocket 8442) and feeds
         # cmd/<subsystem>/vr into the mux. Passive until a headset/controller
         # connects; it claims a subsystem only while that subsystem is driven.
@@ -73,22 +67,5 @@ def generate_launch_description():
                 FindPackageShare('alfie_gr00t'), 'launch', 'data_collection.launch.py'])),
             launch_arguments={'dataset': LaunchConfiguration('dataset')}.items(),
             condition=IfCondition(LaunchConfiguration('launch_recorder')),
-        ),
-
-        # GR00T episode manager. Opens the session the recorder writes into
-        # (empty = the newest); others, and the datasets from before sessions,
-        # can be picked in the UI.
-        Node(
-            package='alfie_gr00t',
-            namespace='alfie',
-            executable='episode_manager',
-            name='episode_manager',
-            parameters=[{'dataset': LaunchConfiguration('dataset')}],
-            output='screen',
-            emulate_tty=True,
-            sigterm_timeout='5',
-            sigkill_timeout='10',
-            respawn=True,
-            condition=IfCondition(LaunchConfiguration('launch_episode_manager')),
         ),
     ])

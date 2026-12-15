@@ -1,0 +1,34 @@
+name: ta_da
+description: "Arms sweep down and open toward something: ta-da, here it is."
+tags: [affect, present]
+spoken: true
+end: start
+while_driving: false
+lead: 0.8
+return: 1
+tracks:
+  left_arm:
+    keys:
+      - {t: 0.000, q: [0.2000, -1.3000, -0.2000, 0.0000, -0.0000, 0.3000], ease: ease}
+      - {t: 0.450, q: [0.4500, -0.9000, 0.9000, 0.0000, 1.2000, 0.6000], ease: ease}
+      - {t: 1.600, q: [0.4500, -0.9000, 0.9000, 0.0000, 1.2000, 0.6000], ease: ease}
+  right_arm:
+    keys:
+      - {t: 0.000, q: [-0.2000, -1.3000, -0.2000, 0.0000, 0.0000, 0.3000], ease: ease}
+      - {t: 0.450, q: [-0.4500, -0.9000, 0.9000, 0.0000, -1.2000, 0.6000], ease: ease}
+      - {t: 1.600, q: [-0.4500, -0.9000, 0.9000, 0.0000, -1.2000, 0.6000], ease: ease}
+  head:
+    keys:
+      - {t: 0.000, q: [0.0000, -0.1000, 0.0000], ease: ease}
+      - {t: 0.450, q: [0.0000, 0.1800, 0.0000], ease: ease}
+      - {t: 1.600, q: [0.0000, 0.1800, 0.0000], ease: ease}
+  back:
+    keys:
+      - {t: 0.000, q: [0.0000]}
+      - {t: 0.450, q: [0.0100], ease: ease}
+      - {t: 1.600, q: [0.0100], ease: ease}
+  eyes:
+    keys:
+      - {t: 0.000, q: [1, 1], ease: step}
+      - {t: 0.450, q: [5, 5], ease: step}
+      - {t: 1.600, q: [5, 5], ease: step}

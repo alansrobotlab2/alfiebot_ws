@@ -8,16 +8,17 @@
 #   alfie enable|disable G..      start G at boot and with `alfie start`, or not
 #
 # Groups: hw init camera odom audio foxglove groot_server groot agent
-#         perception depth nav           (systemd/README.md has what's in each)
+#         perception depth nav episode_manager servotool gesture_editor
+#         (systemd/README.md has what's in each)
 # `alfie restart` and `alfie restart init` rerun robot_init, which moves the
 # arms and the back.
 
 set -u
-ALL_GROUPS=(hw init camera odom audio foxglove groot_server groot agent perception depth nav)
+ALL_GROUPS=(hw init camera odom audio foxglove groot_server groot agent perception depth nav episode_manager servotool gesture_editor)
 
 die() { echo "alfie: $*" >&2; exit 2; }
 
-usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 # Group names -> unit names; no groups -> alfie.target. groot-server is
 # accepted for groot_server.
@@ -34,14 +35,14 @@ units() {
 
 status() {
   local g en act sub since
-  printf '%-13s %-9s %-22s %s\n' GROUP BOOT STATE SINCE
+  printf '%-16s %-9s %-22s %s\n' GROUP BOOT STATE SINCE
   for g in "${ALL_GROUPS[@]}"; do
     en=$(systemctl --user is-enabled "alfie@$g.service" 2>/dev/null) || true
     act=$(systemctl --user show -P ActiveState "alfie@$g.service")
     sub=$(systemctl --user show -P SubState "alfie@$g.service")
     since=$(systemctl --user show -P StateChangeTimestamp "alfie@$g.service")
     [ "$act" = inactive ] && since=''   # never started: the time is just the unit load
-    printf '%-13s %-9s %-22s %s\n' "$g" "${en:-disabled}" "$act ($sub)" "$since"
+    printf '%-16s %-9s %-22s %s\n' "$g" "${en:-disabled}" "$act ($sub)" "$since"
   done
 }
 

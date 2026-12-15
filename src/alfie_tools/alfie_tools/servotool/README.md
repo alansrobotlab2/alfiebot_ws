@@ -1,15 +1,22 @@
 # ServoTool
 
-Servo bring-up and diagnostics for **gen2 Alfie**, in a browser.
+Servo bring-up and diagnostics for **gen2 Alfie**: the backend of the
+**Servo Tool** panel in Foxglove (`alfie_foxglove_extension`).
 
 ```bash
-ros2 run alfie_tools servotool          # then open http://alfiebot.local:7870/
+alfie start servotool                   # or the Alfie Services panel; then add the Servo Tool panel
 ```
 
-It is a bench tool, not part of bringup: start it by hand when you need it, and
-stop it with Ctrl-C (it does not exit on SIGTERM; use `kill -INT <pid>`). The
-same UI is also available as the **Servo Tool** panel in Foxglove (see
-[Foxglove panel](#foxglove-panel)).
+It runs as the `alfie@servotool` user service (systemd/README.md). By hand,
+with that service stopped: `ros2 run alfie_tools servotool`; Ctrl-C or
+SIGTERM stops it, releasing whatever it holds. The node serves an HTTP API and
+a state stream, and no page of its own; the panel finds it over the Foxglove
+bridge (see [Foxglove panel](#foxglove-panel)).
+
+It sleeps until a panel connects: no subscriptions, no command timer and no
+register polling (a bus transaction on a Pico every poll) until the first API
+request or state stream, and again `idle_after_s` after the last one, once it
+holds nothing. Asleep it costs well under 1% of a core.
 
 ## What changed from servotool / servotool2
 
@@ -31,7 +38,7 @@ torque limit, exactly as `ServoCmd`/`ServoState` define them.
 Registers are reached per module through a `ServoService`
 (`alfie/low/left_arm/servoservice`, `alfie/low/right_arm/servoservice`,
 `alfie/low/headservoservice`), served by the Pico firmware from its servo tick.
-The page shows **one physical servo at a time**: its joint control on the left
+The panel shows **one physical servo at a time**: its joint control on the left
 and its register map on the right, polled at `memory_poll_hz`. EEPROM registers
 (PID gains, angle limits, protection settings) can be edited in place once the
 servo's write lock (0x37) is cleared and its torque is off; every write is read
@@ -59,9 +66,10 @@ rest of the time. It does not drive the base.
 
 * **Take control** per subsystem, explicitly. Targets are seeded from live
   feedback, so the first command is "stay exactly where you are".
-* **Operator deadman.** The browser heartbeats at ~2.5 Hz; after
+* **Operator deadman.** The panel heartbeats at ~2.5 Hz; after
   `control_timeout` (default 1.5 s) without one, every held subsystem is
-  released. Closing the tab, losing wifi, or killing the browser all release.
+  released. Closing the panel or Foxglove, losing wifi, or Foxglove being hidden
+  long enough for its timers to be throttled all release.
 * **Release means limp.** Releasing stops publishing. The mux forwards the next
   fresh source and, if there is none, the module firmware watchdog torques the
   servos off ~500 ms later — a held arm falls. Same as any commander dying.
@@ -88,9 +96,10 @@ the joint has no torque limit budget at all and cannot hold.
 | `forward_rate_hz` | `20` | command rate while holding control |
 | `control_timeout` | `1.5` | seconds without a heartbeat before releasing |
 | `max_speed` | `6.0` | rad/s ceiling on commanded joint speed |
+| `idle_after_s` | `30` | seconds without a client before it sleeps again |
 | `memory_poll_hz` | `2.0` | register-map read rate for the selected servo |
 | `allowed_origins` | `["https://app.foxglove.dev"]` | origins allowed to call the API cross-origin (the Foxglove panel); `"*"` allows any |
-| `urls_topic` | `/alfie/servotool/urls` | latched `std_msgs/String` advertising the UI URLs, for the Foxglove panel |
+| `urls_topic` | `/alfie/servotool/urls` | latched `std_msgs/String` advertising the API's URLs, for the Foxglove panel |
 
 ```bash
 ros2 run alfie_tools servotool --ros-args -p port:=8080 -p host:=127.0.0.1
@@ -98,36 +107,26 @@ ros2 run alfie_tools servotool --ros-args -p port:=8080 -p host:=127.0.0.1
 
 ## Foxglove panel
 
-The **Servo Tool** panel in `alfie_foxglove_extension` is a second front end
-on the same API and state stream. It finds the node through `urls_topic` over
-the bridge, or through the nginx route `https://<robot>:8082/servotool/`
-(`systemd/foxglove-proxy.conf`) from the HTTPS web app. Cross-origin POSTs from
-anything outside `allowed_origins` are refused with 403, since a stray page on
-the LAN could otherwise move the arms.
+The **Servo Tool** panel in `alfie_foxglove_extension` is the front end. It
+finds the node through `urls_topic` over the bridge, or through the nginx route
+`https://<robot>:8082/servotool/` (`systemd/foxglove-proxy.conf`) from the
+HTTPS web app, which can't call plain HTTP. Cross-origin calls are answered
+only for `allowed_origins`, and POSTs from anything else are refused with 403,
+since a stray page on the LAN could otherwise move the arms. If the panel can't
+connect, the node logs the origin it refused once: add that to
+`allowed_origins`.
 
-## Getting to it over wifi
-
-The default bind is `0.0.0.0`, so it is already reachable from any laptop,
-tablet or phone on the same wifi as the robot. Startup logs the URLs that
-actually work, e.g.
+The default bind is `0.0.0.0`, so the API is reachable from any machine on the
+robot's network; startup logs the URLs, e.g.
 
 ```
-[INFO] [servotool]: servotool web UI: http://192.168.50.201:7870/  http://alfiebot.local:7870/  http://127.0.0.1:7870/
+[INFO] [servotool]: servotool API (Foxglove Servo Tool panel): http://192.168.50.201:7870/  http://alfiebot.local:7870/  http://127.0.0.1:7870/
 ```
 
-Prefer the `alfiebot.local` form — avahi publishes it, so it survives the robot
-picking up a different DHCP lease. It resolves out of the box on macOS, iOS and
-Windows 10+; on Linux clients it needs `libnss-mdns`. Fall back to the raw IP if
-mDNS is filtered (some guest/isolated wifi networks block multicast, which also
-means those networks may block the connection entirely).
-
-Nothing else is required: there is no ufw/firewalld on the robot image, and the
-port is not privileged.
-
-**There is no authentication.** Anyone who can reach the port can move the arms.
-That is the trade for being able to open it from a phone while standing at the
-robot — keep it on a trusted network. On an untrusted one, bind to loopback and
-forward the port over SSH instead:
+**There is no authentication.** Anyone who can reach the port can move the arms:
+keep it on a trusted network. On an untrusted one, bind to loopback and use the
+nginx route, or forward the port over SSH and set the panel's Server URL to
+`http://127.0.0.1:7870`:
 
 ```bash
 ros2 run alfie_tools servotool --ros-args -p host:=127.0.0.1     # on the robot
@@ -143,18 +142,12 @@ servotool/
 │   ├── joint_config.py      joint table, URDF limits, status-bit decode
 │   └── servo_bridge.py      subscriptions, mux publishing, control ownership,
 │                            register reads/writes
-├── server/
-│   └── http_server.py       stdlib HTTP: static files, JSON API, SSE stream
-└── web/
-    ├── index.html, app.js, api.js, styles.css
-    ├── components/          TopBar, ServoSelector, AngleColumn, LiveStrip,
-    │                        MemoryPanel, EyesPanel, BackPanel
-    └── vendor/              React 18 + htm (UMD, vendored)
+└── server/
+    └── http_server.py       stdlib HTTP: JSON API, SSE stream, CORS
 ```
 
-No build step and no Python dependencies beyond `rclpy`. The Jetson has no
-node/npm, so React is vendored as UMD and `htm` provides JSX-like syntax through
-tagged templates — `ros2 run` works on a fresh image with only ROS installed.
+No Python dependencies beyond `rclpy`. The UI lives in
+`alfie_foxglove_extension/src/servoTool`.
 
 ## HTTP API
 
@@ -183,7 +176,7 @@ ros2 topic hz /alfie/low/left_arm/armstate
 ros2 topic hz /alfie/low/headstate
 ```
 
-**Panels show data but nothing moves** — `command_mux` has to be running; the
+**The panel shows data but nothing moves** — `command_mux` has to be running; the
 tool only ever talks to it. Check `ros2 topic echo /alfie/estop_state`, and that
 the mux config knows the `tool` source (`alfie_bringup/config/command_mux.yaml`).
 

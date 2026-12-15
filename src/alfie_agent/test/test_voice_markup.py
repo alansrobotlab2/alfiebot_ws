@@ -1,6 +1,6 @@
 """Libra voice markup: <style:...> per reply, sound tags inline (speakable.py)."""
 from alfie_agent.harness import SpokenFilter
-from alfie_agent.speakable import ClauseStream, strip_voice_tags, take_style
+from alfie_agent.speakable import ClauseStream, strip_voice_tags, take_gesture, take_style
 
 
 def test_take_style_reads_and_removes_the_marker():
@@ -9,6 +9,22 @@ def test_take_style_reads_and_removes_the_marker():
     assert take_style("<Style=Whispering> shh") == ("whispering", "shh")
     assert take_style("No marker here.") == (None, "No marker here.")
     assert take_style("<style:sad>") == ("sad", "")
+
+
+def test_take_gesture_reads_and_removes_the_tag():
+    assert take_gesture("<g:wave> Hi there!") == ("wave", "Hi there!")
+    assert take_gesture("I have no idea <g:Shrug>, sorry.") == ("shrug", "I have no idea, sorry.")
+    assert take_gesture("<gesture=think> Hmm.") == ("think", "Hmm.")
+    assert take_gesture("Ha <laugh> no gesture.") == (None, "Ha <laugh> no gesture.")
+    assert take_gesture("<style:sad> Oh.") == (None, "<style:sad> Oh.")
+
+
+def test_gesture_tags_survive_the_stream_filters_split_across_deltas():
+    f, cs, out = SpokenFilter(), ClauseStream(), []
+    for d in ["Hi there <g:wa", "ve>! Nice to ", "meet you."]:
+        out += cs.feed(f.feed(d))
+    out += cs.feed(f.flush()) + cs.flush()
+    assert take_gesture(out[0]) == ("wave", "Hi there!")
 
 
 def test_sound_tags_are_not_style_markers():

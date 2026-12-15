@@ -1,0 +1,26 @@
+name: startle
+description: "Flinch at a sudden noise: arms jerk up, head back, eyes wide."
+tags: [reflex, surprise]
+spoken: false
+end: start
+while_driving: false
+lead: 0.15
+return: 0.9
+tracks:
+  left_arm:
+    keys:
+      - {t: 0.000, q: [-0.1000, -0.5500, -1.2500, 0.2000, -0.0000, 0.0000], ease: ease}
+      - {t: 0.700, q: [-0.1000, -0.5500, -1.2500, 0.2000, -0.0000, 0.0000], ease: ease}
+  right_arm:
+    keys:
+      - {t: 0.000, q: [0.1000, -0.5500, -1.2500, 0.2000, 0.0000, 0.0000], ease: ease}
+      - {t: 0.700, q: [0.1000, -0.5500, -1.2500, 0.2000, 0.0000, 0.0000], ease: ease}
+  head:
+    keys:
+      - {t: 0.000, q: [0.0000, -0.2000, 0.0000], ease: ease}
+      - {t: 0.700, q: [0.0000, -0.1500, 0.0000], ease: ease}
+  eyes:
+    keys:
+      - {t: 0.000, q: [8, 8], ease: step}
+      - {t: 0.600, q: [8, 8]}
+      - {t: 1.000, q: [1, 1], ease: linear}

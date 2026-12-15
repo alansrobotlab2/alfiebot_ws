@@ -7,6 +7,14 @@ Custom Foxglove panels for Alfie, packaged as one Foxglove extension.
 | Episode Manager | `alfie_gr00t` episode manager node (HTTP API) |
 | AlfieVR | `alfie_vr` web UI served by `alfie_teleop_vr` (HTTPS, port 8443) |
 | Servo Tool | `alfie_tools` servotool node (HTTP API + SSE, port 7870) |
+| Gesture Editor | `alfie_gestures` gesture_editor node (HTTP API + SSE, port 7890) |
+| Alfie Services | `alfie_bringup` service_manager node (topics over the Foxglove bridge) |
+
+Servo Tool and Gesture Editor are the only front ends of their nodes: the
+nodes serve an API and no page of their own. The episode manager, servotool
+and the gesture editor each run as a user service (`alfie@episode_manager`,
+`alfie@servotool`, `alfie@gesture_editor`; systemd/README.md), and servotool
+and the editor sleep until a panel connects.
 
 ## Build
 
@@ -51,8 +59,9 @@ node's HTTP API; see `alfie_gr00t/DATA_COLLECTION.md` for the workflow. The
 node's own web page (`alfie_gr00t/episode_manager/web`) uses the same API but
 only plays, relabels and deletes.
 
-1. The node runs with bringup (`launch_episode_manager:=true`, the default), or
-   by hand: `ros2 run alfie_gr00t episode_manager`.
+1. The node runs as the `alfie@episode_manager` service (Alfie Services panel,
+   or `alfie start episode_manager`); by hand, with that service stopped:
+   `ros2 run alfie_gr00t episode_manager`.
 2. Add the **Episode Manager** panel. With **Server URL** left empty it finds
    the node through the robot Foxglove is connected to:
    - The node advertises its URLs on `/alfie/episode_manager/urls`
@@ -77,14 +86,15 @@ focus, and take precedence over Foxglove's own while it does.
 
 ## Servo Tool panel
 
-A port of servotool's own web UI (`alfie_tools/servotool/web`): pick a servo,
+The front end of the servotool node (`alfie_tools/servotool`): pick a servo,
 command its joint, read and edit its register map, plus the eyes and back.
-It talks to the same HTTP API and state stream, so both work side by side and
-share one set of control ownership; the node keeps every safety rule (take /
-release per subsystem, the heartbeat deadman, clamping to URDF limits).
+The node keeps every safety rule (take / release per subsystem, the heartbeat
+deadman, clamping to URDF limits).
 
-1. servotool is a bench tool and not part of bringup:
-   `ros2 run alfie_tools servotool` on the robot.
+1. servotool runs as the `alfie@servotool` service (start it in the Alfie
+   Services panel or with `alfie start servotool`). It sleeps until a panel
+   connects: no subscriptions, timers or register polling until then, and
+   again 30 s after the last panel leaves.
 2. Add the **Servo Tool** panel. With **Server URL** left empty it finds the
    node the same way the Episode Manager does: the node advertises its URLs on
    `/alfie/servotool/urls` (latched), and the web app's `ds.url` maps
@@ -100,6 +110,65 @@ Holding control needs the panel to keep heartbeating. If Foxglove is hidden
 long enough for the browser to throttle its timers, or the panel is closed,
 the node releases everything after `control_timeout` (1.5 s) - and a released
 arm goes limp.
+
+## Gesture Editor panel
+
+The editor for Alfie's gesture clips (`alfie_gestures`, see its README): the
+clip library, a 3D view of Alfie built from the URDF meshes (three.js, posed
+at the playhead, a faint copy showing the live robot), a timeline with one
+lane per track (arms, head, back, eyes), the selected key's joint values and
+the joint curves. Every edit is planned and checked by the node with the same
+code the gesture node plays clips with; limits, speeds and collisions show as
+bands on the timeline, and collisions turn the links red in the 3D view.
+Saving writes the clip into the library on the robot, where the gesture node
+picks it up on its next play.
+
+1. The editor runs as the `alfie@gesture_editor` service (Alfie Services
+   panel, or `alfie start gesture_editor`). Like servotool it sleeps until a
+   panel connects and 30 s after the last one leaves.
+2. Add the **Gesture Editor** panel. With **Server URL** left empty it finds
+   the node like the others: `/alfie/gesture_editor/urls` (latched), or the
+   web app's `ds.url`: `ws://<robot>:8765` -> `http://<robot>:7890`,
+   `wss://<robot>:8082` -> `https://<robot>:8082/gestures`
+   (`systemd/foxglove-proxy.conf`).
+3. Cross-origin calls are allowed only from the node's `allowed_origins`
+   parameter (default `https://app.foxglove.dev`); a refused origin is logged
+   once, add it there (the desktop app's, for one).
+
+On the robot, after **Take control** (mux source `editor`, priority 105: above
+VR, below servotool): Play on robot (from the live pose, ending at rest), Pose
+at playhead / Pose robot (move there and hold), Limp left / right (to pose an
+arm by hand, then **From robot**), Release (to rest, then limp), E-STOP. The
+same deadman as Servo Tool: if the panel stops heartbeating for
+`control_timeout` (1.5 s) the node releases, which sends the arms to rest and
+then lets them go limp.
+
+Keys while the panel has focus: Space play / pause, Del delete the key,
+Ctrl+Z / Ctrl+Shift+Z undo / redo, Ctrl+C / Ctrl+V copy / paste a key's
+values, Ctrl+S save, arrows step the playhead. A browser without WebGL shows
+everything but the 3D view.
+
+## Alfie Services panel
+
+Alfie's bringup services (the `alfie@<group>` user services of
+systemd/README.md), what the `alfie` command does on the robot: every group
+with its state, how long it's been in it, CPU (percent of one core) and
+memory, how often systemd restarted it, and whether it starts at boot. Start,
+stop and restart a group, or restart everything; Log shows the group's last 80
+journal lines, refreshed every 4 s while open.
+
+There's nothing to configure: the backend, `service_manager`, runs in the
+`foxglove` group next to the bridge and talks over it on
+`/alfie/services/status` (latched, every 2 s), `/alfie/services/request` and
+`/alfie/services/reply` (std_msgs/String, JSON). The bridge must allow client
+publishing (it does, `clientPublish`). Group names and descriptions come from
+the robot's `alfie` command and systemd/README.md.
+
+Stops and restarts ask first, with what they do beyond the obvious (`init`
+moves the arms and back, `hw` drops the boards for a few seconds, `foxglove`
+disconnects the panel until it reconnects). Stopping `foxglove`, or
+everything, isn't offered: it would cut the panel off. Use `alfie` in a shell
+for those.
 
 ## AlfieVR panel
 

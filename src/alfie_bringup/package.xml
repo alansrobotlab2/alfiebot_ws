@@ -13,6 +13,8 @@
   <exec_depend>alfie_msgs</exec_depend>
   <exec_depend>alfie_vr</exec_depend>
   <exec_depend>alfie_gr00t</exec_depend>
+  <exec_depend>alfie_gestures</exec_depend>
+  <exec_depend>alfie_tools</exec_depend>
   <exec_depend>rclpy</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>std_msgs</exec_depend>

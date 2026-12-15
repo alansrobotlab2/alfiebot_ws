@@ -69,6 +69,22 @@ def take_style(clause: str):
     return found[-1].strip().lower(), text
 
 
+# Body gestures (alfie_gestures): a reply may carry one <g:NAME> tag in the
+# sentence it goes with (prompt_builder._gesture_rules); the agent strips it and
+# has the gesture node play it when TTS starts that clause.
+_GESTURE_MARK = re.compile(r"<\s*g(?:esture)?\s*[:=]\s*([A-Za-z_]{1,40})\s*>", re.IGNORECASE)
+
+
+def take_gesture(clause: str):
+    """(gesture name or None, clause without its <g:...> tags). The first tag wins."""
+    found = _GESTURE_MARK.findall(clause)
+    if not found:
+        return None, clause
+    text = _SPACES.sub(" ", _GESTURE_MARK.sub(" ", clause)).strip()
+    text = re.sub(r"\s+([,.;:!?])", r"\1", text)      # "no idea <g:shrug>, so" -> "no idea, so"
+    return found[0].strip().lower(), text
+
+
 def strip_voice_tags(text: str) -> str:
     """Text as it is heard: style markers and sound tags removed."""
     return _SPACES.sub(" ", _VOICE_TAG.sub(" ", text or "")).strip()

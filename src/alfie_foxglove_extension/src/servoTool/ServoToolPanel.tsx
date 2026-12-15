@@ -77,8 +77,9 @@ function Setup({ onUrl }: { onUrl: (url: string) => void }): ReactElement {
         <h2>Connect to servotool</h2>
         <p className="hint">
           Waiting for the robot to advertise servotool on <code>{SERVOTOOL_URLS_TOPIC}</code>. That
-          needs Foxglove connected to the robot&apos;s bridge and the servotool node running (
-          <code>ros2 run alfie_tools servotool</code>; bringup does not start it). Or enter its URL:{" "}
+          needs Foxglove connected to the robot&apos;s bridge and the <code>servotool</code>{" "}
+          service running (Alfie Services panel, or <code>alfie start servotool</code>). Or enter
+          its URL:{" "}
           <code>http://&lt;robot&gt;:{SERVOTOOL_PORT}</code>, or{" "}
           <code>https://&lt;robot&gt;:{PROXY_PORT}/servotool</code> through the nginx proxy (the
           only option from the Foxglove web app, which can&apos;t call plain HTTP).

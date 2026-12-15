@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.6.1
+
+- Gesture Editor: the 3D robot takes the URDF colours as sRGB, as Foxglove's
+  3D panel does, so it is dark grey again instead of washed out to pale grey;
+  the live-pose overlay gets its own light tint so it still shows against the
+  dark background.
+
+## 0.6.0
+
+- Alfie Services panel: every alfie@<group> bringup service with state, since,
+  CPU, memory, restarts and boot; start / stop / restart a group or restart
+  everything (with a confirmation that says what it does), and its recent log.
+  Talks to the new service_manager node (alfie_bringup, foxglove group) over
+  the bridge; nothing to configure.
+- Servo Tool, Gesture Editor, Episode Manager: their hints now point at the
+  backends' services (alfie@servotool, alfie@gesture_editor,
+  alfie@episode_manager) instead of `ros2 run`.
+
+## 0.5.0
+
+- Gesture Editor panel: authors the gesture clips of alfie_gestures against
+  the gesture_editor node's HTTP API and state stream: clip library, 3D view
+  from the URDF meshes (three.js), timeline, key values, joint curves, the
+  node's limit / speed / collision checks, and play / pose / limp on the robot
+  under the node's take-control and deadman. Finds the node through
+  /alfie/gesture_editor/urls or the bridge address, like the others. Needs the
+  gesture_editor of the same change (allowed_origins, URL advertising) and the
+  /gestures/ route in systemd/foxglove-proxy.conf.
+- Servo Tool panel: now servotool's only front end; the node no longer serves
+  its own page.
+
 ## 0.4.0
 
 - Episode Manager: recording sessions and the task registry. Start, switch and

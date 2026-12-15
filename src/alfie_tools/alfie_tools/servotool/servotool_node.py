@@ -1,12 +1,15 @@
-"""ServoTool3 - servo bring-up and diagnostics for gen2 Alfie, in the browser.
+"""ServoTool3 - servo bring-up and diagnostics for gen2 Alfie: the backend of
+the Servo Tool panel in Foxglove (alfie_foxglove_extension).
 
 Usage:
     ros2 run alfie_tools servotool
     ros2 run alfie_tools servotool --ros-args -p port:=8080 -p host:=127.0.0.1
 
-Then open http://<robot>:7870/.
+Then add the Servo Tool panel in Foxglove; it finds the node through
+``urls_topic``. The node serves an HTTP API (port 7870, or
+https://<robot>:8082/servotool through the nginx proxy) and no page.
 
-The default bind is 0.0.0.0, so the UI is reachable from any machine on the
+The default bind is 0.0.0.0, so the API is reachable from any machine on the
 same wifi. The startup log prints the URLs that actually work.
 
 Parameters:
@@ -29,12 +32,14 @@ Parameters:
 """
 
 import json
+import signal
 import socket
 import sys
 import threading
 
 import rclpy
 from rclpy.executors import MultiThreadedExecutor
+from rclpy.signals import SignalHandlerOptions
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from std_msgs.msg import String
 
@@ -60,7 +65,7 @@ def _lan_address():
 
 
 def _urls(host: str, port: int):
-    """URLs the UI can actually be opened at, best first."""
+    """URLs the API can actually be reached at, best first."""
     if host not in ('0.0.0.0', '::', ''):
         return [f'http://{host}:{port}/']
 
@@ -77,8 +82,14 @@ def _urls(host: str, port: int):
 
 
 def main(args=None):
-    """Start the ROS bridge and serve the web UI until interrupted."""
-    rclpy.init(args=args)
+    """Start the ROS bridge and serve the API until interrupted."""
+    # Our own SIGINT/SIGTERM handling: rclpy's would shut the context down but
+    # leave serve_forever() running, so the process hung until SIGKILL (a
+    # service stop took the full kill timeout) and never released control.
+    # As KeyboardInterrupt, both end serve_forever() with ROS still up, so the
+    # release below still reaches the mux.
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     node = rclpy.create_node('servotool')
     logger = node.get_logger()
 
@@ -110,7 +121,7 @@ def main(args=None):
         sys.exit(1)
 
     urls = _urls(host, port)
-    logger.info(f'servotool web UI: {"  ".join(urls)}')
+    logger.info(f'servotool API (Foxglove Servo Tool panel): {"  ".join(urls)}')
 
     # The Foxglove panel can't see which address Foxglove used to reach the
     # bridge, so the robot tells it, over the bridge. Latched for late joiners,

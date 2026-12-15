@@ -74,40 +74,59 @@
     # "init" is robot_init, the one-shot startup sequence (head zero, arm tuck,
     # back calibration). It outranks everything, tool included, for the few
     # seconds it runs at bringup, then stops publishing for good.
+    #
+    # "editor" is the gesture editor (ros2 run alfie_gestures gesture_editor),
+    # a bench tool like servotool with take/release and an operator deadman:
+    # above vr and everything autonomous, below tool and init.
+    #
+    # "gesture" is alfie_gestures' gesture_node: expressive clips and the
+    # arms' idle postures. Below every task source (groot, hold) and Nav2's
+    # look-ahead, above the agent's head looks and the idle behavior; it backs
+    # off a track the moment a higher source publishes on it.
     left_arm:
-      init:   {priority: 120, timeout: 0.5}
-      tool:   {priority: 110, timeout: 0.5}
-      vr:     {priority: 100, timeout: 0.2}
-      groot:  {priority: 50, timeout: 0.2}
-      hold:   {priority: 60, timeout: 0.5}   # alfie_agent errands: keep an item in hand while driving
+      init:    {priority: 120, timeout: 0.5}
+      tool:    {priority: 110, timeout: 0.5}
+      editor:  {priority: 105, timeout: 0.5}
+      vr:      {priority: 100, timeout: 0.2}
+      hold:    {priority: 60, timeout: 0.5}   # alfie_agent errands: keep an item in hand while driving
+      groot:   {priority: 50, timeout: 0.2}
+      gesture: {priority: 35, timeout: 0.5}
     right_arm:
-      init:   {priority: 120, timeout: 0.5}
-      tool:   {priority: 110, timeout: 0.5}
-      vr:     {priority: 100, timeout: 0.2}
-      groot:  {priority: 50, timeout: 0.2}
-      hold:   {priority: 60, timeout: 0.5}   # alfie_agent errands: keep an item in hand while driving
+      init:    {priority: 120, timeout: 0.5}
+      tool:    {priority: 110, timeout: 0.5}
+      editor:  {priority: 105, timeout: 0.5}
+      vr:      {priority: 100, timeout: 0.2}
+      hold:    {priority: 60, timeout: 0.5}   # alfie_agent errands: keep an item in hand while driving
+      groot:   {priority: 50, timeout: 0.2}
+      gesture: {priority: 35, timeout: 0.5}
     head:
-      init:   {priority: 120, timeout: 0.5}
-      tool:   {priority: 110, timeout: 0.5}
-      vr:     {priority: 100, timeout: 0.2}
-      groot:  {priority: 50, timeout: 0.2}
-      nav:    {priority: 40, timeout: 0.5}   # alfie_nav nav_head: eyes where the base is going
-      agent:  {priority: 30, timeout: 0.5}
-      idle:   {priority: 10, timeout: 0.5}
+      init:    {priority: 120, timeout: 0.5}
+      tool:    {priority: 110, timeout: 0.5}
+      editor:  {priority: 105, timeout: 0.5}
+      vr:      {priority: 100, timeout: 0.2}
+      groot:   {priority: 50, timeout: 0.2}
+      nav:     {priority: 40, timeout: 0.5}   # alfie_nav nav_head: eyes where the base is going
+      gesture: {priority: 35, timeout: 0.5}
+      agent:   {priority: 30, timeout: 0.5}
+      idle:    {priority: 10, timeout: 0.5}
     back:
-      init:   {priority: 120, timeout: 0.5}
-      tool:   {priority: 110, timeout: 0.5}
-      vr:     {priority: 100, timeout: 0.2}
-      groot:  {priority: 50, timeout: 0.2}
-      hold:   {priority: 60, timeout: 0.5}   # alfie_agent errands: keep an item in hand while driving
-      idle:   {priority: 10, timeout: 0.5}
+      init:    {priority: 120, timeout: 0.5}
+      tool:    {priority: 110, timeout: 0.5}
+      editor:  {priority: 105, timeout: 0.5}
+      vr:      {priority: 100, timeout: 0.2}
+      hold:    {priority: 60, timeout: 0.5}   # alfie_agent errands: keep an item in hand while driving
+      groot:   {priority: 50, timeout: 0.2}
+      gesture: {priority: 35, timeout: 0.5}
+      idle:    {priority: 10, timeout: 0.5}
     base:
-      vr:     {priority: 100, timeout: 0.2}
-      joy:    {priority: 90, timeout: 0.2}
-      groot:  {priority: 50, timeout: 0.2}
-      nav:    {priority: 40, timeout: 0.5}
+      vr:      {priority: 100, timeout: 0.2}
+      joy:     {priority: 90, timeout: 0.2}
+      groot:   {priority: 50, timeout: 0.2}
+      nav:     {priority: 40, timeout: 0.5}
     eyes:
-      tool:   {priority: 110, timeout: 0.5}
-      joy:    {priority: 90, timeout: 0.2}
-      agent:  {priority: 30, timeout: 0.5}
-      idle:   {priority: 10, timeout: 0.5}
+      tool:    {priority: 110, timeout: 0.5}
+      editor:  {priority: 105, timeout: 0.5}
+      joy:     {priority: 90, timeout: 0.2}
+      gesture: {priority: 35, timeout: 0.5}
+      agent:   {priority: 30, timeout: 0.5}
+      idle:    {priority: 10, timeout: 0.5}

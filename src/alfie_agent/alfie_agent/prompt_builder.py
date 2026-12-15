@@ -120,10 +120,26 @@ def _render_profile(profile):
     return "# Memory\n\n" + profile.strip()
 
 
-def build_system_prompt(soul_text, tools=None, recent_memory=None, profile=None):
+def _gesture_rules(names):
+    """How the reply may move the arms: <g:NAME> tags (alfie_gestures clips
+    marked spoken). The agent strips them and the gesture node plays each as
+    TTS starts the clause it sits in."""
+    if not names:
+        return ""
+    tags = ", ".join(f"<g:{n}>" for n in names)
+    return ("Your body can act too: when a gesture clearly fits what you are "
+            f"saying, put one gesture tag in the sentence it goes with — {tags}. "
+            "It plays as you say that sentence. A gesture tag is not a stage "
+            "direction and is never spoken. Most replies need none; never more "
+            "than one.")
+
+
+def build_system_prompt(soul_text, tools=None, recent_memory=None, profile=None,
+                        gestures=None):
     """
     Assemble the full system prompt from the SOUL text and tool specs.
 
+    ``gestures``: body gestures a reply may carry as <g:NAME> tags.
     ``profile`` (curated memory) and ``recent_memory``, if given, are appended as
     trailing sections so the static sections ahead of them keep a cacheable
     prefix (see module docstring). The profile goes first: it changes less often.
@@ -132,6 +148,7 @@ def build_system_prompt(soul_text, tools=None, recent_memory=None, profile=None)
     tool_block = _render_tools(tools or [])
     if tool_block:
         sections.append(tool_block)
+    sections.append(_gesture_rules(gestures))
     sections.append(_SPOKEN_RULES)
     if profile and profile.strip():
         sections.append(_render_profile(profile))

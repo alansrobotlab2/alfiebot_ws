@@ -1,0 +1,17 @@
+name: shush
+description: "Finger to the lips, lean in: shh, quiet please."
+tags: [social]
+spoken: true
+end: start
+while_driving: false
+lead: 0.9
+return: 0.9
+tracks:
+  right_arm:
+    keys:
+      - {t: 0.000, q: [0.5280, -0.9330, -0.7770, -0.2640, 0.0000, 0.0000], ease: ease}
+      - {t: 1.400, q: [0.5280, -0.9330, -0.7770, -0.2640, 0.0000, 0.0000], ease: ease}
+  head:
+    keys:
+      - {t: 0.000, q: [0.0000, 0.1000, 0.0000], ease: ease}
+      - {t: 1.400, q: [0.0000, 0.1000, 0.0000], ease: ease}

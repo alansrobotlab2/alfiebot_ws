@@ -32,6 +32,10 @@ GROUPS = [
     ('perception', None),
     ('depth', 'launch_depth'),
     ('nav', 'launch_nav'),
+    # Tool backends for the Foxglove panels: idle until a panel uses them.
+    ('episode_manager', 'launch_episode_manager'),
+    ('servotool', 'launch_servotool'),
+    ('gesture_editor', 'launch_gesture_editor'),
 ]
 
 
@@ -81,6 +85,12 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'launch_episode_manager', default_value='true',
             description='Start the GR00T episode manager (alfie_gr00t episode_manager)'),
+        DeclareLaunchArgument(
+            'launch_servotool', default_value='true',
+            description='Start the servotool backend of the Foxglove Servo Tool panel'),
+        DeclareLaunchArgument(
+            'launch_gesture_editor', default_value='true',
+            description='Start the gesture editor backend of the Foxglove Gesture Editor panel'),
         DeclareLaunchArgument(
             'launch_depth', default_value='true',
             description='Start stereo depth + nvblox (alfie_depth, supervised)'),

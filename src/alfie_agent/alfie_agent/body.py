@@ -44,14 +44,16 @@ never spins.
     each event as it happens (the agent logs it).
 """
 import ast
+import json
 import math
 import threading
 import time
+import uuid
 from collections import deque
 
 from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
                        ReliabilityPolicy)
-from std_msgs.msg import Bool, String
+from std_msgs.msg import Bool, Empty, String
 
 from alfie_msgs.msg import (ArmCmd, BackCmd, HeadCmd, HeadState, JetsonState,
                             RobotLowState, ServoCmd)
@@ -153,6 +155,14 @@ class Body:
             node.create_publisher(BackCmd, 'cmd/back/groot', state_qos),
         ]
 
+        # --- gestures (alfie_gestures gesture_node, in the hw group) ---
+        gesture_qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
+        self.gesture_play_pub = node.create_publisher(String, 'gesture/play', gesture_qos)
+        node.create_subscription(String, 'gesture/result', self._on_gesture_result, gesture_qos)
+        self._gesture_waits = {}      # request id -> [threading.Event, result dict]
+        self.gesture_stop_pub = node.create_publisher(Empty, 'gesture/stop', gesture_qos)
+        self.gesture_cue_pub = node.create_publisher(String, 'gesture/cue', gesture_qos)
+
         # --- timers ---
         self._timers = {}             # label -> monotonic deadline
         self._timer_jobs = {}         # label -> {"skill", "args", "every_s", "retries"}
@@ -219,6 +229,63 @@ class Body:
             return {"error": str(e)}
         self._start_plan(frames, end, name)
         return {"ok": True, "gesture": name}
+
+    # --- body gestures (alfie_gestures) ---------------------------------------------
+
+    def play_gesture(self, name, mirror=False, origin="agent", timeout=3.0):
+        """Play a clip on the gesture node (or "rest:<posture>"). Blocks for
+        the answer (not the motion): call it from a worker thread."""
+        if self.node.count_subscribers('gesture/play') == 0:
+            return {"error": "the gesture player isn't running"}
+        rid = uuid.uuid4().hex[:12]
+        wait = [threading.Event(), None]
+        with self._lock:
+            self._gesture_waits[rid] = wait
+        self.gesture_play_pub.publish(String(data=json.dumps(
+            {"id": rid, "name": str(name), "mirror": bool(mirror), "origin": str(origin)})))
+        got = wait[0].wait(timeout)
+        with self._lock:
+            self._gesture_waits.pop(rid, None)
+        if not got or wait[1] is None:
+            return {"error": "the gesture player didn't answer"}
+        res = wait[1]
+        if not res.get("ok"):
+            return {"error": f"can't do that now: {res.get('message')}"}
+        return {"ok": True, "gesture": name, "seconds": round(float(res.get("duration") or 0), 1)}
+
+    def _on_gesture_result(self, msg):
+        try:
+            res = json.loads(msg.data)
+        except ValueError:
+            return
+        with self._lock:
+            wait = self._gesture_waits.get(res.get("id")) if isinstance(res, dict) else None
+        if wait is not None:
+            wait[1] = res
+            wait[0].set()
+
+    def play_gesture_later(self, name, delay_s=0.0, origin="reflex"):
+        """Fire and forget, off the caller's thread (reflexes, callbacks)."""
+        def run():
+            if delay_s > 0:
+                time.sleep(delay_s)
+            res = self.play_gesture(name, origin=origin)
+            if "error" in res:
+                self.node.get_logger().info(f'gesture {name} ({origin}): {res["error"]}')
+        threading.Thread(target=run, daemon=True).start()
+
+    def gesture_cue(self, turn, text, gesture=None, style=None):
+        """Have the gesture node play ``gesture`` (or the reply style's
+        gesture) when TTS starts saying ``text``."""
+        cue = {"turn": int(turn or 0), "text": text}
+        if gesture:
+            cue["gesture"] = gesture
+        if style:
+            cue["style"] = style
+        self.gesture_cue_pub.publish(String(data=json.dumps(cue)))
+
+    def stop_gestures(self):
+        self.gesture_stop_pub.publish(Empty())
 
     def _start_plan(self, frames, end, label, quiet=False):
         plan = (time.monotonic(), frames, end, label)
@@ -707,6 +774,16 @@ class Body:
         if not self._live(task, self.activate_pub, Bool(data=False)):
             return False
         task["cancel"].wait(0.3)
+        # A folded start pose and an arm hanging (forearm down, elbow > 1 rad):
+        # let the gesture node fold it first (a checked, smooth move; it refuses
+        # while anything else holds the arms, and then this does it all).
+        state = self._state22()
+        hanging = state is not None and (state[9] > 1.0 or state[15] > 1.0)
+        if hanging and all(float(pose[a][2]) < -1.0 for a in ("left_arm", "right_arm")):
+            res = self.play_gesture("rest:folded", origin=f'start of {task["description"]}')
+            if res.get("seconds"):
+                if task["cancel"].wait(float(res["seconds"]) + 0.2):
+                    return False
         return self._hold_pose(task, pose, self.pose_timeout_s, until_settled=True)
 
     def _run_stage(self, task, step, activate):
@@ -765,6 +842,9 @@ class Body:
         self.node.get_logger().warn(f'{task["description"]} ended: {msg}')
         self._event(f'{self._task_name(task)} ended: "{msg}"')
         self._announce(msg)
+        if msg.startswith(("I stopped", "Something went wrong")):
+            # after the client reports idle (its status is 1 Hz)
+            self.play_gesture_later("shrug", delay_s=3.0, origin="reflex: task failed")
 
     def _run_plan(self, task):
         """The sequence; returns what to announce, or None if cancelled."""
@@ -1158,6 +1238,7 @@ class Body:
             stopped.append("policy")
         if self.stop_head():
             stopped.append("head")
+        self.stop_gestures()
         return stopped
 
     # --- timers -----------------------------------------------------------------

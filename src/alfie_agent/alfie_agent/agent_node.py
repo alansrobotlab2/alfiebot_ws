@@ -91,7 +91,7 @@ from alfie_agent.prefetch import Prefetcher
 from alfie_agent.skills import SkillRegistry
 from alfie_agent.llm_client import LLMClient
 from alfie_agent.participants import UNKNOWN_VOICE, Roster, render_history, user_turn
-from alfie_agent.speakable import ClauseStream, strip_voice_tags, take_style
+from alfie_agent.speakable import ClauseStream, strip_voice_tags, take_gesture, take_style
 from alfie_agent.tools import lloyd as lloyd_tool
 from alfie_agent.timeline import TurnTimeline
 
@@ -401,9 +401,11 @@ class AgentNode(Node):
         # Keep the soul + tool specs so the system prompt can be rebuilt per
         # episode with the recent-memory window folded in (see _open_conversation).
         self._tool_specs = tools.list_tools()
+        # Body gestures a reply may carry as <g:NAME> (alfie_gestures clips)
+        self._gestures = set(tools.robot.spoken_gestures())
         self._soul = prompt_builder.load_soul(self.vault_root)
         self.system_prompt = prompt_builder.build_system_prompt(
-            self._soul, self._tool_specs)
+            self._soul, self._tool_specs, gestures=sorted(self._gestures))
         self.llm = LLMClient(self.llm_base_url, model_id_fallback,
                              timeout=(5, 60), temperature=temperature,
                              max_tokens=max_tokens)
@@ -593,7 +595,7 @@ class AgentNode(Node):
                 self.get_logger().warn(f'recent memory unavailable: {e}')
             episode_prompt = prompt_builder.build_system_prompt(
                 self._soul, self._tool_specs, recent_memory=preamble,
-                profile=profile)
+                profile=profile, gestures=sorted(self._gestures))
             with self._lock:
                 self._episode_turns = []
                 self._episode_model_groups = []
@@ -1194,6 +1196,9 @@ class AgentNode(Node):
         spoken = []
         style = ['']   # set by a <style:...> marker, kept for the rest of the reply
         struck = ['']      # a second "I don't follow" in a row: unsaid, and he leaves
+        # Web or relayed content entered the turn: its text may not move the
+        # body (as the harness refuses motion tools), so <g:...> tags are dropped.
+        tainted = [False]
 
         def say_all(cs):
             for c in cs:
@@ -1202,8 +1207,14 @@ class AgentNode(Node):
                 st, c = take_style(c)
                 if st is not None:
                     style[0] = st
+                gesture, c = take_gesture(c)
                 if not c:
                     continue
+                if not tainted[0]:
+                    if gesture in self._gestures:
+                        self.body.gesture_cue(my_turn, c, gesture=gesture)
+                    elif st and not spoken:
+                        self.body.gesture_cue(my_turn, c, style=st)
                 if not spoken and self.lost_limit > 0 and \
                         self._lost >= self.lost_limit - 1 and \
                         convo.is_lost_reply(strip_voice_tags(c)):
@@ -1219,6 +1230,8 @@ class AgentNode(Node):
         def on_tool(name):
             # Whatever the model said before the call is heard before it runs.
             say_all(clauses.flush())
+            if name in tools.TAINTING_TOOLS:
+                tainted[0] = True
             if self._active_turn == my_turn:
                 self._active_tools = True
             if not self._said_any:
@@ -1457,7 +1470,8 @@ class AgentNode(Node):
             announce=self._senses_say, idle=self._senses_idle, look=look, where=where,
             come=come, ask=self.body.ask_person, notify=self._notify,
             log=lambda m: self.get_logger().info(m), wave_action=wave,
-            ack=lambda: self._signal_listening('wave'))
+            ack=lambda: self._signal_listening('wave'),
+            gesture=lambda name: self.body.play_gesture_later(name, origin='reflex: wave'))
         eyes.on_bodies = self.senses.on_bodies
         from alfie_msgs.msg import SoundEvent
         self.create_subscription(

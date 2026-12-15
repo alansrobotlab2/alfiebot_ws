@@ -59,9 +59,10 @@ With the services stopped (`alfie stop`), everything in one terminal:
 ros2 launch alfie_bringup alfie_bringup.py
 ```
 
-It includes the same twelve group launch files. Its arguments switch groups
+It includes the same fifteen group launch files. Its arguments switch groups
 or parts off: `launch_agent`, `launch_init`, `launch_groot_server`,
-`launch_groot`, `launch_recorder`, `launch_episode_manager`, `launch_depth`,
+`launch_groot`, `launch_recorder`, `launch_episode_manager`,
+`launch_servotool`, `launch_gesture_editor`, `launch_depth`,
 `launch_senses`, `launch_nav`, plus `use_ekf`, `nav_map`, `tts_voice` and
 `dataset`. `alfie_bringup_noagent.py` is `launch_agent:=false`. A single group
 by hand: `ros2 launch alfie_bringup bringup_<group>.launch.py`.

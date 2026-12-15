@@ -1,0 +1,25 @@
+name: facepalm
+description: "Hand to the face, head down, slow head shake: oh no, how silly."
+tags: [affect, embarrassed]
+spoken: true
+end: start
+while_driving: false
+lead: 0.9
+return: 1
+tracks:
+  right_arm:
+    keys:
+      - {t: 0.000, q: [0.4890, -1.0960, -0.7220, -0.0610, 0.0000, 0.3000], ease: ease}
+      - {t: 1.600, q: [0.4890, -1.0960, -0.7220, -0.0610, 0.0000, 0.3000], ease: ease}
+  head:
+    keys:
+      - {t: 0.000, q: [0.0000, 0.1500, 0.0000], ease: ease}
+      - {t: 0.500, q: [0.0800, 0.1500, 0.0000]}
+      - {t: 0.900, q: [-0.0800, 0.1500, 0.0000]}
+      - {t: 1.300, q: [0.0000, 0.1500, 0.0000], ease: ease}
+      - {t: 1.600, q: [0.0000, 0.1500, 0.0000], ease: ease}
+  back:
+    keys:
+      - {t: 0.000, q: [0.0000]}
+      - {t: 0.600, q: [-0.0100], ease: ease}
+      - {t: 1.600, q: [-0.0100], ease: ease}

@@ -175,24 +175,14 @@ class ServoBridge:
 
         # ---- ROS entities ---------------------------------------------------
         group = ReentrantCallbackGroup()
+        self._group = group
         qos_be = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
         qos_latched = QoSProfile(
             depth=1, reliability=ReliabilityPolicy.RELIABLE,
             durability=DurabilityPolicy.TRANSIENT_LOCAL, history=HistoryPolicy.KEEP_LAST)
+        self._qos_be, self._qos_latched = qos_be, qos_latched
 
         p = self.prefix
-        node.create_subscription(
-            ArmState, f'{p}low/left_arm/armstate',
-            lambda m: self._on_arm(jc.LEFT_ARM, m), qos_be, callback_group=group)
-        node.create_subscription(
-            ArmState, f'{p}low/right_arm/armstate',
-            lambda m: self._on_arm(jc.RIGHT_ARM, m), qos_be, callback_group=group)
-        node.create_subscription(
-            HeadState, f'{p}low/headstate', self._on_head, qos_be, callback_group=group)
-        node.create_subscription(
-            BackState, f'{p}low/backstate', self._on_back, qos_be, callback_group=group)
-        node.create_subscription(
-            Bool, f'{p}estop_state', self._on_estop_state, qos_latched, callback_group=group)
 
         self.pub = {
             jc.LEFT_ARM: node.create_publisher(
@@ -219,13 +209,94 @@ class ServoBridge:
                 ServoService, f'{p}low/headservoservice', callback_group=group),
         }
 
-        node.create_timer(1.0 / self.forward_rate, self._forward, callback_group=group)
-        node.create_timer(1.0 / self.memory_poll_rate, self._poll_memory,
-                          callback_group=group)
+        # ---- Laziness ---------------------------------------------------------
+        # servotool runs as a service (alfie@servotool) but costs nothing until a
+        # panel uses it: the state subscriptions, the command timer and the
+        # register polling (a bus transaction on a Pico every poll) exist only
+        # while a client is around. Every request and every open state stream
+        # counts (client_seen()); `idle_after_s` after the last one, with nothing
+        # held, they are torn down again. Wake and sleep run on the executor;
+        # an HTTP thread asks for a wake through a guard condition.
+        self.idle_after = float(node.declare_parameter('idle_after_s', 30.0).value)
+        self._entities: List[Any] = []
+        self._awake = False
+        self._last_client = 0.0
+        self._wake_gc = node.create_guard_condition(self._wake, callback_group=group)
+        node.create_timer(1.0, self._maybe_sleep, callback_group=group)
 
         node.get_logger().info(
             f'servo bridge up: publishing {p}cmd/<subsystem>/{self.source} at '
-            f'{self.forward_rate:.0f} Hz, control deadman {self.control_timeout:.1f} s')
+            f'{self.forward_rate:.0f} Hz while holding control, control deadman '
+            f'{self.control_timeout:.1f} s; asleep until a client connects')
+
+    # ======================================================================
+    # Laziness
+    # ======================================================================
+
+    def client_seen(self) -> None:
+        """A client is here (any request, or a state stream's tick)."""
+        with self._lock:
+            self._last_client = time.monotonic()
+            awake = self._awake
+        if not awake:
+            self._wake_gc.trigger()
+
+    @property
+    def awake(self) -> bool:
+        return self._awake
+
+    def _wake(self) -> None:
+        with self._lock:
+            if self._awake:
+                return
+            node, p, group = self.node, self.prefix, self._group
+            qos_be, qos_latched = self._qos_be, self._qos_latched
+            self._entities = [
+                node.create_subscription(
+                    ArmState, f'{p}low/left_arm/armstate',
+                    lambda m: self._on_arm(jc.LEFT_ARM, m), qos_be, callback_group=group),
+                node.create_subscription(
+                    ArmState, f'{p}low/right_arm/armstate',
+                    lambda m: self._on_arm(jc.RIGHT_ARM, m), qos_be, callback_group=group),
+                node.create_subscription(
+                    HeadState, f'{p}low/headstate', self._on_head, qos_be,
+                    callback_group=group),
+                node.create_subscription(
+                    BackState, f'{p}low/backstate', self._on_back, qos_be,
+                    callback_group=group),
+                node.create_subscription(
+                    Bool, f'{p}estop_state', self._on_estop_state, qos_latched,
+                    callback_group=group),
+                node.create_timer(1.0 / self.forward_rate, self._forward, callback_group=group),
+                node.create_timer(1.0 / self.memory_poll_rate, self._poll_memory,
+                                  callback_group=group),
+            ]
+            self._awake = True
+        node.get_logger().info('client connected: watching the robot')
+
+    def _maybe_sleep(self) -> None:
+        with self._lock:
+            if not self._awake or time.monotonic() - self._last_client < self.idle_after:
+                return
+            if any(c.owned for c in self.control.values()):
+                return              # the deadman releases first, then this sleeps
+            for entity in self._entities:
+                if hasattr(entity, 'cancel'):
+                    entity.cancel()
+                    self.node.destroy_timer(entity)
+                else:
+                    self.node.destroy_subscription(entity)
+            self._entities = []
+            self._awake = False
+            # What was seen is stale by the next wake.
+            self.arm_state = {jc.LEFT_ARM: None, jc.RIGHT_ARM: None}
+            self.head_state = None
+            self.back_state = None
+            self.estop_engaged = None
+            self.rates = {s: _RateMeter() for s in self.rates}
+            self._memory = None
+            self._memory_error = None
+        self.node.get_logger().info(f'no client for {self.idle_after:.0f} s: asleep')
 
     # ======================================================================
     # Subscriptions

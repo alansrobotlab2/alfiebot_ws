@@ -4,8 +4,9 @@
 // There is no extension API for the data source, so there are two routes:
 //  - the web app mirrors it into its own page URL as ?ds.url=... (the desktop
 //    app does not);
-//  - the episode manager and servotool nodes advertise their URLs on a latched
-//    topic each (URLS_TOPIC, SERVOTOOL_URLS_TOPIC), which any panel can
+//  - the episode manager, servotool and gesture editor nodes advertise their
+//    URLs on a latched topic each (URLS_TOPIC, SERVOTOOL_URLS_TOPIC,
+//    GESTURE_EDITOR_URLS_TOPIC), which any panel can
 //    subscribe to over the bridge Foxglove is already connected to.
 
 import { Immutable, MessageEvent } from "@foxglove/extension";
@@ -15,6 +16,14 @@ export const URLS_TOPIC = "/alfie/episode_manager/urls";
 
 /** Same format, from the servotool node (alfie_tools), e.g. http://<lan ip>:7870/. */
 export const SERVOTOOL_URLS_TOPIC = "/alfie/servotool/urls";
+
+/** Same format, from the gesture_editor node (alfie_gestures), e.g. http://<lan ip>:7890/. */
+export const GESTURE_EDITOR_URLS_TOPIC = "/alfie/gesture_editor/urls";
+
+/** service_manager (alfie_bringup, foxglove group): std_msgs/String JSON. */
+export const SERVICES_STATUS_TOPIC = "/alfie/services/status";
+export const SERVICES_REQUEST_TOPIC = "/alfie/services/request";
+export const SERVICES_REPLY_TOPIC = "/alfie/services/reply";
 
 /** The bridge URL Foxglove is connected to (web app only), e.g. ws://192.168.50.201:8765. */
 export function dataSourceUrl(): string | undefined {

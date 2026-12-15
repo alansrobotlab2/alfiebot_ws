@@ -1,0 +1,220 @@
+/* Gesture editor panel. Every rule is scoped under .ge so nothing leaks into
+   Foxglove; the layout breakpoint is a container query on the panel (not the
+   window), and there is a light palette to follow Foxglove's theme. */
+
+.ge {
+  --bg: #0e1015;
+  --bg-panel: #161a22;
+  --bg-sunken: #10131a;
+  --bg-btn: #1d2230;
+  --bg-toast: #232936;
+  --line: #262c38;
+  --lane: #141821;
+  --lane-empty: #11141b;
+  --lane-line: #1f2530;
+  --tick: #222836;
+  --shade: rgba(255, 255, 255, 0.035);
+  --shade-text: #4b5466;
+  --key-stroke: #0b0d12;
+  --key-on: #ffffff;
+  --text: #e6e9ef;
+  --text-dim: #939bab;
+  --accent: #4da3ff;
+  --primary-bg: #1d4f86;
+  --primary-line: #2d6bb0;
+  --ok: #3ddc97;
+  --warn: #ffb020;
+  --danger: #ff5c5c;
+  --estop-bg: #8a1c1c;
+  --scrim: rgba(5, 7, 10, 0.6);
+  --shadow: rgba(0, 0, 0, 0.5);
+  --radius: 8px;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+
+.ge[data-theme="light"] {
+  --bg: #f4f5f8;
+  --bg-panel: #ffffff;
+  --bg-sunken: #eef0f4;
+  --bg-btn: #e8ebf1;
+  --bg-toast: #ffffff;
+  --line: #d5d9e2;
+  --lane: #ffffff;
+  --lane-empty: #f4f5f8;
+  --lane-line: #dde1e8;
+  --tick: #e3e6ec;
+  --shade: rgba(0, 0, 0, 0.04);
+  --shade-text: #8a93a3;
+  --key-stroke: #ffffff;
+  --key-on: #171a21;
+  --text: #171a21;
+  --text-dim: #5d6574;
+  --accent: #1f6fd1;
+  --primary-bg: #1f6fd1;
+  --primary-line: #1a5fb4;
+  --ok: #128a57;
+  --warn: #a86500;
+  --danger: #d23434;
+  --estop-bg: #c62828;
+  --scrim: rgba(20, 24, 33, 0.35);
+  --shadow: rgba(20, 24, 33, 0.18);
+}
+
+.ge {
+  position: relative;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+.ge *, .ge *::before, .ge *::after { box-sizing: border-box; }
+.ge code, .ge .mono { font-family: var(--mono); font-size: 0.92em; }
+
+/* The scroller is the size container the breakpoint below measures. */
+.ge-scroll { height: 100%; overflow: auto; container: ge / inline-size; }
+.ge-overlay { position: absolute; inset: 0; pointer-events: none; }
+.ge-overlay > * { pointer-events: auto; }
+
+/* --- boot / setup ------------------------------------------------------------ */
+
+.ge .boot { display: grid; place-items: center; min-height: 100%; padding: 24px 16px; color: var(--text-dim); }
+.ge .boot-error { max-width: 560px; text-align: center; }
+.ge .boot-error code { word-break: break-all; }
+.ge .boot-card {
+  max-width: 560px; display: flex; flex-direction: column; gap: 10px; padding: 18px;
+  background: var(--bg-panel); border: 1px solid var(--line); border-radius: 10px;
+}
+.ge .boot-card h2 { margin: 0; font-size: 16px; color: var(--text); }
+.ge .boot-card p { margin: 0; }
+.ge .boot-row { display: flex; gap: 8px; }
+.ge .boot-row input { flex: 1; min-width: 0; }
+
+/* --- controls ------------------------------------------------------------------ */
+
+.ge button, .ge select, .ge input, .ge textarea {
+  font: inherit; color: var(--text); background: var(--bg-sunken);
+  border: 1px solid var(--line); border-radius: 6px; padding: 4px 9px;
+}
+.ge .btn { background: var(--bg-btn); cursor: pointer; }
+.ge .btn:hover:not(:disabled) { border-color: var(--accent); }
+.ge .btn:disabled { opacity: 0.45; cursor: default; }
+.ge .btn.primary { background: var(--primary-bg); border-color: var(--primary-line); color: #fff; }
+.ge .btn.warn { border-color: var(--warn); color: var(--warn); }
+.ge .btn.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+.ge .btn.danger-text { color: var(--danger); }
+.ge .btn.estop {
+  background: var(--estop-bg); border-color: var(--danger); color: #fff;
+  font-weight: 700; letter-spacing: 0.05em;
+}
+.ge input[type="checkbox"] { vertical-align: middle; padding: 0; }
+.ge input[type="range"] { padding: 0; border: 0; background: transparent; accent-color: var(--accent); }
+.ge input.num { font-family: var(--mono); text-align: right; padding: 2px 5px; }
+.ge textarea { resize: vertical; }
+
+/* --- layout ---------------------------------------------------------------------- */
+
+.ge .app { display: flex; flex-direction: column; height: 100%; outline: none; }
+.ge .top {
+  display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  padding: 8px 12px; border-bottom: 1px solid var(--line);
+}
+.ge .top h2 { font-size: 14px; margin: 0 6px 0 0; }
+.ge .top .hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40%; }
+.ge .spacer { flex: 1; }
+.ge .body { flex: 1; display: flex; min-height: 0; }
+.ge .left { flex: 1; display: flex; flex-direction: column; min-width: 0; overflow-y: auto; }
+.ge .right { width: 360px; flex: none; border-left: 1px solid var(--line); overflow-y: auto; padding: 8px; }
+
+.ge .viewport { position: relative; flex: 1 0 260px; min-height: 260px; }
+.ge .viewport canvas { display: block; }
+.ge .nogl { padding: 2em; color: var(--danger); }
+.ge .view-bar {
+  display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+  padding: 6px 10px; background: var(--bg-panel);
+  border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+}
+.ge .time { margin-left: auto; color: var(--text-dim); }
+
+/* Narrow panel: one column, the page scrolls as a whole. */
+@container ge (max-width: 900px) {
+  .ge .app { height: auto; }
+  .ge .body { flex-direction: column; }
+  .ge .left { overflow: visible; }
+  .ge .viewport { flex: none; height: 300px; }
+  .ge .right { width: auto; border-left: 0; border-top: 1px solid var(--line); overflow: visible; }
+  .ge .top .hint { display: none; }
+}
+
+/* --- side cards ------------------------------------------------------------------ */
+
+.ge .card {
+  background: var(--bg-panel); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 8px 10px 10px; margin-bottom: 8px;
+}
+.ge .card h3 { margin: 0 0 8px; font-size: 13px; display: flex; gap: 8px; align-items: center; }
+.ge .row { display: flex; gap: 8px; align-items: center; margin: 6px 0; }
+.ge .row.wrap { flex-wrap: wrap; }
+.ge .row > input:not([type="checkbox"]) { flex: 1; min-width: 0; }
+.ge .col { display: flex; flex-direction: column; gap: 4px; margin: 6px 0; }
+.ge .dirty { color: var(--warn); font-weight: 400; font-size: 12px; }
+.ge .hint { color: var(--text-dim); font-size: 12px; }
+.ge .warn-text { color: var(--warn); }
+.ge .bad { color: var(--danger); }
+.ge .joints { display: flex; flex-direction: column; gap: 3px; margin: 6px 0; }
+.ge .joint { display: grid; grid-template-columns: 96px 1fr 66px 26px; gap: 6px; align-items: center; }
+.ge .jname { color: var(--text-dim); }
+.ge .unit { color: var(--text-dim); font-size: 11px; }
+.ge .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+.ge .dot.ok { background: var(--ok); }
+.ge .dot.bad { background: var(--danger); }
+.ge .status { font-size: 12px; display: flex; flex-direction: column; gap: 3px; margin-top: 4px; }
+
+/* --- timeline and curves ----------------------------------------------------------- */
+
+.ge .timeline, .ge .curves { background: var(--bg-sunken); border-bottom: 1px solid var(--line); user-select: none; }
+.ge .timeline svg, .ge .curves svg { display: block; }
+.ge .tick { stroke: var(--tick); }
+.ge .tick-label { fill: var(--text-dim); font-size: 10px; }
+.ge .lane { fill: var(--lane); stroke: var(--lane-line); }
+.ge .lane.empty { fill: var(--lane-empty); }
+.ge .lane-label { font-size: 12px; font-weight: 600; }
+.ge .lane-label.dim { opacity: 0.45; }
+.ge .lane-btn { fill: var(--text-dim); font-size: 15px; cursor: pointer; }
+.ge .lane-btn.add { fill: var(--ok); }
+.ge .key { stroke: var(--key-stroke); stroke-width: 1.5; cursor: grab; }
+.ge .key.on { stroke: var(--key-on); stroke-width: 2.5; }
+.ge .shade { fill: var(--shade); }
+.ge .shade-label { fill: var(--shade-text); font-size: 10px; }
+.ge .playhead { stroke: #ff3d6e; stroke-width: 1.5; pointer-events: none; }
+.ge .issue { fill: rgba(255, 92, 92, 0.28); }
+.ge .issue.limit, .ge .issue.speed { fill: rgba(255, 176, 32, 0.22); }
+.ge .curves-empty { color: var(--text-dim); padding: 10px 14px; font-size: 12px; }
+.ge .curve-label { font-size: 10px; }
+.ge .key-line { stroke: var(--tick); stroke-dasharray: 3 3; }
+.ge .key-line.on { stroke: var(--key-on); }
+
+.ge .issues { padding: 6px 10px; font-size: 12px; }
+.ge .issue-row { padding: 3px 6px; border-radius: 4px; cursor: pointer; }
+.ge .issue-row:hover { background: var(--bg-panel); }
+.ge .issue-row.body, .ge .issue-row.arms, .ge .issue-row.floor, .ge .issue-row.bad { color: var(--danger); }
+.ge .issue-row.limit, .ge .issue-row.speed { color: var(--warn); }
+.ge .issue-row.ok { color: var(--ok); cursor: default; }
+
+/* --- overlay: toast and dialog ------------------------------------------------------ */
+
+.ge .toast {
+  position: absolute; left: 50%; bottom: 20px; transform: translateX(-50%);
+  max-width: min(90%, 620px); padding: 9px 14px; font-size: 12px;
+  background: var(--bg-toast); color: var(--text); border: 1px solid var(--line);
+  border-left: 3px solid var(--accent); border-radius: 8px; box-shadow: 0 10px 30px var(--shadow);
+}
+.ge .modal-back {
+  position: absolute; inset: 0; display: grid; place-items: center; padding: 16px;
+  background: var(--scrim); z-index: 20;
+}
+.ge .modal { width: min(440px, 100%); box-shadow: 0 20px 60px var(--shadow); color: var(--text); }
+.ge .modal h3 { font-size: 15px; }
+.ge .modal-body { font-size: 13px; }
+.ge .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }

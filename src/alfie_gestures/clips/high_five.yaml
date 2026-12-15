@@ -1,0 +1,21 @@
+name: high_five
+description: "Hand up, palm out, waiting for a high five: up top!"
+tags: [social, happy]
+spoken: true
+end: start
+while_driving: false
+lead: 0.7
+return: 0.9
+tracks:
+  right_arm:
+    keys:
+      - {t: 0.000, q: [-0.3610, -1.4600, 0.0990, -0.4000, 0.0000, 0.7000], ease: ease}
+      - {t: 1.500, q: [-0.3610, -1.4600, 0.0990, -0.4000, 0.0000, 0.7000], ease: ease}
+  head:
+    keys:
+      - {t: 0.000, q: [0.1500, -0.1000, 0.0000], ease: ease}
+      - {t: 1.500, q: [0.1500, -0.1000, 0.0000], ease: ease}
+  eyes:
+    keys:
+      - {t: 0.000, q: [4, 4], ease: step}
+      - {t: 1.500, q: [4, 4], ease: step}

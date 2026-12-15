@@ -1,0 +1,13 @@
+name: rest_hanging
+description: "Arms hanging relaxed at the sides: the rest posture while people are around. Played for idle posture changes and rest:hanging."
+tags: [rest]
+spoken: false
+end: hanging
+while_driving: false
+tracks:
+  left_arm:
+    keys:
+      - {t: 0.000, q: [0.0000, 0.0500, 1.4500, -0.1500, 0.0000, 0.0000], ease: ease}
+  right_arm:
+    keys:
+      - {t: 0.000, q: [0.0000, 0.0500, 1.4500, -0.1500, 0.0000, 0.0000], ease: ease}

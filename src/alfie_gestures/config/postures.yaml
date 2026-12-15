@@ -1,0 +1,23 @@
+# Rest postures: where the arms settle between gestures, and the "idle arm
+# positions". Both are limp-stable: an arm left there with its torque off
+# stays put, so after arriving the gesture node stops publishing and the arm
+# board's watchdog lets the servos go limp (no holding current, no heat).
+#
+# Arm order: shoulder_yaw, shoulder_pitch, elbow_pitch, wrist_pitch,
+# wrist_roll, gripper (rad).
+postures:
+  # Forearms folded up: the GR00T start pose (alfie_gr00t config/tasks.yaml
+  # `tucked`, the median start of the pick demonstrations). Tasks start here.
+  folded:
+    left_arm: [0.00, 0.10, -1.48, -0.14, 0.00, 0.00]
+    right_arm: [0.00, 0.12, -1.48, -0.14, 0.00, 0.00]
+  # Arms hanging at the sides, forearms down: where a limp arm falls. Needs
+  # the back high enough for the hands to clear the wheels and the floor
+  # (the minimum is worked out from the meshes; see posture_min_back).
+  hanging:
+    left_arm: [0.00, 0.05, 1.45, -0.15, 0.00, 0.00]
+    right_arm: [0.00, 0.05, 1.45, -0.15, 0.00, 0.00]
+
+# An arm counts as in a posture when shoulder yaw, shoulder pitch and elbow
+# are each within this of it (wrist and gripper hang loose when limp).
+classify_tol: 0.35
