@@ -35,8 +35,8 @@ import time
 from ament_index_python.packages import get_package_share_directory
 from composition_interfaces.srv import ListNodes, LoadNode
 from launch import LaunchDescription
-from launch.actions import (DeclareLaunchArgument, EmitEvent, LogInfo, OpaqueFunction,
-                            RegisterEventHandler)
+from launch.actions import (DeclareLaunchArgument, EmitEvent, ExecuteProcess, LogInfo,
+                            OpaqueFunction, RegisterEventHandler)
 from launch.event_handlers import OnProcessExit, OnProcessStart
 from launch.events import matches_action
 from launch.events.process import SignalProcess
@@ -51,6 +51,9 @@ NS = 'alfie/nav'
 DEPTH = '/alfie/depth'
 MAP_DIR = os.path.expanduser('~/alfie_maps')
 TF_REMAPS = [('/tf', '/alfie/tf'), ('/tf_static', '/alfie/tf_static')]
+# systemd-timesyncd creates this at its first sync after boot (/run is a tmpfs).
+CLOCK_SYNCED = '/run/systemd/timesync/synchronized'
+CLOCK_WAIT_S = 90    # offline there is no sync: start anyway after this
 
 # The controller runs as its own process: loaded into the shared container,
 # MPPI segfaults while creating its critics (2026-12-06, Jazzy on the Orin;
@@ -151,7 +154,7 @@ def build(context):
         Node(package='alfie_nav', executable='view_frame', name='view_frame', namespace=NS,
              output='screen', emulate_tty=True, respawn=True, respawn_delay=2.0,
              remappings=TF_REMAPS)]
-    return nav2_nodes(context) + view + [
+    return after_clock_sync(nav2_nodes(context)) + view + [
         LogInfo(msg=f'rtabmap: {what} {db}' + (f' ({grid})' if grid else '')),
         # ROS log at WARN: at INFO it logs a statistics line every update
         # (1 Hz), ~90 % of the nav service's log. Its own (ULogger) warnings,
@@ -398,6 +401,37 @@ def nav2_servers(nav2_params):
                                                on_exit=on_exit(proc, other)))]
     # The handlers first: they must be there when the processes start.
     return handlers + [controller, container]
+
+
+def after_clock_sync(actions):
+    """``actions`` once the system clock has synced, or at once if it has.
+
+    The Orin keeps no time while off: at boot the clock resumes from the last
+    time saved and jumps forward by however long he was off when NTP first
+    answers (13 min, 60 s into the boot of 2026-12-14). A wait timed by the
+    clock ends at that jump. The global costmap was waiting for RTAB-Map's
+    map frame (RTAB-Map takes ~45 s to load the map), gave up at once,
+    and the lifecycle manager abandoned the bringup: Nav2 stayed down, with
+    nothing in the log after "Aborting bringup". RTAB-Map loads meanwhile;
+    only Nav2 and its helpers wait.
+    """
+    if not actions or os.path.exists(CLOCK_SYNCED):
+        return actions
+    waiter = ExecuteProcess(
+        name='wait_clock_sync', output='screen',
+        cmd=['bash', '-c', f'for i in $(seq {CLOCK_WAIT_S}); do '
+                           f'[ -e {CLOCK_SYNCED} ] && break; sleep 1; done'])
+
+    def start(event, context):
+        if context.is_shutdown:
+            return None
+        why = ('the clock has synced' if os.path.exists(CLOCK_SYNCED) else
+               f'no clock sync in {CLOCK_WAIT_S} s (offline?), starting anyway')
+        return [LogInfo(msg=f'alfie_nav: {why}; starting Nav2')] + actions
+
+    return [LogInfo(msg='alfie_nav: Nav2 waits for the clock to sync (NTP)'),
+            RegisterEventHandler(OnProcessExit(target_action=waiter, on_exit=start)),
+            waiter]
 
 
 def nav2_nodes(context):
