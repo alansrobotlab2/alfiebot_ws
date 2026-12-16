@@ -916,7 +916,7 @@ conversation re-prefills all of it** — measured **~2.3 s** TTFT cold on the
 Orin with the ~800-token prompt. The fix (validated on-device 2026-07-13) pins
 that prompt once so first turns **fork** from it and prefill only the user
 delta: **~0.31 s** (~8× faster). Resolved the engine-side problem posed in
-[`docs/mlc_prefix_cache_problem_statement.md`](../../docs/mlc_prefix_cache_problem_statement.md).
+[alfie_llm `mlc_prefix_cache_problem_statement.md`](../alfie_llm/mlc_prefix_cache_problem_statement.md).
 
 **Why it's not automatic (the hybrid wall).** Qwen4 35B-A3B is a *hybrid*
 model — attention KV **plus** a GatedDeltaNet **recurrent** state. Pure-attention

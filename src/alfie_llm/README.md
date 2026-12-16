@@ -73,7 +73,8 @@ hangs with its process alive is not detected.
 GatedDeltaNet recurrent state), so the server cannot reuse an arbitrary prefix
 for free. Instead the agent pins its constant base system prompt once
 (`debug_config.pinned_system_prompt`) and every turn forks from it. The
-settings that make this work, all load-time engine config:
+settings that make this work, all load-time engine config (the engine-side
+problem and its history: [mlc_prefix_cache_problem_statement.md](mlc_prefix_cache_problem_statement.md)):
 
 | Setting | Bringup | Why |
 |---|---|---|

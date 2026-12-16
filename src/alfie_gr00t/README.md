@@ -286,6 +286,9 @@ The data recorder also records the `camera_info` topics, `/alfie/tf`,
 | RTC_AB_RUNBOOK.md | RTC A/B trials on the robot |
 | CLIENT_SERVER.md | Latency and chunk-execution design notes, with results |
 | ACTION_SMOOTHING.md | Temporal ensembling and filter benchmarks |
+| SMOOTHIT.md | The Jul 2026 smoothing replay sweep (alpha 0.3, Butterworth 3 Hz) |
+| DEADBAND_ANALYSIS.md | The per-joint deadband filter for N1.6 inference jitter (off now) |
+| RTC_ANALYSIS.md | RTC on N1.6: the >= 4 denoising steps finding (N1.7 differs: ORIN_AGX_SERVER.md) |
 | ALFIE_G1_MIGRATION.md, G1_CONTROL.md, SMOOTH_GROOT.md | Smoothing in NVIDIA's reference deployments and how it was carried over |
 | ALFIE_GR00T_REFACTOR.md, PHASE2_SUMMARY.md | Earlier refactor and data-pipeline records |
 

@@ -60,5 +60,10 @@ CATKIN_IGNORE
 # Runtime-downloaded model caches (e.g. alfie_room DINOv2 encoder)
 models/
 
+# Output of analysis scripts run from the workspace root
+smoothing_sweep_results/
+/plot-*.png
+/episode_*.csv
+
 # Backups (e.g. stereo calibration *.yaml.<timestamp>.bak written before a recalibration)
 *.bak

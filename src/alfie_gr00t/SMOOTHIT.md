@@ -214,7 +214,8 @@ python3 scripts/smoothing_sweep.py --server-host 192.168.50.201 --episodes 0,1,2
 # Single phase
 python3 scripts/smoothing_sweep.py --phases B --episodes 0,1,2
 
-# Results saved to smoothing_sweep_results/
+# Results saved to ~/alfiebot_ws/smoothing_sweep_results/ (not kept in git; the
+# Jul 2026 run's files were removed 2026-12-15, see commit 195a9b4)
 ```
 
 ## Sources

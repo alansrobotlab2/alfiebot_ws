@@ -3,8 +3,7 @@
 > **Status (2026-12-15).** This is the record of the Feb 2026 GR00T N1.6 smoothing work. Everything
 > it describes was built: `core/chunk_buffer.py`, `core/action_smoother.py`, `core/action_interpolator.py`
 > and the client's `continuous_inference` mode. A follow-up replay sweep (Jul 2026, alpha 0.3 +
-> Butterworth 3 Hz) is in `SMOOTHIT.md` at the workspace root (`~/alfiebot_ws/SMOOTHIT.md`, not in
-> this package). The "Live Config" blocks below are the recommendations of the time, not the current
+> Butterworth 3 Hz) is in `SMOOTHIT.md`. The "Live Config" blocks below are the recommendations of the time, not the current
 > config. Since 2026-11-12 (N1.7) the live client runs classic execution (`continuous_inference: false`)
 > with native RTC: actions `[latency_skip : latency_skip + 8]` of each 16-step chunk go through the
 > `RateLimitedInterpolator` (4 rad/s, `joint_smoothing_alpha` 0.3 as its target EMA, no deadband) and
@@ -370,7 +369,7 @@ Used `groot_replay_eval.py` to replay episodes through the full pipeline with li
 - Full pipeline interactions (ensembling → EMA → filter → interpolation → base limiter)
 - Actual inference latency (~172ms RTT over WiFi TCP)
 
-To account for model stochasticity, each config was tested across **5 episodes** (0, 1, 2, 3, 4) and results averaged. The A/B test script (`scripts/smoothing_ab_test.py` at the workspace root, `~/alfiebot_ws/scripts/`, not in this package) automated serial execution of all configs. It hardcodes `--dataset-path data/alfiebot.CanDoChallenge`, which no longer exists; the later Jul 2026 sweep uses `alfie_gr00t/scripts/smoothing_sweep.py` (see `SMOOTHIT.md`).
+To account for model stochasticity, each config was tested across **5 episodes** (0, 1, 2, 3, 4) and results averaged. The A/B test script (`scripts/smoothing_ab_test.py`, run from the workspace root) automated serial execution of all configs. It hardcodes `--dataset-path data/alfiebot.CanDoChallenge`, which no longer exists; the later Jul 2026 sweep uses `alfie_gr00t/scripts/smoothing_sweep.py` (see `SMOOTHIT.md`).
 
 At 172ms RTT with 16-action chunks (latency_skip=4, usable window=12 frames=800ms), approximately **4-5 chunks overlap** at each action frame, providing meaningful temporal ensembling.
 

@@ -197,7 +197,6 @@ Tools that are not nodes:
 | [SETUP.md](SETUP.md) | Environment setup |
 | `CLAUDE.md` | Project notes for the GR00T work and the coding agent |
 | `rosdep/` | Local rosdep rules for pip packages (see SETUP.md) |
-| `docs/`, `scripts/`, `RTC_ANALYSIS.md`, `DEADBAND_ANALYSIS.md`, `SMOOTHIT.md` | GR00T and LLM analysis notes and scripts |
 
 ---
 
@@ -249,23 +248,6 @@ alfie stop / alfie start
 Groups and details: [systemd/README.md](systemd/README.md). For a run in a
 terminal instead, `alfie stop` first, then
 `ros2 launch alfie_bringup alfie_bringup.py`.
-
----
-
-## Future Roadmap
-
-### Hardware Evolution
-
-- **Base Redesign** - Lower-mounted drive wheels or omniwheel configuration
-- **Autonomous Charging** - Docking station with automatic charge detection
-- **Cable Management** - Cleaner internal wiring layout
-
-### Software Enhancements
-
-- Advanced behavioral planning and decision-making
-- Multi-modal interaction (vision + voice)
-- Cloud integration for knowledge updates
-- Improved power management and battery monitoring
 
 ---
 

@@ -6,7 +6,7 @@ then compares key metrics in a summary table. Averages across episodes
 to account for model stochasticity (flow matching denoising variance).
 
 Usage:
-    python scripts/smoothing_ab_test.py --host 192.168.50.201
+    python src/alfie_gr00t/scripts/smoothing_ab_test.py --host 192.168.50.201
 """
 
 import argparse
