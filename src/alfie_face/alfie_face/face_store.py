@@ -124,6 +124,35 @@ class FaceStore:
             samples = self._people.get(name) or []
             return max((float(emb @ s["emb"]) for s in samples), default=-1.0)
 
+    def resemblance(self, name, embs):
+        """Best similarity of any of ``embs`` to ``name``'s face, -1 if unknown.
+
+        Only ``manual`` samples count when there are any: voice-linked ones may
+        be someone else's face, and must not vouch for another wrong one.
+        """
+        with self._lock:
+            samples = self._people.get(name) or []
+            manual = [s for s in samples if s["src"] == "manual"] or samples
+            return max((float(normalize(e) @ s["emb"]) for e in embs for s in manual),
+                       default=-1.0)
+
+    def check_learn(self, name, embs, plausible=0.3):
+        """May ``embs`` (one face, said to be ``name``) be added to ``name``?
+
+        Returns ``(verdict, best)``: ``"new"`` (no face called ``name`` yet),
+        ``"same"`` (resembles it), ``"replace"`` (it doesn't, but ``name``'s face
+        was only ever guessed from a voice) or ``"differs"`` (it doesn't resemble
+        a face ``name`` was taught by asking). ``plausible`` 0.3, as for voice
+        links: on Alfie's gallery (2026-12-15) the same person's views taught on
+        different days scored 0.56, two different people at most 0.31.
+        """
+        if not self.has(name):
+            return "new", -1.0
+        best = self.resemblance(name, embs)
+        if best >= plausible:
+            return "same", best
+        return ("replace" if self.only_auto(name) else "differs"), best
+
     # --- changes ----------------------------------------------------------------
 
     def add(self, name, embs, src="manual"):

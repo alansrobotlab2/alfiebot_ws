@@ -1579,11 +1579,18 @@ class AgentNode(Node):
         def result(resp):
             return resp if isinstance(resp, dict) else {"ok": resp.ok, "result": resp.message}
 
-        def enroll(cli, srv, what, timeout):
+        def enroll(cli, srv, what, timeout, speaker_face=False):
             def call(name, forget=False):
                 req = srv.Request()
                 req.name = name
                 req.forget = bool(forget)
+                if speaker_face and not forget and self._heard_utt is not None:
+                    # Learn the face the asking voice came from, not whichever
+                    # face is nearest the middle.
+                    track, why_not = self._heard_utt.face_to_learn()
+                    if track is None:
+                        return {"ok": False, "result": why_not}
+                    req.track_id = int(track)
                 return result(self._call_service(cli, req, what, timeout))
             return call
 
@@ -1609,7 +1616,8 @@ class AgentNode(Node):
         return {
             "enroll_voice": enroll(self.enroll_cli, EnrollSpeaker, voice, 5.0),
             # The face node waits up to ~4 s for a clear view.
-            "enroll_face": enroll(self.face_enroll_cli, EnrollFace, face, 8.0),
+            "enroll_face": enroll(self.face_enroll_cli, EnrollFace, face, 8.0,
+                                  speaker_face=True),
             "rename_voice": rename(self.voice_rename_cli, voice),
             "rename_face": rename(self.face_rename_cli, face),
             "list_voices": listing(self.voice_list_cli, voice),

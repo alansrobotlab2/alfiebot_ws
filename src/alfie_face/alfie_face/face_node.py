@@ -25,8 +25,10 @@ Topics (namespace /alfie):
 Service:
   face/enroll    alfie_msgs/EnrollFace  learn / forget a face
 Subscribes:
-  asrresult      voice ID (alfie_asr) -> AutoLinker
+  asrresult        voice ID (alfie_asr) -> AutoLinker
+  speaker_bearing  where voices come from (idle_behavior) -> AutoLinker
 """
+import collections
 import json
 import threading
 import time
@@ -37,7 +39,7 @@ from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallb
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CompressedImage
-from std_msgs.msg import String
+from std_msgs.msg import Float32, String
 
 from alfie_msgs.msg import ASRResult, Face, Faces
 from alfie_msgs.srv import EnrollFace, RenamePerson
@@ -45,7 +47,8 @@ from std_srvs.srv import Trigger
 
 from alfie_face import models
 from alfie_face.face_store import FaceStore, clean_name, consistent
-from alfie_face.tracker import AutoLinker, Det, Tracker, facing_from_landmarks
+from alfie_face.tracker import (AutoLinker, Det, Tracker, circular_mean,
+                                facing_from_landmarks)
 from alfie_face import feeds
 from alfie_face.feeds import Feeds
 
@@ -88,6 +91,11 @@ class FaceNode(Node):
         self.eye_h = float(p('eye_height', 600).value)
         self.enroll_wait = float(p('enroll_wait_sec', 4.0).value)
         self.enroll_min = int(p('enroll_min_views', 3).value)
+        # A taught face must resemble the face already taught under that name
+        # (best similarity), else it is refused (FaceStore.check_learn).
+        self.learn_plausible = float(p('learn_plausible', 0.3).value)
+        hfov = float(p('camera_hfov_deg', 104.0).value)
+        match_deg = float(p('bearing_match_deg', 20.0).value)
         self.greet_after = float(p('greet_after_sec', 1800.0).value)
         self.verbose = bool(p('verbose', False).value)
         store_dir = Path(p('store_dir', '~/.alfie_face').value).expanduser()
@@ -119,7 +127,9 @@ class FaceNode(Node):
             margin=float(p('match_margin', 0.05).value),
             max_samples=int(p('max_samples', 40).value))
         self.tracker = Tracker(self.store)
-        self.linker = AutoLinker(self.store, self.tracker) if autolink else None
+        self.linker = (AutoLinker(self.store, self.tracker, hfov_deg=hfov,
+                                  match_deg=match_deg) if autolink else None)
+        self._bearings = collections.deque(maxlen=200)   # (wall time, rad)
         self._lock = threading.Lock()
         self._presence_path = store_dir / 'presence.json'
         self._presence = self._load_presence()
@@ -143,6 +153,9 @@ class FaceNode(Node):
                              lambda m: setattr(self, '_center', m), img_qos)
         self.create_subscription(ASRResult, 'asrresult', self._on_asr, qos,
                                  callback_group=work)
+        self.create_subscription(
+            Float32, 'speaker_bearing',
+            lambda m: self._bearings.append((time.time(), float(m.data))), qos)
         self.faces_pub = self.create_publisher(Faces, 'faces', qos)
         self.arrived_pub = self.create_publisher(String, 'faces/arrived', rel)
         self.create_service(RenamePerson, 'face/rename', self._on_rename)
@@ -349,11 +362,19 @@ class FaceNode(Node):
 
     # --- voice link / enrollment --------------------------------------------------
 
+    def _utterance_bearing(self, msg, pad=0.3):
+        """Mean direction the utterance came from, or None if none was heard."""
+        end = msg.speech_end or time.time()
+        t0, t1 = end - float(msg.duration or 0.0) - pad, end + pad
+        found = [b for t, b in list(self._bearings) if t0 <= t <= t1]
+        return circular_mean(found) if found else None
+
     def _on_asr(self, msg):
         if self.linker is None or not msg.speaker:
             return
+        bearing = self._utterance_bearing(msg)
         with self._lock:
-            note = self.linker.on_speaker(msg.speaker, time.monotonic())
+            note = self.linker.on_speaker(msg.speaker, time.monotonic(), bearing)
         if note:
             self.get_logger().info(note)
             if self.store.has(msg.speaker):
@@ -374,21 +395,28 @@ class FaceNode(Node):
             self._presence.pop(name, None)
             self.get_logger().info(f'enroll_face({name!r}, forget): {resp.message}')
             return resp
+        track_id = int(req.track_id)
         deadline = time.monotonic() + self.enroll_wait
         while True:
             now = time.monotonic()
             with self._lock:
-                t = self.tracker.enroll_candidate(now, self.enroll_min)
+                t = self.tracker.enroll_candidate(now, self.enroll_min, track_id)
                 if t is not None:
-                    resp.ok, resp.message = self._learn(t, name, now)
+                    resp.ok, resp.message = self._learn(t, name, now, track_id >= 0)
                     break
-            if now >= deadline:
+                lost = track_id >= 0 and not any(
+                    v.id == track_id for v in self.tracker.visible(now))
+            if now >= deadline or lost:
                 resp.ok, resp.message = False, (
                     "I can't see a face clearly enough. Face me from about an "
                     "arm's length to a metre away, then ask again.")
+                if lost:
+                    resp.message = ("I lost sight of the face your voice came from. "
+                                    "Stand in front of me, facing me, and ask again.")
                 break
             time.sleep(0.1)
-        self.get_logger().info(f'enroll_face({name!r}): {resp.message}')
+        which = f', track {track_id}' if track_id >= 0 else ''
+        self.get_logger().info(f'enroll_face({name!r}{which}): {resp.message}')
         return resp
 
     def _rename_locked(self, old, new):
@@ -424,19 +452,37 @@ class FaceNode(Node):
         resp.message = json.dumps(self.store.counts())
         return resp
 
-    def _learn(self, t, name, now):
-        """Fold ``t``'s recent views into ``name`` (caller holds the lock)."""
+    def _learn(self, t, name, now, picked=False):
+        """Fold ``t``'s recent views into ``name`` (caller holds the lock);
+        ``picked``: the caller named the track (the speaker's), so it wasn't
+        chosen for being nearest the middle."""
         name = self.store.canonical(name) or name
+        takeover = bool(t.name) and t.name.lower() != name.lower()
+        if takeover and not self.store.only_auto(t.name):
+            return False, (f'that face looks like {t.name} to me. If that is wrong, '
+                           f'ask me to forget {t.name}\'s face first.')
+        embs = consistent(t.recent_embs(now, self.tracker.emb_window_s))
+        verdict, best = self.store.check_learn(name, embs, self.learn_plausible)
+        if verdict == 'differs':
+            return False, (f"that face doesn't look like the {name} I know "
+                           f"({best:.2f}). If I learned {name}'s face wrong, ask me "
+                           f"to forget {name}'s face first, then teach it again.")
+        guessed = ''
+        if verdict == 'replace':
+            # name's face was only guessed from their voice, and wrongly.
+            self.store.forget(name)
+            for o in self.tracker.tracks:
+                if o is not t and o.name == name:
+                    o.name = ''
+                    o.votes.clear()
+            guessed = (f"; the face I had guessed for {name} from their voice "
+                       "wasn't this one, so I replaced it")
         renamed = ''
-        if t.name and t.name.lower() != name.lower():
-            if not self.store.only_auto(t.name):
-                return False, (f'that face looks like {t.name} to me. If that is wrong, '
-                               f'ask me to forget {t.name}\'s face first.')
+        if takeover:
             # Only ever learned from a voice label (which can be wrong): being
             # told outright who this is wins. Move those samples over.
             renamed = t.name
             self._rename_locked(renamed, name)
-        embs = consistent(t.recent_embs(now, self.tracker.emb_window_s))
         before = self.store.counts().get(name, 0)
         added = self.store.add(name, embs, src='manual')
         self.tracker.set_name(t, name)
@@ -446,10 +492,11 @@ class FaceNode(Node):
         msg = f"learned {name}'s face from {len(embs)} view(s)"
         if before:
             msg = f"added {added} new view(s) of {name}'s face ({before + added} in all)"
+        msg += guessed
         if renamed:
             msg += (f'; I had linked this face to the voice called "{renamed}", '
                     f'so it is {name} now')
-        if others:
+        if others and not picked:
             msg += (f'; I can see {others} other face(s), so I used the one nearest '
                     'the middle of my view')
         return True, msg

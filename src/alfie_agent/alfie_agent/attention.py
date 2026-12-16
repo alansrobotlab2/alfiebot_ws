@@ -66,6 +66,22 @@ class Utterance:
     how: str = ''            # 'doa', 'only', or '' (no speaker)
     off_camera: bool = False  # a bearing was heard but matched no face
 
+    def face_to_learn(self):
+        """``(track_id, why_not)`` for "remember my face" said in this utterance.
+
+        The speaker's face track; -1 when it can't be told (alfie_face then
+        takes the face nearest the middle); ``(None, reason)`` when the voice
+        came from where no face is: the face in view is someone else's
+        (2026-12-15: Lisa asked from off camera and Danny's face was taken).
+        """
+        if self.speaker is not None:
+            return self.speaker.track_id, ''
+        if self.off_camera and self.tracks:
+            return None, ("your voice came from somewhere I can't see a face, so "
+                          "the face in view is someone else's. Stand in front of "
+                          "me, facing me, and ask again.")
+        return -1, ''
+
     def describe(self):
         if self.speaker is None:
             return 'off camera' if self.off_camera else 'no speaker'

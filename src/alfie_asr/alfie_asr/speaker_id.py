@@ -13,11 +13,13 @@ heard within ``enroll_window_s`` only those in the same voice
 (``same_voice`` similarity to it) are used, however many other people talked
 in between. If that voice is already enrolled under another name the request
 is refused: a voice is learned from its owner, not from someone introducing
-them. (Until 2026-12-05 the majority of the window won instead, and a
-voiceprint asked for in the middle of someone else's talk was built from
-theirs.) A re-enroll folds new audio into the existing voiceprint
-(count-weighted mean). Voiceprints
-live in a JSON file outside the vault (~/.alfie_asr/voiceprints.json): they are
+them. So is a voice whose averaged print comes within ``distinct`` (0.7) of
+another person's: on 2026-12-15 "Danny"'s voiceprint was built from Alan's
+speech that his own print had just missed, and scored 0.89 against Alan's.
+(Until 2026-12-05 the majority of the window won instead, and a voiceprint
+asked for in the middle of someone else's talk was built from theirs.) A
+re-enroll folds new audio into the existing voiceprint (count-weighted mean).
+Voiceprints live in a JSON file outside the vault (~/.alfie_asr/voiceprints.json): they are
 biometric data and the vault may be shared.
 
 Validated 2026-10-22 on LibriTTS-R voices through Piper: enrolled from three
@@ -93,7 +95,7 @@ def normalize(v):
 class SpeakerID:
     def __init__(self, model_path, store_path, *, threshold=0.5, margin=0.08,
                  min_audio_s=1.0, enroll_window_s=90.0, enroll_min_s=3.0,
-                 same_voice=0.45, anchor_s=20.0, embed_fn=None):
+                 same_voice=0.45, anchor_s=20.0, distinct=0.7, embed_fn=None):
         """``embed_fn(audio) -> vector`` overrides the ONNX model (tests)."""
         self.store_path = Path(store_path).expanduser()
         self.threshold = threshold
@@ -105,6 +107,9 @@ class SpeakerID:
         # same voice, and the asking one must be at most anchor_s old.
         self.same_voice = same_voice
         self.anchor_s = anchor_s
+        # A new voiceprint this similar to another person's is refused: the
+        # two could not be told apart (see enroll).
+        self.distinct = distinct
         self._lock = threading.Lock()
         self._recent = []          # (monotonic, seconds, embedding)
         self._prints = {}          # name -> {"emb": np.array, "n": int}
@@ -205,6 +210,15 @@ class SpeakerID:
                                "a little more, then ask again.")
             new = normalize(np.mean([r[2] for r in recent], axis=0))
             name = self._match(name) or name      # keep the stored spelling
+            # The asking utterance may miss another person's voiceprint and
+            # still be theirs: averaged, it can sit right on top of it.
+            close = sorted(((float(new @ v["emb"]), k) for k, v in self._prints.items()
+                            if k != name), reverse=True)
+            if close and close[0][0] >= self.distinct:
+                return False, (f"that voice sounds too much like {close[0][1]}'s "
+                               f"({close[0][0]:.2f}) for me to tell them apart. "
+                               f"{name} needs to say a few sentences to me alone, "
+                               "then ask again.")
             old = self._prints.get(name)
             if old:
                 n = old["n"]

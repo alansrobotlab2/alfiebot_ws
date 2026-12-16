@@ -81,6 +81,27 @@ def test_enroll_refuses_someone_elses_voice(tmp_path):
     assert sid.enroll("alan")[0] and sid.names() == ["Alan"]    # more of Alan is fine
 
 
+def test_enroll_refuses_a_voice_too_close_to_anothers(tmp_path):
+    # 2026-12-15: Alan's "I'm doing fine" missed his own voiceprint, was
+    # learned as Danny's, and the two prints then scored 0.89.
+    sid, q = _queue_sid(tmp_path)
+    alan = _voice(1, 6)
+    q += alan[:2]
+    sid.identify(CLIP)
+    sid.identify(CLIP)
+    assert sid.enroll("Alan")[0]
+    sid.threshold = 0.99                   # each utterance misses Alan's print
+    q += alan[2:5]
+    for _ in range(3):
+        sid.identify(CLIP)
+    ok, msg = sid.enroll("Danny")
+    assert not ok and "too much like Alan" in msg and sid.names() == ["Alan"]
+    q += _voice(2, 3)                      # a different voice is fine
+    for _ in range(3):
+        sid.identify(CLIP)
+    assert sid.enroll("Danny")[0]
+
+
 def test_enroll_needs_a_fresh_request(tmp_path, monkeypatch):
     import alfie_asr.speaker_id as mod
     sid = _sid(tmp_path, _voice(1, 3))

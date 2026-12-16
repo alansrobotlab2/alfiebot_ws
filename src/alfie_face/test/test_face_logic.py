@@ -4,7 +4,7 @@ import json
 import numpy as np
 
 from alfie_face.face_store import FaceStore, normalize
-from alfie_face.tracker import AutoLinker, Det, Tracker, facing_from_landmarks
+from alfie_face.tracker import AutoLinker, Det, Tracker, face_bearing, facing_from_landmarks
 
 RNG = np.random.default_rng(0)
 ALAN, SAM, STRANGER = (normalize(RNG.normal(size=128)) for _ in range(3))
@@ -147,6 +147,63 @@ def test_autolink_never_relabels_a_known_face(tmp_path):
     note = link.on_speaker('Alan', _one_face(tr, STRANGER, 100.0))
     assert note is None or 'not linked' in note
     assert store.counts()['Alan'] == n_before
+
+
+def test_check_learn_refuses_a_face_unlike_the_taught_one(tmp_path):
+    store = FaceStore(tmp_path / 'f.json')
+    assert store.check_learn('Sam', [view(SAM)])[0] == 'new'
+    store.add('Sam', [view(SAM) for _ in range(4)])
+    assert store.check_learn('Sam', [view(SAM)])[0] == 'same'
+    verdict, best = store.check_learn('Sam', [view(ALAN), view(ALAN)])
+    assert verdict == 'differs' and best < 0.3
+    # Only voice-guessed samples: being told outright replaces them.
+    store.add('Alan', [view(STRANGER) for _ in range(3)], src='auto')
+    assert store.check_learn('Alan', [view(ALAN)])[0] == 'replace'
+
+
+def test_resemblance_ignores_voice_links_when_taught_samples_exist(tmp_path):
+    # 2026-12-15: a wrong voice link put another face under Danny, and that
+    # sample then vouched for more views of it.
+    store = FaceStore(tmp_path / 'f.json')
+    store.add('Sam', [view(SAM) for _ in range(3)])
+    store.add('Sam', [view(STRANGER)], src='auto')
+    assert store.resemblance('Sam', [view(STRANGER)]) < 0.3
+    assert store.check_learn('Sam', [view(STRANGER)])[0] == 'differs'
+    assert store.resemblance('Nobody', [view(SAM)]) == -1.0
+
+
+def test_enroll_candidate_by_track_id(tmp_path):
+    tr = Tracker(FaceStore(tmp_path / 'f.json'))
+    for i in range(3):
+        tr.update([Det(box(0.15), 0.9, view(SAM)), Det(box(0.55), 0.9, view(ALAN))],
+                  0.25 * i)
+    side = next(t for t in tr.tracks if t.center[0] < 0.3)
+    assert tr.enroll_candidate(0.5, track_id=side.id) is side
+    assert tr.enroll_candidate(0.5, track_id=999) is None
+
+
+def test_autolink_needs_the_voice_from_the_face_direction(tmp_path):
+    store = FaceStore(tmp_path / 'f.json')
+    store.add('Alan', [view(ALAN) for _ in range(4)])
+    tr = Tracker(store)
+    link = AutoLinker(store, tr)
+    now = _one_face(tr, ALAN, 0.0, cx=0.6)
+    n = store.counts()['Alan']
+    note = link.on_speaker('Alan', now, bearing=face_bearing(0.6) + 0.7)   # 40 deg off
+    assert 'not linked' in note and store.counts()['Alan'] == n
+    note = link.on_speaker('Alan', now, bearing=face_bearing(0.6) + 0.1)
+    assert note is None or 'not linked' not in note
+
+
+def test_autolink_skips_a_face_named_only_by_voice_links(tmp_path):
+    store = FaceStore(tmp_path / 'f.json')
+    store.add('Sam', [view(SAM) for _ in range(4)])
+    store.add('Sam', [view(STRANGER) for _ in range(3)], src='auto')
+    tr = Tracker(store)
+    link = AutoLinker(store, tr)
+    n = store.counts()['Sam']
+    note = link.on_speaker('Sam', _one_face(tr, STRANGER, 0.0, n=4))
+    assert "doesn't resemble" in note and store.counts()['Sam'] == n
 
 
 def test_rename_and_only_auto(tmp_path):

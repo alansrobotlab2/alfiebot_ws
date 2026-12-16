@@ -47,23 +47,36 @@ and learns faces when asked or from a recognized voice.
 ## Learning faces
 
 - **By voice:** "Alfie, remember my face, I'm Sam" → the agent's
-  `learn_person` tool → `face/enroll` (`alfie_msgs/EnrollFace`). The face node learns from the
-  face it has tracked nearest the middle of the view over the last 10 s, using
-  at least 3 views; it waits up to 4 s for them. A face it already recognizes
-  as someone else is refused, so forget that person first. The exception is a
-  face that was only ever learned from a voice label, which can be wrong: being
-  told who it is takes it over, renaming it. Asking again later,
-  at another angle or in other light, adds views. `forget=true` deletes a face.
+  `learn_person` tool → `face/enroll` (`alfie_msgs/EnrollFace`). The agent
+  names the face the asking voice came from (`track_id`, by microphone
+  direction, as in "face: Sam by doa"); when the direction matches no face it
+  refuses instead, since the face in view is someone else's. With no direction
+  it sends -1 and the face node takes the face nearest the middle of the view.
+  Either way it learns from that face's views over the last 10 s, at least 3 of
+  them, waiting up to 4 s.
+  - A face it already recognizes as someone else is refused, so forget that
+    person first. The exception is a face that was only ever learned from a
+    voice label, which can be wrong: being told who it is takes it over,
+    renaming it.
+  - A face that doesn't resemble the face already taught under that name
+    (best similarity below `learn_plausible`, 0.3) is refused too; forget the
+    name first if it was taught wrong. Only taught samples count here, not
+    voice-linked ones. If the name's face was only ever guessed from a voice,
+    the guess is replaced.
+  - Asking again later, at another angle or in other light, adds views.
+    `forget=true` deletes a face.
 - **From a recognized voice** (`autolink_enabled`): when alfie_asr recognizes
   a voice as X, and exactly one face is in view within 0.2 of the middle, that
-  face's recent views are added to X.
+  face's recent views are added to X. When a direction was heard for the
+  utterance (`speaker_bearing`), it must be within `bearing_match_deg` (20°) of
+  the face.
   - If X has no face yet, it takes two such utterances, at least 5 s apart and
     within 10 min, whose faces agree (similarity ≥ 0.5).
-  - If X already has a face, views are only added when they resemble X
-    (≥ 0.3), at most once a minute.
+  - If X already has a face, views are only added when they resemble X's taught
+    face (≥ 0.3), at most once a minute.
   - A face recognized as someone else is never relabelled.
-  - Weak spot: someone talking off camera while a single other person sits in
-    the middle of the view, twice in a row.
+  - Weak spot: someone talking off camera with no direction heard while a
+    single other person sits in the middle of the view, twice in a row.
 
 ## Topics and services (namespace `/alfie`)
 
@@ -75,6 +88,7 @@ and learns faces when asked or from a recognized voice.
 | `face/rename` | `alfie_msgs/RenamePerson` | rename (or merge) a face |
 | `face/list` | `std_srvs/Trigger` | JSON `{name: samples}` in `message` |
 | `asrresult` (sub) | `alfie_msgs/ASRResult` | voice ID for auto-linking |
+| `speaker_bearing` (sub) | `std_msgs/Float32` | where voices come from (idle_behavior), for auto-linking |
 
 ## Who uses it
 

@@ -57,6 +57,22 @@ def test_single_face_without_bearing():
     assert att.engagement(utt, '')[0] is True
 
 
+def test_face_to_learn_is_the_speakers():
+    att = Attention()
+    left, right = face(1, 0.2, 'Danny'), face(2, 0.8)
+    feed(att, [left, right], bearings=[att.face_bearing(0.78)] * 3)
+    assert att.utterance(100.0, 102.0).face_to_learn() == (2, '')
+    # Asked from off camera: the face in view is someone else's.
+    att = Attention()
+    feed(att, [face(1, 0.5, 'Danny')], bearings=[math.radians(150)] * 3)
+    track, why = att.utterance(100.0, 102.0).face_to_learn()
+    assert track is None and "can't see a face" in why
+    # No direction heard and two faces: alfie_face picks the middle one.
+    att = Attention()
+    feed(att, [face(1, 0.3), face(2, 0.6)])
+    assert att.utterance(100.0, 102.0).face_to_learn() == (-1, '')
+
+
 def test_engagement_rules():
     att = Attention()
     feed(att, [face(1, 0.5, 'Alan', facing=0.2)])

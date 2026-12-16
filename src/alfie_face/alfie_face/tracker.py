@@ -15,13 +15,16 @@ follows them.
 
 ``AutoLinker`` adds face samples to a person their *voice* identified (alfie_asr
 speaker ID), when exactly one face is in view, near the middle (idle_behavior
-turns the head to whoever is talking). A person with no face yet needs two such
-utterances whose faces agree; a person already known only gets samples from a
-face that resembles them (``plausible``), so one wrong pairing can't start a
-mixed-up gallery.
+turns the head to whoever is talking), and the voice came from its direction
+when one was heard. A person with no face yet needs two such utterances whose
+faces agree; a person already known only gets samples from a face that
+resembles the face they were taught (``plausible``; voice-linked samples don't
+count when taught ones exist), so one wrong pairing can't start a mixed-up
+gallery.
 """
 import collections
 import itertools
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -47,6 +50,20 @@ def facing_from_landmarks(face, profile_ratio=0.35):
     # Offset of the nose along the eye line (in-plane head tilt doesn't count).
     off = ((float(face[8]) - mid_x) * eye_dx + (float(face[9]) - mid_y) * eye_dy) / eye_dist
     return float(np.clip(1.0 - abs(off / eye_dist) / profile_ratio, 0.0, 1.0))
+
+
+def face_bearing(cx, hfov_deg=104.0):
+    """Head-relative bearing (rad, CCW+) of a face centred at normalized x
+    ``cx`` across the whole eye (the agent's attention.face_bearing)."""
+    return math.atan(2.0 * (0.5 - cx) * math.tan(math.radians(hfov_deg) / 2.0))
+
+
+def _wrap(a):
+    return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def circular_mean(angles):
+    return math.atan2(sum(math.sin(a) for a in angles), sum(math.cos(a) for a in angles))
 
 
 @dataclass
@@ -177,10 +194,12 @@ class Tracker:
         within = self.visible_s if within is None else within
         return [t for t in self.tracks if now - t.last_seen <= within]
 
-    def enroll_candidate(self, now, min_embs=3):
-        """The face to learn: the most central visible track with enough samples."""
+    def enroll_candidate(self, now, min_embs=3, track_id=-1):
+        """The face to learn: track ``track_id`` if it is given (>= 0), else
+        the most central visible track; either needs ``min_embs`` samples."""
         ready = [t for t in self.visible(now)
-                 if len(t.recent_embs(now, self.emb_window_s)) >= min_embs]
+                 if len(t.recent_embs(now, self.emb_window_s)) >= min_embs
+                 and (track_id < 0 or t.id == track_id)]
         if not ready:
             return None
         return min(ready, key=lambda t: abs(t.center[0] - 0.5) + 0.5 * abs(t.center[1] - 0.5)
@@ -189,8 +208,11 @@ class Tracker:
 
 class AutoLinker:
     def __init__(self, store, tracker, *, center=0.2, min_embs=2, cooldown_s=60.0,
-                 pending_s=600.0, bootstrap_sim=0.5, plausible=0.3):
+                 pending_s=600.0, bootstrap_sim=0.5, plausible=0.3,
+                 hfov_deg=104.0, match_deg=20.0):
         self.store = store
+        self.hfov_deg = hfov_deg
+        self.match = math.radians(match_deg)
         self.tracker = tracker
         self.center = center
         self.min_embs = min_embs
@@ -201,8 +223,13 @@ class AutoLinker:
         self._last = {}      # speaker -> time of the last link
         self._pending = {}   # speaker -> (time, embs) awaiting a second sighting
 
-    def on_speaker(self, speaker, now):
-        """A voice was recognized as ``speaker``; returns a log line or None."""
+    def on_speaker(self, speaker, now, bearing=None):
+        """A voice was recognized as ``speaker``; returns a log line or None.
+
+        ``bearing`` is where the voice came from (rad, head-relative, CCW+;
+        None if no direction was heard): a face more than ``match_deg`` away
+        from it is not the speaker's.
+        """
         if not speaker or now - self._last.get(speaker, -1e9) < self.cooldown_s:
             return None
         vis = self.tracker.visible(now)
@@ -214,11 +241,18 @@ class AutoLinker:
         embs = consistent(t.recent_embs(now, self.tracker.emb_window_s))
         if len(embs) < self.min_embs:
             return None
+        if bearing is not None:
+            off = abs(_wrap(face_bearing(t.center[0], self.hfov_deg) - bearing))
+            if off > self.match:
+                return (f"auto-link: {speaker}'s voice came from {math.degrees(off):.0f} deg "
+                        "away from the face in view; not linked")
         if t.name and t.name != speaker:
             return f"auto-link: {speaker}'s voice but {t.name}'s face; not linked"
         if self.store.has(speaker):
-            best = max(self.store.score_for(speaker, e) for e in embs)
-            if t.name != speaker and best < self.plausible:
+            # Even a face already named after the speaker must resemble the
+            # face they were taught (resemblance), not only earlier voice links.
+            best = self.store.resemblance(speaker, embs)
+            if best < self.plausible:
                 return (f"auto-link: face doesn't resemble {speaker} "
                         f"({best:.2f}); not linked")
             n = self.store.add(speaker, embs, src="auto")

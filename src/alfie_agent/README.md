@@ -564,7 +564,9 @@ voiceprints by cosine similarity. `ASRResult` carries `speaker` and
   last 90 s, only those in that voice count (at least 3 s of speech), whoever
   else talked in between. If that voice is already enrolled under another name
   the request is refused ("that was Alan's voice asking"): a voice is learned
-  from its owner, not from someone introducing them. `forget=true` deletes a
+  from its owner, not from someone introducing them. A voice that comes within
+  0.7 of another person's voiceprint is refused as well ("sounds too much like
+  Alan's"), even if no single utterance was recognized. `forget=true` deletes a
   voice.
 - **Per turn:** the voice is one of the inputs to who is speaking (see
   "Who is speaking" below); it is not passed to the model on its own.
@@ -581,7 +583,9 @@ voiceprints by cosine similarity. `ASRResult` carries `speaker` and
   Alan and Danny were at 0.83, because Danny's had been enrolled in the middle
   of Alan's talk (the old enrollment averaged the whole 90 s window), and Alan
   was heard as Danny about half the time. The fix for a mixed voiceprint is
-  `learn_person(name, what=voice, forget=true)` and enrolling again.
+  `learn_person(name, what=voice, forget=true)` and enrolling again. It
+  happened again on 2026-12-15 (0.89): Alan's "I'm doing fine" missed his own
+  voiceprint and became Danny's, which the 0.7 check now refuses.
 
 ## Face ID
 
@@ -593,8 +597,11 @@ name per tracked face.
   than one face in view each name says where it is: `(Seeing: Alan ahead, and
   Danny to your left.)`.
 - **Enroll:** "remember my face, I'm Sam" → `learn_person` (what=face) → `face/enroll`
-  (`alfie_msgs/EnrollFace`; waits up to ~4 s for a clear view). `forget=true`
-  deletes a face. Faces are also linked from recognized voices automatically
+  (`alfie_msgs/EnrollFace`; waits up to ~4 s for a clear view). It names the
+  face the asking voice came from (`Utterance.face_to_learn`: the "by doa"
+  speaker); asked from where no face is, it refuses rather than learning the
+  face in view, which is someone else's (2026-12-15: Lisa asked from off camera
+  and Danny's face was taken). `forget=true` deletes a face. Faces are also linked from recognized voices automatically
   (see alfie_face).
 - **Greeting:** `faces/arrived` (a known person not seen for 30 min) makes
   Alfie say a short time-of-day hello (`conversation.greeting`), but only when
