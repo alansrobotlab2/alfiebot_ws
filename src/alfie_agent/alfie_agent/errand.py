@@ -42,12 +42,22 @@ Steps (``say`` templates take {who}, {place}, {message}):
                       Sets {found_place}; ``missing`` when it isn't found.
     patrol: true      visit every place, look all round, and report who and
                       what is where ({report}).
+    nudge: "{direction}"  a small move, {distance} metres, with no map: back,
+                      forward, closer (toward whoever asked), left, right,
+                      turn_left, turn_right, turn_around. He looks that way
+                      first, and can't drive sideways: left / right are a
+                      quarter turn, a short drive and the turn back.
+    take: "..."       hold the right hand out open, say it, wait for an answer,
+                      then close on what was put there and hold it. {nothing}
+                      when nobody answers, they say no, or the hand is empty.
+    spot: "a, b"      who is in view, and which of these things ({report}).
+    notify: "..."     push it to the user's phone, when that is set up.
 
 With no place, ``find`` searches where {who} was last seen, then every other
 place, nearest first. The plan's ``say`` has the final report: ``done``
 (found, or no find step), ``missing`` (the find failed), ``failed`` ({why}),
 ``no_answer`` (an ask got none), ``lost`` (follow lost them), ``kept``
-(hand_over got no answer).
+(hand_over got no answer), ``nothing`` (take got nothing).
 
 The runner only talks to the robot through three small interfaces, so it runs
 the same against the real robot (navigation.py, Body) and against the fakes in
@@ -56,6 +66,8 @@ test/test_errand.py:
     nav   ready() -> None | why not; pose() -> (x, y, yaw) | None;
           go(x, y, yaw, cancelled, timeout_s) -> 'arrived' | 'cancelled' | why not
           (``cancelled()`` -> bool is polled);
+          can_nudge() -> None | why not; nudge('back' | 'forward' | 'turn',
+          metres or rad CCW+, cancelled) -> (as go, how far he got);
           places: alfie_nav.places.PlaceStore; zones: alfie_nav.keepout.ZoneStore
     eyes  known(name) -> (canonical name, 'person' | 'pet') | None;
           start() / stop(); detections(since) -> [Sighting];
@@ -69,11 +81,14 @@ test/test_errand.py:
           run_task(task_id) -> 'ok' | why | None; hold() -> 'ok' | why;
           detect(prompt) -> {'stamp', 'detections': [{label, score, x0..y1}]} | {'error'};
           release() -> 'ok' | why; watch(who, kind, place) -> 'ok' | why;
+          reach() -> 'ok' | why | None (hand out, open); grab() -> 'ok' |
+          'empty' | why | None; put_away(); notify(text);
           cancelled() -> bool; stage(text); log(text)
 """
 from dataclasses import dataclass, field
 import difflib
 import math
+import re
 import time
 
 from alfie_agent import head_motion as hm
@@ -83,7 +98,7 @@ from alfie_nav.places import normalize
 
 STEP_KINDS = ('go', 'find', 'say', 'return', 'mark', 'block', 'unblock', 'come',
               'follow', 'ask', 'tour', 'task', 'hold', 'hand_over', 'release', 'watch',
-              'seek', 'patrol')
+              'seek', 'patrol', 'nudge', 'take', 'spot', 'notify')
 # Steps that drive, and so need navigation and a localized robot.
 MOVING = ('go', 'find', 'return', 'come', 'follow', 'tour', 'seek', 'patrol')
 MAPPED = MOVING + ('mark', 'block')
@@ -122,6 +137,22 @@ CAMERA_HEIGHT_M = 1.0     # eyes above the floor (back up), for looking at a hei
 PATROL_DWELL_S = 1.5
 PATROL_ROOM_M = 4.0       # who counts as in the room being checked
 HAND_OVER_S = 20.0
+# Small moves: the most he does in one go (m), and what he does when not told.
+MOVE_MAX_M = {'back': 0.5, 'forward': 1.0, 'closer': 1.0, 'left': 0.6, 'right': 0.6}
+MOVE_M = 0.3
+TURNS = {'turn_left': math.pi / 2, 'turn_right': -math.pi / 2, 'turn_around': math.pi}
+MOVE_WORDS = {'backward': 'back', 'backwards': 'back', 'backup': 'back', 'back_up': 'back',
+              'away': 'back', 'forwards': 'forward', 'ahead': 'forward', 'straight': 'forward',
+              'near': 'closer', 'nearer': 'closer', 'toward_me': 'closer',
+              'around': 'turn_around', 'turn': 'turn_around', 'rotate': 'turn_around'}
+# The guard wants a couple of steady depth frames of the floor that way, from a
+# head pitched down at least 0.2 (alfie_nav guard). Short of straight back,
+# which is the neck's limit.
+MOVE_PITCH, BEHIND_YAW, MOVE_LOOK_S = 0.35, 2.95, 2.0
+FACE_FIRST_RAD = 0.25     # 'closer': turn to them first when further off than this
+SPOT_DWELL_S, SPOT_SCORE = 2.0, 0.2
+SPOT_PITCHES = (-0.1, 0.35)   # faces, then the floor
+NO = re.compile(r"\b(no|nope|never ?mind|forget it|cancel|not now|nothing)\b")
 TOUR_SKIP_M = 2.5         # places this close to one already visited are skipped
 
 
@@ -159,6 +190,27 @@ def fill(template, ctx):
     return ' '.join(str(template or '').format_map(vals).split())
 
 
+def parse_move(direction, distance=None):
+    """('back', 0.3) from spoken words; a turn has 0 metres. ErrandError if
+    the direction means nothing."""
+    key = normalize(direction).replace(' ', '_').replace('-', '_')
+    key = MOVE_WORDS.get(key, key)
+    if key in TURNS:
+        return key, 0.0
+    if key not in MOVE_MAX_M:
+        raise ErrandError('direction must be one of ' + ', '.join([*MOVE_MAX_M, *TURNS]) + '.')
+    try:
+        metres = abs(float(distance)) or MOVE_M
+    except (TypeError, ValueError):
+        metres = MOVE_M
+    return key, min(metres, MOVE_MAX_M[key])
+
+
+def listed(parts):
+    """'a', 'a and b', 'a, b and c'."""
+    return parts[0] if len(parts) == 1 else ', '.join(parts[:-1]) + ' and ' + parts[-1]
+
+
 def prepare(plan, nav, eyes):
     """Check an errand plan can run and resolve its names.
 
@@ -171,6 +223,12 @@ def prepare(plan, nav, eyes):
         why = nav.ready()
         if why:
             raise ErrandError(why)
+    if 'nudge' in kinds:
+        why = nav.can_nudge()
+        if why:
+            raise ErrandError(why)
+        step = plan['steps'][kinds.index('nudge')]
+        ctx['move'] = parse_move(fill(step['nudge'], ctx), ctx.get('distance'))
 
     for kind in ('find', 'watch'):
         if kind not in kinds:
@@ -348,6 +406,15 @@ class ErrandRunner:
                     found, res = res, 'ok'
             elif kind == 'patrol':
                 res = self._patrol(ctx)
+            elif kind == 'nudge':
+                res = self._nudge(ctx)
+            elif kind == 'take':
+                res = self._take(fill(value, ctx))
+            elif kind == 'spot':
+                res = self._spot(value, ctx)
+            elif kind == 'notify':
+                self.act.notify(fill(value, ctx))
+                res = 'ok'
             elif kind == 'return':
                 res = self._return(value == 'previous', ctx)
             elif kind == 'mark':
@@ -360,7 +427,7 @@ class ErrandRunner:
                 res = f'I have no step called {kind}'
             if res is None:
                 return None
-            if res in ('lost', 'kept'):
+            if res in ('lost', 'kept', 'nothing'):
                 return fill(say.get(res) or 'Done.', ctx)
             if res != 'ok':
                 return fill(say.get('failed') or "I couldn't finish: {why}.",
@@ -461,6 +528,59 @@ class ErrandRunner:
             return "I don't know where I am on the map"
         ctx['place'] = self.nav.places.add(name, *pose, src='told')
         return 'ok'
+
+    # --- small moves --------------------------------------------------------------
+
+    def _nudge(self, ctx):
+        direction, metres = ctx['move']
+        if direction in TURNS:
+            moves = [('turn', TURNS[direction])]
+        elif direction in ('left', 'right'):
+            side = math.pi / 2 if direction == 'left' else -math.pi / 2
+            moves = [('turn', side), ('forward', metres), ('turn', -side)]
+        elif direction == 'closer':
+            bearing = (ctx.get('caller') or {}).get('bearing')
+            moves = [('forward', metres)]
+            if bearing is not None and abs(bearing) > FACE_FIRST_RAD:
+                moves.insert(0, ('turn', math.remainder(bearing, 2 * math.pi)))
+        else:
+            moves = [(direction, metres)]
+        for kind, amount in moves:
+            if kind != 'turn':
+                seen = self._look_where(kind)
+                if seen != 'ok':
+                    return seen
+            self.act.stage('turning' if kind == 'turn' else f'moving {kind}')
+            why, moved = self.nav.nudge(kind, amount, self.act.cancelled)
+            if why == 'cancelled':
+                return None
+            if why != 'arrived':
+                if kind != 'turn' and moved >= 0.05:
+                    return f'I only got {round(moved * 100)} centimetres, {why}'
+                return why
+        return 'ok'
+
+    def _look_where(self, kind):
+        """Look at the floor he is about to drive over. 'ok', None or why."""
+        self.act.stage('looking where I am going')
+        yaw = 0.0
+        if kind == 'back':          # the way round the head is already turned
+            yaw = math.copysign(BEHIND_YAW, (self.act.head() or [1.0])[0])
+        got = self.act.look(yaw, MOVE_PITCH, HEAD_TIMEOUT_S)
+        if got is None:
+            return None
+        if not got:
+            return "I couldn't turn my head to look where I was going"
+        return 'ok' if self._dwell(MOVE_LOOK_S) else None
+
+    def _dwell(self, seconds):
+        """Wait; False if cancelled."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if self.act.cancelled():
+                return False
+            time.sleep(0.05)
+        return True
 
     # --- finding --------------------------------------------------------------------
 
@@ -837,6 +957,30 @@ class ErrandRunner:
             return 'kept'
         return self.act.release()
 
+    def _take(self, text):
+        """Hand out, wait to be given something, close on it."""
+        self.act.stage('holding my hand out')
+        kept = False
+        try:
+            res = self.act.reach()
+            if res != 'ok':
+                return res
+            if not self.act.say(text):
+                return None
+            reply = self.act.listen(HAND_OVER_S)
+            if reply is None:
+                return None
+            if not reply.strip() or NO.search(reply.lower()):
+                return 'nothing'
+            if not self.act.say('OK, closing my hand. Watch your fingers.'):
+                return None
+            res = self.act.grab()
+            kept = res == 'ok'
+            return 'nothing' if res == 'empty' else res
+        finally:
+            if not kept:            # stopped, refused or empty: never leave it closed
+                self.act.put_away()
+
     def _tour(self, text, ctx):
         """Every place, nearest first (greedy), saying ``text`` at each."""
         left = {n: self.nav.places.poses(n) for n in self.nav.places.names()}
@@ -959,6 +1103,33 @@ class ErrandRunner:
         finally:
             self.eyes.stop()
 
+    def _spot(self, prompt, ctx):
+        """Who and what is in front of him, faces first, then the floor."""
+        self.act.stage('looking who is there')
+        names, things, dogs = [], {}, False
+        for pitch in SPOT_PITCHES:
+            if self.act.look(0.0, pitch, HEAD_TIMEOUT_S) is None:
+                return None
+            since = self._now()
+            if not self._dwell(SPOT_DWELL_S):
+                return None
+            for s in self.eyes.detections(since):
+                if s.name and s.name not in names:
+                    names.append(s.name)
+                    dogs = dogs or s.kind == 'pet'
+            snap = self.act.detect(prompt)
+            if 'error' in snap:
+                return "my object detector isn't running"
+            for d in snap.get('detections', []):
+                if d['score'] >= SPOT_SCORE:
+                    things[d['label']] = max(d['score'], things.get(d['label'], 0.0))
+        parts = list(names)
+        if not names and 'a person' in things:
+            parts.append("someone I don't recognize")
+        parts += [t for t in things if t != 'a person' and not (dogs and t == 'a dog')]
+        ctx['report'] = f'I see {listed(parts)}.' if parts else "I don't see anyone."
+        return 'ok'
+
     # --- house check --------------------------------------------------------------------
 
     def _patrol(self, ctx):
@@ -1039,5 +1210,4 @@ class ErrandRunner:
             parts.append('a dog I didn\'t recognize')
         if not parts:
             return f'the {place}: nobody'
-        listed = parts[0] if len(parts) == 1 else ', '.join(parts[:-1]) + ' and ' + parts[-1]
-        return f'the {place}: {listed}'
+        return f'the {place}: {listed(parts)}'

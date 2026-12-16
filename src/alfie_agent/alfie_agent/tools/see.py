@@ -17,6 +17,15 @@ _detect = None
 
 _MAX_OBJECTS = 12      # cap the list handed back to the LLM
 
+# What "what do you see?" looks for. The detector's own default is people, faces
+# and hands only, so a room full of things came back as nothing.
+GENERAL_PROMPT = ('a person, a dog, a cat, a chair, a couch, a table, a desk, a bed, a door, '
+                  'a window, a lamp, a television, a laptop, a monitor, a keyboard, a phone, '
+                  'a cup, a bottle, a soda can, a book, a box, a bag, a backpack, a blanket, '
+                  'a pillow, a shoe, a toy, a plant, a picture on the wall, a Christmas tree, '
+                  'a trash can')
+GENERAL_SCORE = 0.2
+
 
 def configure(detect=None):
     """Wire the tool to the ROS side. ``detect(prompt) -> snapshot dict|error``."""
@@ -47,6 +56,17 @@ def _distance(x0, y0, x1, y1):
     return "far"
 
 
+def _merge(objects):
+    """The same thing seen several times in one place is one line with a count
+    (best score first, as given)."""
+    out = {}
+    for o in objects:
+        first = out.setdefault((o["object"], o["position"], o["distance"]), o)
+        if first is not o:
+            first["how_many"] = first.get("how_many", 1) + 1
+    return list(out.values())
+
+
 def _snapshot_to_result(snap, looked_for=None):
     dets = snap.get("detections", [])
     objects = []
@@ -58,19 +78,20 @@ def _snapshot_to_result(snap, looked_for=None):
             "distance": _distance(d.get("x0", 0.0), d.get("y0", 0.0),
                                   d.get("x1", 0.0), d.get("y1", 0.0)),
         })
-    objects = objects[:_MAX_OBJECTS]
+    objects = _merge(objects)[:_MAX_OBJECTS]
 
     result = {
         "seeing": bool(objects),
         "objects": objects,
-        "looked_for": snap.get("prompt"),
+        "looked_for": snap.get("prompt") if looked_for else "common household things",
         "count": len(objects),
     }
     if looked_for:
         result["requested"] = looked_for
     if objects:
         result["summary"] = "; ".join(
-            f"{o['object']} ({o['position']}, {o['distance']})" for o in objects)
+            (f"{o['how_many']} x " if "how_many" in o else "")
+            + f"{o['object']} ({o['position']}, {o['distance']})" for o in objects)
     else:
         result["summary"] = "Nothing matching in view right now."
     return result
@@ -86,7 +107,8 @@ def _look(params):
         look_for = ", ".join(str(x) for x in look_for)
     look_for = (look_for or "").strip() or None
 
-    snap = _detect(look_for)   # one on-demand detection via the ROS service
+    # One on-demand detection via the ROS service.
+    snap = _detect(look_for) if look_for else _detect(GENERAL_PROMPT, GENERAL_SCORE)
     if snap is None:
         return _err("I couldn't reach the vision detector.")
     if isinstance(snap, dict) and snap.get("error"):

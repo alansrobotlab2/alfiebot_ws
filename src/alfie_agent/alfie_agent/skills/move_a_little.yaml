@@ -1,0 +1,20 @@
+# Small moves from where he stands (errand.py nudge): Nav2's back-up, drive and
+# turn behaviors, which need navigation running but no place on the map.
+name: move_a_little
+title: move a little ({direction})
+kind: errand
+description: >-
+  Move your whole body a little from where you are: back up, move forward,
+  come closer, scoot left or right, turn left, turn right or turn around. For
+  "back up a bit", "give me some room", "come a little closer", "scoot over",
+  "turn around". Not for your head (turn_head), and not for going to someone
+  or a room (come_here, go_to_place) or back where you came from (go_back).
+triggers: [back, up, backwards, forward, closer, scoot, over, move, room, space, turn, around, little, bit, away]
+params:
+  direction: {type: string, description: "back, forward, closer, left, right, turn_left, turn_right or turn_around"}
+  distance: {type: number, default: 0.3, description: "metres; a little is 0.3"}
+steps:
+  - nudge: "{direction}"
+say:
+  done: "How's that?"
+  failed: "I had to stop: {why}."

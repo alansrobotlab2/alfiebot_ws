@@ -64,6 +64,8 @@ class Utterance:
     bearing: float = None    # circular mean of speech bearings, or None
     speaker: TrackSummary = None
     how: str = ''            # 'doa', 'only', or '' (no speaker)
+    body_bearing: float = None  # the same in the body frame, or None: the head
+    #                             turns to whoever talks, so it has moved since
     off_camera: bool = False  # a bearing was heard but matched no face
 
     def face_to_learn(self):
@@ -112,8 +114,11 @@ class Attention:
         self._faces.append((t, list(faces)))
         self._trim(self._faces, t)
 
-    def add_bearing(self, t, rad):
-        self._bearings.append((t, float(rad)))
+    def add_bearing(self, t, rad, head=None):
+        """``rad`` relative to the head; ``head`` its bearing then (rad, CCW+
+        from straight ahead), when known."""
+        body = None if head is None else _wrap(float(rad) + float(head))
+        self._bearings.append((t, float(rad), body))
         self._trim(self._bearings, t)
 
     def _trim(self, dq, now):
@@ -136,7 +141,9 @@ class Attention:
             before = [fs for t, fs in self._faces if t < t0]
             if before and before[-1] and t0 - self._faces[-1][0] < 1.0:
                 frames = [before[-1]]
-        bearings = [b for t, b in self._bearings if t0 <= t <= t1]
+        heard = [(b, body) for t, b, body in self._bearings if t0 <= t <= t1]
+        bearings = [b for b, _ in heard]
+        in_body = [body for _, body in heard if body is not None]
         tracks = {}
         for fs in frames:
             for f in fs:
@@ -152,6 +159,7 @@ class Attention:
             s.bearing = _circ_mean(s._bearings)
         ranked = sorted(tracks.values(), key=lambda s: -s.present)
         utt = Utterance(ranked, _circ_mean(bearings) if bearings else None)
+        utt.body_bearing = _circ_mean(in_body) if in_body else None
         if utt.bearing is not None:
             by_err = sorted(ranked, key=lambda s: abs(_wrap(s.bearing - utt.bearing)))
             if by_err:

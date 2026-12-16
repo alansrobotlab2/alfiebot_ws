@@ -129,6 +129,18 @@ CLOSED_DETECTION = 'closed'
 LISTENING_DETECTION = 'listening'
 
 
+def notify_request(text, style='json', jpeg=None):
+    """(body, headers, method) of one push message. ntfy takes the text as the
+    body, or with a picture the picture as the body and the text in a header."""
+    if style != 'ntfy':
+        return (json.dumps({'title': 'Alfie', 'message': text}).encode(),
+                {'Content-Type': 'application/json'}, 'POST')
+    if jpeg is None:
+        return text.encode(), {'Title': 'Alfie'}, 'POST'
+    plain = ' '.join(text.encode('ascii', 'replace').decode().split())   # headers are ASCII
+    return jpeg, {'Title': 'Alfie', 'Message': plain, 'Filename': 'alfie.jpg'}, 'PUT'
+
+
 class AgentNode(Node):
     def __init__(self):
         super().__init__('agent_node')
@@ -379,7 +391,9 @@ class AgentNode(Node):
         self.body = Body(self, announce=self._announce,
                          estopped=lambda: self._estopped,
                          head_enabled=head_enabled,
-                         speech_busy=lambda: bool(self._announcements) or self._speaking)
+                         speech_busy=lambda: bool(self._announcements) or self._speaking,
+                         timers_path=self.declare_parameter(
+                             'timers_file', '~/.alfie_agent/timers.json').value or None)
         self.body.on_event = self._on_body_event
         self._attach_navigation()
 
@@ -983,7 +997,9 @@ class AgentNode(Node):
         # Announcements (timers, task timeouts) wait for Alfie to be idle.
         if self._announcements and not (quiet or self._turn_running or self._speaking
                                         or self._paused):
-            self._speak_announcement(self._announcements.pop(0))
+            said = self._announcements.pop(0)
+            text, note = said if isinstance(said, tuple) else (said, None)
+            self._speak_announcement(text, note=note)
         # Fillers: cover silence, never an answer.
         if self._turn_running and not self._paused:
             started = self._timeline.marks.get('turn_start') if self._timeline else None
@@ -1460,6 +1476,12 @@ class AgentNode(Node):
         from alfie_agent import senses as senses_mod
         from alfie_agent.tools import robot as robot_tool
         self.notify_url = str(self.declare_parameter('notify_url', '').value)
+        self.notify_style = str(self.declare_parameter('notify_style', 'json').value)
+        self.notify_photo = bool(self.declare_parameter('notify_photo', False).value)
+        # Someone at the door, with a place called "front door" on the map:
+        # offer (ask whether to go and look), go (just go), announce (only say so).
+        door_action = str(self.declare_parameter('door_action', 'offer').value)
+        self.body.notifier = lambda text: self._notify(text, photo=True)
         wave = str(self.declare_parameter('wave_action', 'come').value)
 
         def where():
@@ -1486,6 +1508,19 @@ class AgentNode(Node):
                 self._open_conversation(f'wave from {who}', signal=False)
             return res
 
+        def door():
+            if door_action not in ('offer', 'go') or nav.ready() or not nav.localized() \
+                    or 'front door' not in nav.places.names():
+                return None
+            return door_action
+
+        def check_door(heard):
+            res = self.skills.resolve('check_door', {}) if self.skills else {}
+            if 'plan' not in res:
+                return {'error': 'no check_door skill'}
+            return self.body.run_errand(res['plan'], caller_override={},
+                                        origin=f'you heard a {heard}')
+
         def look(bearing):
             if not self.body.task_running():
                 self.body.look(math.degrees(bearing), None, relative=False, hold_s=3.0)
@@ -1494,7 +1529,7 @@ class AgentNode(Node):
             announce=self._senses_say, idle=self._senses_idle, look=look, where=where,
             come=come, ask=self.body.ask_person, notify=self._notify,
             log=lambda m: self.get_logger().info(m), wave_action=wave,
-            ack=lambda: self._signal_listening('wave'),
+            ack=lambda: self._signal_listening('wave'), door=door, check_door=check_door,
             gesture=lambda name: self.body.play_gesture_later(name, origin='reflex: wave'))
         eyes.on_bodies = self.senses.on_bodies
         from alfie_msgs.msg import SoundEvent
@@ -1541,32 +1576,50 @@ class AgentNode(Node):
                     or self._estopped or self.body.task_running()
                     or self.body.groot_active() or time.monotonic() < self._quiet_until)
 
-    def _senses_say(self, text, listen=False, urgent=False):
-        """Announce for senses.py: urgent ones go first and cut off a reply."""
+    def _senses_say(self, text, listen=False, urgent=False, note=None):
+        """Announce for senses.py: urgent ones go first and cut off a reply;
+        ``note`` tells the model what an answer to it would mean."""
         if urgent:
             self._announcements.insert(0, text)
             if self._turn_running or self._speaking:
                 self.tts_stop_pub.publish(Empty())
                 self._cancel_active('urgent: ' + text)
         else:
-            self._announcements.append(text)
+            self._announcements.append((text, note) if note else text)
 
-    def _notify(self, text):
-        """Push an urgent message off the robot: a POST of {"title", "message"}
-        to ``notify_url`` (ntfy, a home-automation webhook...), when set."""
+    def _grab_frame(self, timeout_s=2.0):
+        """One JPEG of what the left eye sees now, or None (worker threads only)."""
+        from sensor_msgs.msg import CompressedImage
+        got, ready = [], threading.Event()
+
+        def keep(msg):
+            got.append(bytes(msg.data))
+            ready.set()
+        sub = self.create_subscription(
+            CompressedImage, 'stereo_camera/left_full/image_raw/compressed', keep,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+        try:
+            return got[0] if ready.wait(timeout_s) else None
+        finally:
+            self.destroy_subscription(sub)
+
+    def _notify(self, text, photo=False):
+        """Push a message off the robot to ``notify_url``, when set: a POST of
+        {"title", "message"} (``notify_style`` json: a home-automation webhook)
+        or an ntfy topic (``ntfy``). ``photo`` adds what he sees, for ntfy and
+        only with ``notify_photo``: a picture of the home leaves the house."""
         self.get_logger().warn(f'NOTIFY: {text}')
         url = self.notify_url
         if not url:
             return
 
         def post():
-            import json
             import urllib.request
             try:
-                req = urllib.request.Request(
-                    url, data=json.dumps({'title': 'Alfie', 'message': text}).encode(),
-                    headers={'Content-Type': 'application/json'})
-                urllib.request.urlopen(req, timeout=5).read()
+                jpeg = self._grab_frame() if photo and self.notify_photo else None
+                data, headers, method = notify_request(text, self.notify_style, jpeg)
+                urllib.request.urlopen(urllib.request.Request(
+                    url, data=data, headers=headers, method=method), timeout=10).read()
             except Exception as e:   # noqa: BLE001 - best effort
                 self.get_logger().warn(f'notify failed: {e}')
         threading.Thread(target=post, daemon=True).start()
@@ -1577,9 +1630,8 @@ class AgentNode(Node):
         name = '' if self._heard_speaker in ('', UNKNOWN_VOICE) else self._heard_speaker
         bearing = None
         utt = self._heard_utt
-        if utt is not None and utt.bearing is not None:
-            head = self.body.head_pose()
-            bearing = utt.bearing + (head_motion.YAW_SIGN * head[0] if head else 0.0)
+        if utt is not None:
+            bearing = utt.body_bearing
         return {'name': name, 'bearing': bearing}
 
     def _people_backend(self):
@@ -1639,7 +1691,11 @@ class AgentNode(Node):
     # --- faces ---
 
     def _on_bearing(self, msg):
-        self.attention.add_bearing(time.time(), msg.data)
+        # Where the head points now, not when the bearing is used: by then
+        # idle_behavior has turned it to the speaker.
+        head = self.body.head_pose()
+        self.attention.add_bearing(time.time(), msg.data,
+                                   head_motion.YAW_SIGN * head[0] if head else None)
 
     def _attention_engaged(self, text):
         """(engaged, why): was this no-wake-word utterance said to Alfie?"""

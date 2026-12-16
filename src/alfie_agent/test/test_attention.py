@@ -165,3 +165,17 @@ def test_ambient_refresh_is_rate_limited_and_respects_allowed():
     import time
     time.sleep(0.05)
     assert len(calls) == 1
+
+
+def test_bearing_in_the_body_frame_survives_the_head_turning():
+    """Heard 60 deg left of a head looking ahead, then (the head has turned to
+    the speaker) dead ahead of it: 60 deg left of the body both times."""
+    att = Attention()
+    left = math.radians(60)
+    att.add_bearing(100.5, left, 0.0)
+    att.add_bearing(101.5, 0.0, left)
+    utt = att.utterance(100.0, 102.0)
+    assert math.isclose(utt.body_bearing, left, abs_tol=1e-6)
+    att = Attention()
+    att.add_bearing(100.5, left)               # the head wasn't reporting
+    assert att.utterance(100.0, 102.0).body_bearing is None

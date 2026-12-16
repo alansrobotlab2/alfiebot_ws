@@ -6,7 +6,7 @@ Each request runs as a fresh one-turn conversation through the real harness and
 MLC server with the agent's real system prompt; tools are faked (they record the
 call and return a plausible result), so nothing moves and nothing is fetched. A
 case passes if the first tool called is the expected one (None = no tool; a
-tuple lists every acceptable first tool). Each request goes through the real
+tuple lists every acceptable first tool; a dict also checks its arguments). Each request goes through the real
 prefetch with the real skill registry, as in the agent, so the skills leg is
 part of what is tested: a command must start a skill, a question about one
 must not.
@@ -68,7 +68,47 @@ CASES = [
     ("Tell me a joke.", None),
     ("What's the capital of France?", None),
     ("Good morning!", None),
+    # Skills with arguments: a dict lists what the first call must contain
+    # (a value is a lowercase substring, a tuple any of several).
+    ("Go see if Gracie is in the kitchen.",
+     {"tool": "skill", "name": "look_for", "who": "gracie", "place": "kitchen"}),
+    ("Go tell Danny that dinner is ready.",
+     {"tool": "skill", "name": "deliver_message", "who": "danny", "message": "dinner"}),
+    ("Go to the office.", {"tool": "skill", "name": "go_to_place", "place": "office"}),
+    ("Can you back up a little bit?",
+     {"tool": "skill", "name": "move_a_little", "direction": "back"}),
+    ("Come a little closer.", {"tool": "skill", "name": ("move_a_little", "come_here")}),
+    ("Turn around.", {"tool": "skill", "name": "move_a_little", "direction": "around"}),
+    ("Scoot over to the left a bit.",
+     {"tool": "skill", "name": "move_a_little", "direction": "left"}),
+    ("Come back.", {"tool": "skill", "name": "go_back"}),
+    ("Hold this for me.", {"tool": "skill", "name": "hold_this"}),
+    ("Can you see who's at the door?", {"tool": "skill", "name": "check_door"}),
+    ("Look at me.", {"tool": "turn_head", "target": "me"}),
+    ("Hey, look over here.", {"tool": "turn_head", "target": ("me", "here")}),
+    ("Remind me tomorrow at 9 am to take the bins out.",
+     {"tool": "timer", "day": "", "remind": "bins"}),
+    ("At six tonight tell everyone dinner is ready.",
+     {"tool": "timer", "skill": "tell_everyone", "message": "dinner"}),
+    ("Did you hear anything just now?", "noticed"),
 ]
+
+
+def matches(want, calls):
+    """Does the first call (name, arguments) satisfy a case?"""
+    got, args = calls[0] if calls else (None, {})
+    if not isinstance(want, dict):
+        return got in want if isinstance(want, tuple) else got == want
+    if got != want["tool"]:
+        return False
+    flat = {**args, **(args["args"] if isinstance(args.get("args"), dict) else {})}
+    for key, value in want.items():
+        if key != "tool" and (key not in flat or not any(
+                v in str(flat[key]).lower()
+                for v in (value if isinstance(value, tuple) else (value,)))):
+            return False
+    return True
+
 
 FAKE = {
     "weather": {"place": "Portland, Oregon", "now": {"conditions": "overcast", "temperature": "59F"}},
@@ -103,7 +143,10 @@ FAKE = {
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--llm", default="http://localhost:8000/v1")
+    ap.add_argument("--only-args", action="store_true",
+                    help="only the cases that check arguments")
     args = ap.parse_args()
+    cases = [c for c in CASES if isinstance(c[1], dict)] if args.only_args else CASES
     tools.configure("/nonexistent-vault")
     specs = tools.list_tools()
     system = prompt_builder.build_system_prompt(
@@ -112,11 +155,11 @@ def main():
                     timeout=(5, 60), temperature=0.0, max_tokens=200)
     prefetcher = Prefetcher(skills=SkillRegistry())
     passed = 0
-    for text, want in CASES:
+    for text, want in cases:
         calls = []
 
         def call_tool(name, a):
-            calls.append(name)
+            calls.append((name, a or {}))
             return FAKE.get(name, {"ok": True})
         t0 = time.monotonic()
         prefetcher.reset()
@@ -125,13 +168,14 @@ def main():
         reply = harness.run_turn(model_text, [], system_prompt=system, llm=llm,
                                  call_tool=call_tool, is_current=lambda: True,
                                  max_tool_iters=2, tools=specs)
-        got = calls[0] if calls else None
-        ok = got in want if isinstance(want, tuple) else got == want
+        ok = matches(want, calls)
         passed += ok
         print(f"{'OK  ' if ok else 'MISS'} {time.monotonic() - t0:4.1f}s "
-              f"want={str(want):12.12} got={','.join(calls) or '-':22} {text} -> "
+              f"want={str(want):12.12} got={','.join(n for n, _ in calls) or '-':22} {text} -> "
               f"{(reply or '')[:60]}")
-    print(f"\n{passed}/{len(CASES)} correct")
+        if isinstance(want, dict):
+            print(f"          {calls[0][1] if calls else '-'}")
+    print(f"\n{passed}/{len(cases)} correct")
     return 0
 
 

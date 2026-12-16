@@ -1,0 +1,16 @@
+# Being handed something (errand.py take): the carry pose of config/tasks.yaml
+# with the right gripper open, closed once they say it's there. let_go releases.
+name: hold_this
+title: hold something for someone
+kind: errand
+description: >-
+  Hold out your hand, take a small light thing someone gives you and keep hold
+  of it until told to let go. For "hold this", "can you hold this for me?",
+  "take this". Not for picking something up off a table or the floor.
+triggers: [hold, take, this, hand, grab, carry]
+steps:
+  - take: "Put it in my hand and tell me when it's there."
+say:
+  done: "I've got it. Say let go when you want it back."
+  nothing: "I didn't get anything, so I'm putting my hand away."
+  failed: "I can't hold it right now: {why}."

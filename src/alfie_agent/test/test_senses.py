@@ -127,3 +127,27 @@ def test_classify_answer():
     assert sn.classify_answer('I fell and I can\'t get up') == 'help'
     assert sn.classify_answer('') is None
     assert sn.classify_answer('what did you say about the weather today') is None
+
+
+def test_the_door_is_offered_or_checked():
+    w = World()
+    s = w.make()
+    notes = []
+    s.announce = lambda t, listen=False, urgent=False, note=None: (
+        w.said.append(t), notes.append(note))
+    mode, went = ['offer'], []
+    s.door = lambda: mode[0]
+    s.check_door = lambda heard: (went.append(heard), {'ok': True})[1]
+    s.on_sound('knock', 0.4)
+    s.tick()
+    assert w.said[-1] == 'I heard knocking. Shall I go and look?' and 'check_door' in notes[-1]
+    mode[0] = 'go'
+    s.on_sound('knock', 0.4)                       # not sure enough to just go
+    s.tick()
+    assert went == [] and w.said[-1].endswith('Shall I go and look?')
+    s.on_sound('doorbell', 0.7)
+    assert went == ['doorbell'] and w.said[-1].endswith("I'll go and look.")
+    mode[0] = None                                 # no place called front door
+    s.on_sound('knock', 0.9)
+    s.tick()
+    assert w.said[-1] == 'I heard knocking.' and notes[-1] is None

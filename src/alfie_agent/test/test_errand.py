@@ -17,6 +17,7 @@ errand.RECOGNIZE_S = {k: 0.05 for k in errand.RECOGNIZE_S}
 errand.LOCALIZE_DWELL_S = 0.02
 errand.LISTEN_S = errand.HAND_OVER_S = 0.05
 errand.FOLLOW_LOST_S = 0.3
+errand.MOVE_LOOK_S = errand.SPOT_DWELL_S = 0.02
 
 
 class FakeWorld:
@@ -66,6 +67,15 @@ class FakeWorld:
             return 'the way was blocked'
         self.robot = (x, y, yaw)
         return 'arrived'
+
+    def can_nudge(self):
+        return getattr(self, 'no_nudge', None)
+
+    def nudge(self, kind, amount, cancelled):
+        if cancelled():
+            return 'cancelled', 0.0
+        self.events.append((kind, round(amount, 2), round(self.head_yaw, 2)))
+        return getattr(self, 'nudged', ('arrived', abs(amount)))
 
     # eyes
     def known(self, name):
@@ -164,6 +174,20 @@ class FakeWorld:
     def release(self):
         self.events.append(('release',))
         return 'ok'
+
+    def reach(self):
+        self.events.append(('reach',))
+        return getattr(self, 'reached', 'ok')
+
+    def grab(self):
+        self.events.append(('grab',))
+        return getattr(self, 'grabbed', 'ok')
+
+    def put_away(self):
+        self.events.append(('put_away',))
+
+    def notify(self, text):
+        self.events.append(('notify', text))
 
     def watch(self, who, kind, place):
         self.events.append(('watch', who, place))
@@ -587,3 +611,94 @@ def test_he_goes_nowhere_when_the_localizer_cannot_tell(tmp_path):
     world = Localizing(_drawn(tmp_path, ('kitchen', _square(5, 5, 9, 9))), finds=False)
     assert "couldn't work out where I am" in _run(world, 'go_to_place', place='kitchen')
     assert world.goals == []
+
+
+# --- small moves, being handed something, the door ----------------------------------
+
+@pytest.mark.parametrize('said, want', [
+    (('back', 0.3), ('back', 0.3)), (('backwards', None), ('back', errand.MOVE_M)),
+    (('back', 5), ('back', 0.5)), (('turn around', 0.3), ('turn_around', 0.0)),
+    (('closer', 'x'), ('closer', errand.MOVE_M)), (('Left', -0.4), ('left', 0.4))])
+def test_parse_move(said, want):
+    assert errand.parse_move(*said) == want
+
+
+def test_back_up_looks_behind_first_and_needs_no_map(store, skills):
+    world = FakeWorld(store, localized=False)
+    assert run(world, plan_for(skills, 'move_a_little', direction='back')) == "How's that?"
+    assert world.events == [('back', 0.3, errand.BEHIND_YAW)]
+    assert world.goals == []
+    with pytest.raises(errand.ErrandError, match='direction must be one of'):
+        errand.prepare(plan_for(skills, 'move_a_little', direction='sideways'), world, world)
+    world.no_nudge = "Navigation isn't running."
+    with pytest.raises(errand.ErrandError, match="isn't running"):
+        errand.prepare(plan_for(skills, 'move_a_little', direction='back'), world, world)
+
+
+def test_scoot_left_is_turn_drive_turn_back(store, skills):
+    world = FakeWorld(store)
+    run(world, plan_for(skills, 'move_a_little', direction='left', distance=0.4))
+    assert [e[:2] for e in world.events] == [('turn', 1.57), ('forward', 0.4), ('turn', -1.57)]
+
+
+def test_closer_turns_to_the_asker_first(store, skills):
+    world = FakeWorld(store)
+    plan = plan_for(skills, 'move_a_little', direction='closer')
+    ctx = errand.prepare(plan, world, world)
+    ctx['caller'] = {'name': '', 'bearing': 1.0}
+    errand.ErrandRunner(world, world, world).run(plan, ctx)
+    assert [e[:2] for e in world.events] == [('turn', 1.0), ('forward', 0.3)]
+
+
+def test_a_blocked_move_says_how_far(store, skills):
+    world = FakeWorld(store)
+    world.nudged = ('something is in the way', 0.12)
+    assert run(world, plan_for(skills, 'move_a_little', direction='forward')) == \
+        'I had to stop: I only got 12 centimetres, something is in the way.'
+    world.nudged = ('cancelled', 0.12)
+    assert run(world, plan_for(skills, 'move_a_little', direction='forward')) is None
+
+
+def test_a_head_that_does_not_turn_stops_the_move(store, skills):
+    world = FakeWorld(store)
+    world.look = lambda yaw, pitch, timeout_s: False
+    assert "couldn't turn my head" in run(world, plan_for(skills, 'move_a_little',
+                                                          direction='back'))
+    assert world.events == []
+
+
+def test_hold_this(store, skills):
+    plan = plan_for(skills, 'hold_this')
+    world = FakeWorld(store)
+    world.replies = ["it's there"]
+    assert run(world, plan).startswith("I've got it")
+    assert world.events == [('reach',), ('grab',)]
+    assert 'Watch your fingers' in world.said[-1]            # before it closes
+
+
+@pytest.mark.parametrize('reply, grabbed, events', [
+    ('', 'ok', ['reach', 'put_away']), ('no, never mind', 'ok', ['reach', 'put_away']),
+    ('there', 'empty', ['reach', 'grab', 'put_away']),
+    (None, 'ok', ['reach', 'put_away'])])
+def test_hold_this_never_leaves_the_hand_closed(store, skills, reply, grabbed, events):
+    world = FakeWorld(store)
+    world.replies, world.grabbed = [reply], grabbed
+    msg = run(world, plan_for(skills, 'hold_this'))
+    assert [e[0] for e in world.events] == events
+    assert msg is None if reply is None else "didn't get anything" in msg
+
+
+def test_check_door_reports_and_notifies(store, skills):
+    store.add('front door', 2.0, 0.0, 0.0)
+    world = FakeWorld(store, [('Danny', 'person', 3.0, 0.1)])
+    world.detect = lambda p: {'detections': [{'label': 'a person', 'score': 0.5},
+                                             {'label': 'a box', 'score': 0.3},
+                                             {'label': 'a dog', 'score': 0.1}]}
+    msg = run(world, plan_for(skills, 'check_door'))
+    assert msg == "I'm at the front door. I see Danny and a box."
+    assert world.events == [('notify', 'At the front door: I see Danny and a box.')]
+    world = FakeWorld(store)
+    world.detect = lambda p: {'detections': [{'label': 'a person', 'score': 0.5}]}
+    assert "someone I don't recognize" in run(world, plan_for(skills, 'check_door'))
+    world.detect = lambda p: {'detections': []}
+    assert "don't see anyone" in run(world, plan_for(skills, 'check_door'))

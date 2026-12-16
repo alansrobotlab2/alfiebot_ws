@@ -3,7 +3,8 @@ title: go back
 kind: errand
 description: >-
   Drive back to where you were sent from by the last errand or go_to_place.
-  For "come back", "go back", "come back here".
+  For "come back", "go back", "come back here". Not for "back up" or "move
+  back a bit": that is move_a_little.
 triggers: [come, back, return]
 steps:
   - return: previous

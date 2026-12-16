@@ -26,7 +26,7 @@ import time
 import numpy as np
 import rclpy
 from action_msgs.msg import GoalStatus
-from nav2_msgs.action import NavigateToPose
+from nav2_msgs.action import BackUp, DriveOnHeading, NavigateToPose, Spin
 from nav_msgs.msg import OccupancyGrid
 from rtabmap_msgs.msg import Info
 from rclpy.action import ActionClient
@@ -61,6 +61,12 @@ FRESH_MAP_IDS = 3          # RTAB-Map's first node ids: a map started from scrat
 # which turns the eyes away from the person; a blocked follow goal should fail
 # at once so the errand can pick a nearer one.
 FOLLOW_BT = 'navigate_w_replanning_time.xml'
+# Small moves (nudge): m/s, and rad/s only to bound the time allowed. The
+# velocity smoother allows 0.10 back and 0.25 forward; he can't go sideways.
+BACK_MPS, FORWARD_MPS, TURN_RPS = 0.08, 0.15, 0.4
+COLLISION = (BackUp.Result.COLLISION_AHEAD, DriveOnHeading.Result.COLLISION_AHEAD,
+             Spin.Result.COLLISION_AHEAD)
+NUDGE_SLACK_S = 8.0        # on top of twice the time the move should take
 
 
 def stock_bt(name):
@@ -107,6 +113,10 @@ class Navigation:
             start_parameter_services=False, enable_rosout=False)
         self.listener = TransformListener(self.buffer, self._tf_node, spin_thread=True)
         self.client = ActionClient(node, NavigateToPose, action)
+        # The behavior server's own moves, in odom: they need no map.
+        self._moves = {'back': ActionClient(node, BackUp, 'nav/backup'),
+                       'forward': ActionClient(node, DriveOnHeading, 'nav/drive_on_heading'),
+                       'turn': ActionClient(node, Spin, 'nav/spin')}
         self._lock = threading.Lock()
         self.follow_bt = stock_bt(FOLLOW_BT)
         self._seq, self._state = 0, None      # the latest go_nowait goal and its end
@@ -302,17 +312,33 @@ class Navigation:
             return "navigation isn't running"
         goal = self._goal(x, y, yaw)
         self.node.get_logger().info(f'nav: goal ({x:.2f}, {y:.2f}, {math.degrees(yaw):.0f} deg)')
-        sent = self.client.send_goal_async(goal)
+        why, res = self._run_action(self.client, goal, cancelled, timeout_s)
+        if why != 'failed':
+            return why
+        msg = getattr(res.result, 'error_msg', '') if res is not None else ''
+        return ('the way was blocked, maybe a closed door, or I got stuck'
+                + (f' ({msg})' if msg else ''))
+
+    @staticmethod
+    def _run_action(client, goal, cancelled, timeout_s, feedback=None):
+        """Send a goal and wait for its end: ('arrived' | 'cancelled' | 'failed'
+        | why not, the result response or None)."""
+        sent = client.send_goal_async(goal, feedback_callback=feedback)
+
+        def drop(fut):             # given up on before the server answered it
+            handle = fut.result()
+            if handle is not None and handle.accepted:
+                handle.cancel_goal_async()
         deadline = time.monotonic() + 10.0
         while not sent.done():
-            if cancelled():
-                return 'cancelled'
-            if time.monotonic() > deadline:
-                return 'the navigator did not answer'
+            if cancelled() or time.monotonic() > deadline:
+                why = 'cancelled' if cancelled() else 'the navigator did not answer'
+                sent.add_done_callback(drop)
+                return why, None
             time.sleep(0.05)
         handle = sent.result()
         if handle is None or not handle.accepted:
-            return 'the navigator refused the goal'
+            return 'the navigator refused the goal', None
         result = handle.get_result_async()
         deadline = time.monotonic() + timeout_s
         while not result.done():
@@ -322,17 +348,57 @@ class Navigation:
                 end = time.monotonic() + 3.0
                 while not stop.done() and time.monotonic() < end:
                     time.sleep(0.05)
-                return 'it took too long' if timed_out else 'cancelled'
+                return ('it took too long' if timed_out else 'cancelled'), None
             time.sleep(0.1)
         res = result.result()
         status = res.status if res is not None else GoalStatus.STATUS_UNKNOWN
         if status == GoalStatus.STATUS_SUCCEEDED:
-            return 'arrived'
+            return 'arrived', res
         if status == GoalStatus.STATUS_CANCELED:
-            return 'navigation was cancelled'
-        msg = getattr(res.result, 'error_msg', '') if res is not None else ''
-        return ('the way was blocked, maybe a closed door, or I got stuck'
-                + (f' ({msg})' if msg else ''))
+            return 'navigation was cancelled', res
+        return 'failed', res
+
+    # --- small moves: no map, no planning ---------------------------------------------
+
+    def can_nudge(self):
+        """None, or why small moves can't run."""
+        if all(c.server_is_ready() for c in self._moves.values()):
+            return None
+        return "Navigation isn't running, and I need it to move even a little."
+
+    def nudge(self, kind, amount, cancelled):
+        """Move 'back' / 'forward' by metres, or 'turn' by radians (CCW+), in a
+        straight line from where he stands. Blocks the calling (task) thread.
+
+        alfie_nav's guard lets him drive only where the head has just looked,
+        so look that way first. Returns ('arrived' | 'cancelled' | why, how far
+        he got)."""
+        client = self._moves[kind]
+        moved = [0.0]
+        if kind == 'turn':
+            goal, speed = Spin.Goal(), TURN_RPS
+            goal.target_yaw = float(amount)
+
+            def feedback(msg):
+                moved[0] = abs(msg.feedback.angular_distance_traveled)
+        else:
+            goal = BackUp.Goal() if kind == 'back' else DriveOnHeading.Goal()
+            speed = BACK_MPS if kind == 'back' else FORWARD_MPS
+            goal.target.x, goal.speed = abs(float(amount)), speed
+
+            def feedback(msg):
+                moved[0] = abs(msg.feedback.distance_traveled)
+        allowed = 2.0 * abs(amount) / speed + NUDGE_SLACK_S
+        goal.time_allowance = Duration(seconds=allowed).to_msg()
+        self.node.get_logger().info(f'nav: {kind} {amount:+.2f}')
+        why, res = self._run_action(client, goal, cancelled, allowed + 2.0, feedback)
+        if why == 'failed':
+            code = getattr(res.result, 'error_code', 0) if res is not None else 0
+            self.node.get_logger().warn(
+                f'nav: {kind} failed, code {code} {getattr(res.result, "error_msg", "")}')
+            why = "something is in the way" if code in COLLISION else \
+                "something is close by, or I couldn't see the floor well enough"
+        return why, moved[0]
 
 
 class Eyes:

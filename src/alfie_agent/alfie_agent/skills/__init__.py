@@ -235,7 +235,7 @@ class SkillRegistry:
         floor = max(1, top - 2, 2 if top >= 2 else 1)
         return [self._skills[name] for n, _, name in hits[:limit] if -n >= floor]
 
-    def listing(self, query="", limit=20):
+    def listing(self, query="", limit=40):
         """For the ``skill_list`` tool: every skill, or those matching ``query``."""
         self.refresh()
         if (query or "").strip():

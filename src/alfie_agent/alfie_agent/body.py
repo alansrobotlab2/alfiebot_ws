@@ -46,6 +46,7 @@ never spins.
 import ast
 import json
 import math
+import os
 import threading
 import time
 import uuid
@@ -80,13 +81,23 @@ ACTIVATE_GRACE_S = 10.0
 ARM_CFG, GRIP_CFG, HEAD_CFG = (0.8, 3.0, 1000.0), (2.0, 8.0, 200.0), (1.0, 3.0, 500.0)
 GRIP_SQUEEZE = 0.15     # hold: grippers this much more closed than measured
 WATCH_S = 4 * 3600.0    # a "tell me when you see ..." lasts this long
+# Being handed something (reach_out, close_hand), right gripper: 0 open, ~0.78
+# closed on nothing. It closes in small steps and stops where it lags behind.
+GRIP_STEP, GRIP_STEP_S, GRIP_STALL, GRIP_SHUT, GRIP_EMPTY = 0.04, 0.1, 0.15, 0.78, 0.70
+REACH_TIMEOUT_S = 8.0
+TIMER_MAX_S = 60 * 86400.0
+LATE_S = 120.0          # a timer this overdue after a restart was missed
+MISSED_AFTER_S = 30.0   # say so once the rest of the stack (TTS) is up
+LEARNED_OFF = ("switched off (the GR00T client isn't running). Normal, not a fault: only "
+               "picking things up needs it; your head, gestures and driving don't")
 
 
 class Body:
     def __init__(self, node, *, announce, estopped, head_enabled=True,
-                 pose_timeout_s=10.0, speech_busy=None):
+                 pose_timeout_s=10.0, speech_busy=None, timers_path=None):
         """``announce(text)`` speaks outside a turn; ``estopped()`` -> bool|None;
-        ``speech_busy()`` -> True while something is queued or being spoken."""
+        ``speech_busy()`` -> True while something is queued or being spoken;
+        ``timers_path``: JSON file the timers are kept in across restarts."""
         self.node = node
         self._announce = announce
         self._estopped = estopped
@@ -98,6 +109,7 @@ class Body:
         self._watches = []                   # sighting watches (watch step)
         self._detect = None                  # nanoowl, for errands that look for things
         self._hold = None                    # {"stop": Event, "grip": [l, r]} while holding
+        self.notifier = None                 # (text) -> None: push to the user's phone
         self.skill_runner = None             # (name, args) -> result, set by tools/robot.py
         self.hold_pubs = [
             node.create_publisher(ArmCmd, 'cmd/left_arm/hold', QoSProfile(
@@ -166,6 +178,12 @@ class Body:
         # --- timers ---
         self._timers = {}             # label -> monotonic deadline
         self._timer_jobs = {}         # label -> {"skill", "args", "every_s", "retries"}
+        self._timer_says = {}         # label -> what to remind of, instead of "... is done"
+        self._timers_path = os.path.expanduser(timers_path) if timers_path else None
+        self._missed = []             # what went by while he was off, said once he can talk
+        self._missed_at = math.inf
+        self._timers_wait = 0.0       # the file was saved after "now": the clock isn't set yet
+        self._load_timers()
         node.create_timer(0.5, self._timer_tick)
 
     # --- state ------------------------------------------------------------------
@@ -218,6 +236,54 @@ class Body:
         self._start_plan(frames, end, "look")
         return {"ok": True, "yaw_deg": round(math.degrees(frames[0][1])),
                 "pitch_deg": round(math.degrees(frames[0][2])), "hold_s": round(end, 1)}
+
+    def knows_person(self, name):
+        """The enrolled person or pet called exactly ``name`` (any case), or None."""
+        if self.eyes is None:
+            return None
+        known = self.eyes.known(name)      # takes close spellings too; a thing
+        return known[0] if known is not None and \
+            errand.normalize(known[0]) == errand.normalize(name) else None
+
+    def look_at_person(self, name="", hold_s=None):
+        """Turn the head to someone: whoever made the request being handled (no
+        name, or theirs), else ``name`` if in view."""
+        caller = {}
+        if self._caller is not None:
+            try:
+                caller = self._caller() or {}
+            except Exception:   # noqa: BLE001 - only a hint
+                caller = {}
+        asker = not name or errand.normalize(name) == errand.normalize(caller.get("name"))
+        who = name or caller.get("name") or ""
+        bearing = self._bearing_in_view(who)
+        if bearing is None and asker:
+            bearing = caller.get("bearing")
+            if bearing is None and not who:
+                bearing = self._bearing_in_view(None)
+        if bearing is None:
+            return {"found": False, "result": "I can't tell where you are from here."
+                    if asker else f"I don't see {name} right now."}
+        res = self.look(math.degrees(bearing), -math.degrees(errand.LOOK_PITCH["person"]),
+                        relative=False, hold_s=hold_s)
+        return res if "error" in res else {**res, "found": True, "target": who or "you"}
+
+    def _bearing_in_view(self, name, max_age_s=1.5):
+        """Body-frame bearing (rad, CCW+) of ``name`` in view just now, or with
+        None of whoever is nearest the middle of the view; None if nobody."""
+        if self.eyes is None or name == "":
+            return None
+        best = None
+        for s in reversed(self.eyes.detections(self.eyes.now() - max_age_s)):
+            cx = (s.box[0] + s.box[2]) / 2.0
+            deg, _ = hm.image_offset_to_angles(cx, 0.5, 104.0)
+            bearing = math.radians(deg) + hm.YAW_SIGN * s.head_yaw
+            if name is not None:
+                if s.name and errand.normalize(s.name) == errand.normalize(name):
+                    return bearing
+            elif s.kind != "pet" and (best is None or abs(cx - 0.5) < best[0]):
+                best = (abs(cx - 0.5), bearing)
+        return best[1] if best else None
 
     def gesture(self, name):
         why = self._head_ready()
@@ -447,7 +513,12 @@ class Body:
             out["wifi"] = (f"{jet.wifi_ssid} {jet.wifi_signal_percent}%"
                            if jet.wifi_connected else "disconnected")
         out["head"] = "reporting" if self.head_pose() is not None else "not reporting"
-        out["task"] = self.task_status().get("state", "unknown")
+        with self._lock:
+            task = self._task
+            learned = self._fresh(self._groot)
+        out["doing"] = task["description"] if task is not None else "nothing right now"
+        # Not a fault: he said "I can't move, the GR00T client isn't running".
+        out["learned_pick_up_tasks"] = "ready" if learned else LEARNED_OFF
         return out
 
     # --- GR00T task -------------------------------------------------------------
@@ -560,7 +631,8 @@ class Body:
             groot = self._groot[1] if self._fresh(self._groot) else None
             task, last = self._task, self._last
         if groot is None:
-            out = {"state": "policy client not running"}
+            out = {"state": "idle" if task is None else "busy",
+                   "learned_pick_up_tasks": LEARNED_OFF}
         else:
             out = {"state": groot.get("state", "unknown").lower(),
                    "active": bool(groot.get("active"))}
@@ -607,7 +679,7 @@ class Body:
             snap["policy"] = {"task": outside}
         if plan is not None and plan[3] not in ("errand",):
             snap["head"] = plan[3]
-        if hold is not None:
+        if hold is not None and not hold.get("empty"):
             snap["holding"] = True
         if watches:
             snap["watches"] = [{"who": w["who"], "place": w["place"],
@@ -928,6 +1000,8 @@ class Body:
         if running is not None:
             return {"error": f"already doing a task: {running['description']}"}
         kinds = [next(iter(st)) for st in plan["steps"]]
+        if "take" in kinds and self.holding():
+            return {"error": "I'm already holding something; say 'let go' first"}
         if "task" in kinds:
             with self._lock:
                 groot = self._groot[1] if self._fresh(self._groot) else None
@@ -982,7 +1056,9 @@ class Body:
             msg, origin = "Something went wrong, so I stopped.", None
         finally:
             act.release_head()
-        if origin is not None and task["plan"]["name"] != "go_back":
+        # "Come back" after a small move still means back from the last errand.
+        if origin is not None and task["plan"]["name"] != "go_back" and \
+                any(next(iter(s)) != "nudge" for s in task["plan"]["steps"]):
             self._last_origin = origin
         with self._lock:
             self._reply_wait = None
@@ -1146,7 +1222,8 @@ class Body:
                     if self._hold is hold:
                         self._hold = None
                 self.node.get_logger().warn('e-stop: the hold is over')
-                self._event("dropped what you were holding, because the e-stop engaged")
+                if not hold.get("empty"):
+                    self._event("dropped what you were holding, because the e-stop engaged")
                 return
             j, g = hold["joints"], hold["grip"]
             arms = []
@@ -1175,6 +1252,100 @@ class Body:
         self.node.get_logger().warn('released the hold')
         self._event("let go of what you were holding" + (f", because {why}" if why else ""))
         return "ok"
+
+    # --- being handed something (errand step ``take``) ------------------------------------
+
+    def reach_out(self, cancelled):
+        """Right hand out in the carry pose, gripper open, on the mux's ``hold``
+        source. 'ok', None if cancelled, or why not. put_away() ends it."""
+        with self._lock:
+            low = self._low_state[1] if self._fresh(self._low_state) else None
+        if low is None:
+            return "the arms aren't reporting their position"
+        if not low.back_state.is_calibrated:
+            return "my back isn't calibrated"
+        try:
+            pose = task_registry.load(task_registry.default_path()).pose("carry")
+        except (OSError, ValueError, KeyError) as e:
+            return f"I don't know the pose for it ({e})"
+        joints = [float(s.current_location) for s in low.servo_state[:12]]
+        if joints[2] > 1.0 or joints[8] > 1.0:        # hanging: fold first, as _pose_reset
+            res = self.play_gesture("rest:folded", origin="hold out a hand")
+            if "error" in res:
+                return f"I couldn't fold my arms first: {res['error']}"
+            end = time.monotonic() + float(res.get("seconds") or 0.0) + 0.3
+            while time.monotonic() < end:
+                if cancelled():
+                    return None
+                time.sleep(0.05)
+            with self._lock:
+                low = self._low_state[1]
+            joints = [float(s.current_location) for s in low.servo_state[:12]]
+        want = [float(v) for v in pose["right_arm"][:5]]
+        hold = {"stop": threading.Event(), "joints": joints[:6] + want + [0.0],
+                "grip": [joints[5], 0.0], "back": float(pose["back"]), "empty": True}
+        with self._lock:
+            if self._hold is not None:
+                return "I'm already holding something"
+            self._hold = hold
+        threading.Thread(target=self._hold_loop, args=(hold,), daemon=True).start()
+        end = time.monotonic() + REACH_TIMEOUT_S
+        while time.monotonic() < end:
+            if cancelled():
+                return None
+            with self._lock:
+                low, mine = self._low_state[1], self._hold is hold
+            if not mine:
+                return "my arm was stopped"
+            if all(abs(float(low.servo_state[6 + i].current_location) - want[i]) < 0.1
+                   for i in range(5)) and low.servo_state[11].current_location < 0.15:
+                return "ok"
+            time.sleep(0.05)
+        return "my arm didn't get there"
+
+    def close_hand(self, cancelled):
+        """Close the right gripper in small steps until something stops it, then
+        hold that. 'ok', 'empty' (closed on nothing), None if cancelled, or why."""
+        with self._lock:
+            hold = self._hold
+        target, lagging, at = 0.0, 0, 0.0
+        while hold is not None and target < GRIP_SHUT and lagging < 3:
+            if cancelled():
+                return None
+            target = min(GRIP_SHUT, target + GRIP_STEP)
+            hold["grip"] = [hold["grip"][0], target]
+            time.sleep(GRIP_STEP_S)
+            at = self._right_grip()
+            lagging = lagging + 1 if target - at > GRIP_STALL else 0
+        time.sleep(0.3)
+        with self._lock:
+            if hold is None or self._hold is not hold:
+                return "my arm was stopped"
+        at = self._right_grip()
+        if at > GRIP_EMPTY:
+            return "empty"
+        hold["grip"] = [hold["grip"][0], at + GRIP_SQUEEZE]
+        hold["empty"] = False
+        self.node.get_logger().warn(f"took something: gripper {at:.2f}")
+        return "ok"
+
+    def _right_grip(self):
+        with self._lock:
+            return float(self._low_state[1].servo_state[11].current_location)
+
+    def put_away(self):
+        """End reach_out with nothing in hand: open the gripper and let go of the
+        arm (the gesture node takes it to its rest posture)."""
+        with self._lock:
+            hold = self._hold
+        if hold is None:
+            return
+        hold["grip"] = [hold["grip"][0], 0.0]
+        time.sleep(1.0)
+        hold["stop"].set()
+        with self._lock:
+            if self._hold is hold:
+                self._hold = None
 
     def _add_watch(self, ctx):
         who, place = ctx["who"], ctx.get("place") or ""
@@ -1254,36 +1425,43 @@ class Body:
 
     # --- timers -----------------------------------------------------------------
 
-    def timer_set(self, seconds, label, skill=None, args=None, every_s=None):
-        """A countdown that announces, or with ``skill`` runs that skill (args)
-        when it fires; ``every_s`` repeats it."""
-        label = " ".join((label or "").split()) or (
+    def timer_set(self, seconds, label, skill=None, args=None, every_s=None, remind=None):
+        """A countdown that announces (``remind``: what to remind of), or with
+        ``skill`` runs that skill (args) when it fires; ``every_s`` repeats it."""
+        remind = " ".join(str(remind or "").split()).rstrip(".")
+        label = " ".join((label or "").split()) or remind or (
             str(skill).replace("_", " ") if skill else "timer")
         seconds = float(seconds)
-        if seconds <= 0 or seconds > 24 * 3600:
-            return {"error": "timers can run from 1 second to 24 hours"}
+        if seconds <= 0 or seconds > TIMER_MAX_S:
+            return {"error": "timers can run from 1 second to 60 days"}
         if every_s is not None and float(every_s) < 60:
             return {"error": "repeats can be every minute at most"}
         with self._lock:
             if label in self._timers:
                 label = f"{label} {len(self._timers) + 1}"
             self._timers[label] = time.monotonic() + seconds
-            if skill:
+            if skill or every_s:
                 self._timer_jobs[label] = {"skill": skill, "args": dict(args or {}),
                                            "every_s": float(every_s) if every_s else None,
                                            "retries": 0}
+            if remind:
+                self._timer_says[label] = remind
+        self._save_timers()
         out = {"ok": True, "label": label, "seconds": round(seconds)}
+        if seconds > 3600:
+            out["at"] = _clock(time.time() + seconds)
         if skill:
             out["runs"] = skill
-            if every_s:
-                out["every_min"] = round(float(every_s) / 60)
+        if every_s:
+            out["every_min"] = round(float(every_s) / 60)
         return out
 
     def timer_list(self):
         now = time.monotonic()
         with self._lock:
             items = sorted(self._timers.items(), key=lambda kv: kv[1])
-        return {"timers": [{"label": k, "remaining_s": round(v - now)} for k, v in items]}
+        return {"timers": [{"label": k, "remaining_s": round(v - now),
+                            "at": _clock(time.time() + v - now)} for k, v in items]}
 
     def timer_cancel(self, label=None):
         with self._lock:
@@ -1300,23 +1478,102 @@ class Body:
                 return {"error": "more than one timer; say which"}
             del self._timers[key]
             self._timer_jobs.pop(key, None)
+            self._timer_says.pop(key, None)
+        self._save_timers()
         return {"ok": True, "cancelled": key}
 
     def _timer_tick(self):
         now = time.monotonic()
+        if self._timers_wait and time.time() >= self._timers_wait:
+            self._timers_wait = 0.0
+            self._load_timers()
+            self._save_timers()
+        if now >= self._missed_at:
+            self._missed_at = math.inf
+            for text in self._missed:
+                self._announce(text)
+            self._missed = []
         with self._lock:
             due = [k for k, v in self._timers.items() if v <= now]
+            jobs, says = {}, {}
             for k in due:
-                del self._timers[k]
-            jobs = {k: self._timer_jobs.pop(k) for k in due if k in self._timer_jobs}
+                job = self._timer_jobs.get(k)
+                says[k] = self._timer_says.get(k)
+                if job is not None and job["skill"]:
+                    jobs[k] = self._timer_jobs.pop(k)
+                    del self._timers[k]
+                elif job is not None:                  # a reminder that repeats
+                    self._timers[k] = now + job["every_s"]
+                else:
+                    del self._timers[k]
+                    self._timer_says.pop(k, None)
         for label in due:
             if label in jobs:
                 threading.Thread(target=self._run_job, args=(label, jobs[label]),
                                  daemon=True).start()
                 continue
             self._event(_went_off(label))
-            self._announce(f"Your {label} is done." if "timer" in label
-                           else f"Your {label} timer is done.")
+            self._announce(_timer_line(label, says[label]))
+        if due:
+            self._save_timers()
+
+    # Deadlines are monotonic while he runs (the clock may be set at any time) and
+    # wall-clock in the file, which is what survives a restart.
+
+    def _save_timers(self):
+        if self._timers_path is None or self._timers_wait:   # the old ones aren't in yet
+            return
+        offset = time.time() - time.monotonic()
+        with self._lock:
+            data = {"saved": time.time(), "timers": [
+                {"label": k, "at": v + offset, "remind": self._timer_says.get(k),
+                 **{f: (self._timer_jobs.get(k) or {}).get(f)
+                    for f in ("skill", "args", "every_s")}}
+                for k, v in self._timers.items()]}
+            try:
+                os.makedirs(os.path.dirname(self._timers_path) or ".", exist_ok=True)
+                tmp = f"{self._timers_path}.tmp"
+                with open(tmp, "w") as f:
+                    json.dump(data, f, indent=1)
+                os.replace(tmp, self._timers_path)
+            except OSError as e:
+                self.node.get_logger().warn(f"timers not saved: {e}")
+
+    def _load_timers(self):
+        """Take up the timers of the last run. One that came due meanwhile is
+        said to have been missed; a skill is not run late (he would drive off
+        at some odd hour), and a repeating one goes on from its next time."""
+        if self._timers_path is None or not os.path.exists(self._timers_path):
+            return
+        try:
+            with open(self._timers_path) as f:
+                data = json.load(f)
+            saved, items = float(data["saved"]), list(data["timers"])
+            wall, mono = time.time(), time.monotonic()
+            if wall < saved - 60.0:            # booted before the clock was set
+                self._timers_wait = saved
+                return
+            for it in items:
+                label, at, every = str(it["label"]), float(it["at"]), it.get("every_s")
+                if wall - at > LATE_S:
+                    self._missed.append(_missed_line(label, at, it))
+                    if not every:
+                        continue
+                    at += math.ceil((wall - at) / float(every)) * float(every)
+                with self._lock:
+                    self._timers.setdefault(label, mono + at - wall)
+                    if it.get("skill") or every:
+                        self._timer_jobs.setdefault(label, {
+                            "skill": it.get("skill"), "args": dict(it.get("args") or {}),
+                            "every_s": float(every) if every else None, "retries": 0})
+                    if it.get("remind"):
+                        self._timer_says.setdefault(label, str(it["remind"]))
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            self.node.get_logger().warn(f"timers not restored: {e!r}")
+            return
+        if self._missed:
+            self._missed_at = time.monotonic() + MISSED_AFTER_S
+        self._save_timers()
 
     def _run_job(self, label, job):
         """A timer that runs a skill: retried every minute (up to 10 times)
@@ -1331,10 +1588,13 @@ class Body:
                 job["retries"] += 1
                 self._timers[label] = time.monotonic() + 60.0
                 self._timer_jobs[label] = job
-                return
-            if job["every_s"]:
+            elif job["every_s"]:
                 self._timers[label] = time.monotonic() + job["every_s"]
                 self._timer_jobs[label] = dict(job, retries=0)
+            retry = self._timer_jobs.get(label) is job
+        self._save_timers()
+        if retry:
+            return
         if "error" in res:
             self._event(f"the {label} timer couldn't start {job['skill']}: {res['error']}")
             self._announce(f"I couldn't do the {label}: {res['error']}")
@@ -1345,6 +1605,30 @@ class Body:
 def _went_off(label):
     """'the tea timer went off', 'the dinner timer went off'."""
     return f"the {label} went off" if "timer" in label else f"the {label} timer went off"
+
+
+def _timer_line(label, remind=None):
+    if remind:
+        return f"Reminder: {remind}."
+    return f"Your {label} is done." if "timer" in label else f"Your {label} timer is done."
+
+
+def _clock(wall):
+    """'6:30 PM', or 'Friday 6:30 PM' when it isn't today."""
+    t = time.localtime(wall)
+    text = time.strftime("%I:%M %p", t).lstrip("0")
+    days = (wall - time.time()) / 86400.0
+    if t[:3] == time.localtime()[:3]:
+        return text
+    return time.strftime("%A " if abs(days) < 6 else "%A %B %d, ", t) + text
+
+
+def _missed_line(label, at, item):
+    if item.get("skill"):
+        return (f"I was off at {_clock(at)}, so I didn't do the {label}.")
+    what = f"to remind you: {item['remind']}" if item.get("remind") else \
+        f"when your {label if 'timer' in label else label + ' timer'} finished"
+    return f"I was off at {_clock(at)} {what}."
 
 
 class _ErrandAct:
@@ -1406,6 +1690,19 @@ class _ErrandAct:
 
     def release(self):
         return self.body.release_hold()
+
+    def reach(self):
+        return self.body.reach_out(self.cancelled)
+
+    def grab(self):
+        return self.body.close_hand(self.cancelled)
+
+    def put_away(self):
+        self.body.put_away()
+
+    def notify(self, text):
+        if self.body.notifier is not None:
+            self.body.notifier(text)
 
     def watch(self, who, kind, place):
         self.body._add_watch({"who": who, "place": place})

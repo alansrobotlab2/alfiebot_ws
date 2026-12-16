@@ -30,6 +30,8 @@ from alfie_agent.errand import normalize
 
 ANNOUNCE_NOW = ('smoke_alarm', 'alarm_beeping', 'glass_break', 'scream')
 ANNOUNCE_WHEN_FREE = ('doorbell', 'knock', 'baby_cry', 'phone_ring')
+DOOR = ('doorbell', 'knock')
+DOOR_GO_SCORE = 0.5          # surer than this to set off unasked: fireworks scored 0.4
 SAY = {
     'doorbell': "Someone's at the door, I heard the doorbell",
     'knock': 'I heard knocking',
@@ -104,16 +106,20 @@ class Senses:
     ``where()`` -> (pose, {place: spots}, current place) or None;
     ``come(caller)`` starts the come_here errand -> result dict;
     ``ask(question, seconds)`` -> answer text, '' (none) or None (busy);
-    ``notify(text)`` pushes a message (or only logs)."""
+    ``notify(text)`` pushes a message (or only logs); ``door()`` -> 'offer',
+    'go' or None: what to do about someone at the door; ``check_door(heard)``
+    starts the check_door errand -> result dict."""
 
     def __init__(self, *, announce, idle, look, where, come, ask, notify, log,
-                 wave_action='come', ack=None, clock=time.monotonic, gesture=None):
+                 wave_action='come', ack=None, clock=time.monotonic, gesture=None,
+                 door=None, check_door=None):
         self.announce, self.idle, self.look, self.where = announce, idle, look, where
         self.come, self.ask, self.notify, self.log = come, ask, notify, log
         self.wave_action, self.ack, self.clock = wave_action, ack, clock
+        self.door, self.check_door = door, check_door
         self.gesture = gesture             # (name) -> None, fire and forget
         self.events = deque(maxlen=50)       # (wall time, label, words, score)
-        self.pending = []                    # (monotonic, text) to say when free
+        self.pending = []                    # (monotonic, text, note) to say when free
         self._waves = {}                     # track -> last handled
         self._last_wave = -math.inf          # any track
         self._lying = {}                     # track -> first seen lying (monotonic)
@@ -140,8 +146,27 @@ class Senses:
             self.announce(text + '!', urgent=True)
             self.notify(text)
         elif label in ANNOUNCE_WHEN_FREE:
+            note = None
+            text += '.'
+            if label in DOOR and self.door is not None:
+                text, note = self._at_the_door(label, score, text)
+                if text is None:           # already said, and on his way
+                    return
             with self._lock:
-                self.pending.append((self.clock(), text + '.'))
+                self.pending.append((self.clock(), text, note))
+
+    def _at_the_door(self, label, score, text):
+        """(what to say, what a yes would mean) about a knock or the doorbell."""
+        do = self.door()
+        if do == 'go' and score >= DOOR_GO_SCORE and self.idle() \
+                and 'error' not in self.check_door(label):
+            self.announce(text + " I'll go and look.")
+            return None, None
+        if do is None:
+            return text, None
+        return text + ' Shall I go and look?', (
+            f'You said this unprompted a moment ago: "{text} Shall I go and look?". '
+            'If they say yes, run the check_door skill; if no, leave it.')
 
     def heard(self, minutes=30):
         """For the ``heard`` tool: recent sounds, newest first."""
@@ -222,8 +247,8 @@ class Senses:
         """Say queued when-free announcements (from the agent's tick)."""
         with self._lock:
             now = self.clock()
-            self.pending = [(t, s) for t, s in self.pending if now - t < WHEN_FREE_STALE_S]
+            self.pending = [p for p in self.pending if now - p[0] < WHEN_FREE_STALE_S]
             if not self.pending or not self.idle():
                 return
-            _, text = self.pending.pop(0)
-        self.announce(text, listen=True)
+            _, text, note = self.pending.pop(0)
+        self.announce(text, listen=True, **({'note': note} if note else {}))

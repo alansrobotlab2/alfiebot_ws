@@ -14,6 +14,13 @@ class FakeBody:
         self.calls.append(("look", bearing, elev, relative, hold_s))
         return {"ok": True}
 
+    def knows_person(self, name):
+        return {"alan": "Alan"}.get(name)
+
+    def look_at_person(self, name="", hold_s=None):
+        self.calls.append(("look_at_person", name, hold_s))
+        return {"ok": True}
+
     def gesture(self, name):
         self.calls.append(("gesture", name))
         return {"ok": True}
@@ -80,7 +87,7 @@ def test_turn_head_object_uses_detection_geometry(body):
 
 
 def test_gesture_validation(body):
-    assert "gestures are" in robot.call_tool("gesture", {"name": "dance"})["error"]
+    assert "gestures are" in robot.call_tool("gesture", {"name": "backflip"})["error"]
     robot.call_tool("gesture", {"name": "Look Around"})
     assert body.calls[-1] == ("gesture", "look_around")
 
@@ -448,7 +455,7 @@ def test_timer_run_skill_carries_its_origin(skill_tools):
 
 def test_skill_list_tool(skill_tools):
     listed = robot.call_tool("skill_list", {})
-    assert listed["total"] == 21 and len(listed["skills"]) == 20
+    assert listed["total"] == 24 and len(listed["skills"]) == 24
     found = robot.call_tool("skill_list", {"query": "tidy up"})["skills"]
     assert len(found) == 1 and found[0].startswith("clean_room(rounds?:int)")
     robot.configure()
@@ -641,3 +648,209 @@ def test_estop_ends_the_hold():
     stop[0] = False                     # the reset
     time.sleep(0.2)
     assert len(sent) == n
+
+
+# --- looking at whoever is talking -------------------------------------------------
+
+def test_turn_head_to_the_speaker_or_a_person(body):
+    robot.call_tool("turn_head", {"target": "me"})
+    assert body.calls[-1] == ("look_at_person", "", None)
+    robot.call_tool("turn_head", {"target": "Alan", "seconds": 5})
+    assert body.calls[-1] == ("look_at_person", "Alan", 5.0)
+
+
+class FakeEyes:
+    def __init__(self, seen=()):
+        self.seen = list(seen)
+
+    def now(self):
+        return 100.0
+
+    def detections(self, since):
+        return [s for s in self.seen if s.stamp >= since]
+
+    def known(self, name):
+        return ("Alan", "person") if name.lower() in ("alan", "allan") else None
+
+
+def _face(name, cx, head_yaw, stamp=99.5):
+    from alfie_agent.errand import Sighting
+    return Sighting(name=name, kind="person", box=(cx - 0.02, 0.4, cx + 0.02, 0.5),
+                    stamp=stamp, head_yaw=head_yaw)
+
+
+def _looked(b):
+    """Servo yaw of the running head plan."""
+    return b._plan[1][0][1]
+
+
+def test_body_looks_at_the_asker():
+    b, node, _ = _make()
+    node.subs["low/headstate"](_head_state(-0.5))
+    b.attach_navigation(None, FakeEyes(), caller=lambda: {"name": "", "bearing": 1.0})
+    assert b.look_at_person()["found"]
+    assert _looked(b) == pytest.approx(-1.0)          # absolute: not from -0.5
+    # Their face in view beats the voice's direction.
+    b.attach_navigation(None, FakeEyes([_face("Alan", 0.5, -0.8)]),
+                        caller=lambda: {"name": "Alan", "bearing": 1.4})
+    b.look_at_person()
+    assert _looked(b) == pytest.approx(-0.8)
+    # Someone else by name: only if in view.
+    assert b.look_at_person("Sam") == {"found": False, "result": "I don't see Sam right now."}
+    assert b.knows_person("alan") == "Alan" and b.knows_person("allan") is None
+    b.attach_navigation(None, FakeEyes(), caller=lambda: {"name": "", "bearing": None})
+    assert b.look_at_person()["found"] is False
+
+
+def test_status_without_the_groot_client_is_not_a_fault():
+    b, node, _ = _make()
+    st = b.status()
+    assert st["doing"] == "nothing right now" and "Normal" in st["learned_pick_up_tasks"]
+    assert b.task_status()["state"] == "idle"
+    _idle(node)
+    assert b.status()["learned_pick_up_tasks"] == "ready"
+
+
+# --- timers that outlive a restart ---------------------------------------------------
+
+def _tick(node):
+    node.timers[2]()
+
+
+def test_timers_survive_a_restart(tmp_path):
+    path = str(tmp_path / "timers.json")
+    b, node, _ = _make(timers_path=path)
+    b.timer_set(3 * 86400, "", remind="take the bins out")
+    b.timer_set(600, "dinner", skill="tell_everyone", args={"message": "dinner"})
+    b.timer_set(100, "tea timer")
+    b.timer_cancel("tea")
+    b, node, said = _make(timers_path=path)
+    got = {t["label"]: t["remaining_s"] for t in b.timer_list()["timers"]}
+    assert got == {"take the bins out": pytest.approx(3 * 86400, abs=3),
+                   "dinner": pytest.approx(600, abs=3)}
+    assert b._timer_jobs["dinner"]["args"] == {"message": "dinner"}
+    b._timers["take the bins out"] = 0.0
+    _tick(node)
+    assert said == ["Reminder: take the bins out."]
+
+
+def test_timers_missed_while_off_are_said_and_skills_not_run_late(tmp_path, monkeypatch):
+    import json
+    from alfie_agent import body as body_mod
+    path = tmp_path / "timers.json"
+    now = time.time()
+    path.write_text(json.dumps({"saved": now - 9000, "timers": [
+        {"label": "bins", "at": now - 3600, "remind": "take the bins out"},
+        {"label": "dinner", "at": now - 3600, "skill": "tell_everyone", "args": {}},
+        {"label": "dog check", "at": now - 5400, "skill": "look_for", "args": {},
+         "every_s": 3600.0}]}))
+    monkeypatch.setattr(body_mod, "MISSED_AFTER_S", 0.0)
+    b, node, said = _make(timers_path=str(path))
+    ran = []
+    b.skill_runner = lambda *a: ran.append(a) or {"ok": True}
+    _tick(node)
+    time.sleep(0.05)
+    assert ran == [] and len(said) == 3
+    assert "remind you: take the bins out" in said[0] and "didn't do the dinner" in said[1]
+    left = b.timer_list()["timers"]
+    assert [t["label"] for t in left] == ["dog check"]
+    assert left[0]["remaining_s"] == pytest.approx(1800, abs=3)
+
+
+def test_timers_wait_for_a_clock_that_is_not_set(tmp_path, monkeypatch):
+    import json
+    from alfie_agent import body as body_mod
+    path = tmp_path / "timers.json"
+    now = time.time()
+    path.write_text(json.dumps({"saved": now, "timers": [
+        {"label": "bins", "at": now + 600, "remind": "bins"}]}))
+    real = time.time
+    monkeypatch.setattr(body_mod.time, "time", lambda: real() - 1e6)
+    b, node, _ = _make(timers_path=str(path))
+    b.timer_set(60, "tea")
+    assert len(json.loads(path.read_text())["timers"]) == 1        # not overwritten
+    monkeypatch.setattr(body_mod.time, "time", real)
+    _tick(node)
+    assert {t["label"] for t in b.timer_list()["timers"]} == {"tea", "bins"}
+    assert len(json.loads(path.read_text())["timers"]) == 2
+
+
+def test_clock_times_on_another_day():
+    import datetime as dt
+    now = dt.datetime.now()
+    s = robot._seconds_until
+    at = now + dt.timedelta(seconds=s("18:00", "tomorrow"))
+    assert at.date() == now.date() + dt.timedelta(days=1) and at.hour in (17, 18)
+    for i, day in enumerate(robot._DAYS):
+        at = now + dt.timedelta(seconds=s("9am", "on " + day) + 1)
+        assert at.weekday() == i and at > now
+    far = (now + dt.timedelta(days=20)).date()
+    assert 18 * 86400 < s("noon", far.isoformat()) < 22 * 86400
+    assert s("9am", "someday") is None and s("9am", "2020-01-01") is None
+
+
+# --- being handed something ------------------------------------------------------------
+
+def _low(right, calibrated=True):
+    from alfie_msgs.msg import RobotLowState
+    m = RobotLowState()
+    for i, v in enumerate(right):
+        m.servo_state[6 + i].current_location = float(v)
+    m.back_state.is_calibrated = calibrated
+    return m
+
+
+def test_reach_out_and_close_on_something():
+    b, node, _ = _make()
+    no = lambda: False                                             # noqa: E731
+    low = node.subs["robotlowstate"]
+    low(_low([0.0, 0.12, -1.48, -0.14, 0.0, 0.0], calibrated=False))
+    assert "calibrated" in b.reach_out(no)
+    thing = [0.4]                                  # what stops the gripper, rad
+
+    def arm(msg):                                  # the arm goes where it is told
+        j = [s.target_location for s in msg.joint_cmd]
+        low(_low(j[:5] + [min(j[5], thing[0])]))
+    node.pubs["cmd/right_arm/hold"].publish = arm
+    low(_low([0.0, 0.12, -1.48, -0.14, 0.0, 0.0]))
+    assert b.reach_out(no) == "ok"
+    assert not b.activity().get("holding")         # nothing in it yet
+    assert b.close_hand(no) == "ok"
+    assert b._hold["grip"][1] == pytest.approx(0.55, abs=0.02) and b.activity()["holding"]
+    assert "already holding" in b.run_errand(_plan("hold_this"))["error"] if b.nav else True
+    b.put_away()
+    thing[0] = 2.0                                 # nothing there: closes all the way
+    assert b.reach_out(no) == "ok" and b.close_hand(no) == "empty"
+    b.put_away()
+    assert not b.holding()
+    assert b.reach_out(no) == "ok" and b.close_hand(lambda: True) is None
+    b.put_away()
+
+
+def test_notify_request():
+    from alfie_agent.agent_node import notify_request
+    body, headers, method = notify_request("hi", "json")
+    assert b'"message": "hi"' in body and method == "POST"
+    assert notify_request("hi", "ntfy")[0] == b"hi"
+    body, headers, method = notify_request("caf\u00e9\nx", "ntfy", b"jpg")
+    assert (body, method, headers["Message"]) == (b"jpg", "PUT", "caf? x")
+
+
+def test_look_merges_and_uses_the_broad_list():
+    from alfie_agent.tools import see
+    asked = []
+
+    def detect(prompt, threshold=None):
+        asked.append((prompt, threshold))
+        box = {"x0": 0.4, "x1": 0.6, "y0": 0.4, "y1": 0.5}
+        return {"prompt": prompt, "detections": [
+            {"label": "a box", "score": 0.4, **box}, {"label": "a box", "score": 0.3, **box}]}
+    see.configure(detect)
+    try:
+        got = see.call_tool("look", {})
+        assert asked[-1] == (see.GENERAL_PROMPT, see.GENERAL_SCORE)
+        assert got["summary"].startswith("2 x a box (ahead")
+        see.call_tool("look", {"look_for": "keys"})
+        assert asked[-1] == ("keys", None)
+    finally:
+        see.configure()

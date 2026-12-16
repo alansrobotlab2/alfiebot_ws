@@ -1,0 +1,19 @@
+# Needs a place called "front door" on the map, facing the door. Also what he
+# offers (door_action) when he hears a knock or the doorbell.
+name: check_door
+title: check the {place}
+kind: errand
+description: >-
+  Go to the front door and say who or what is there: a person, a dog, a
+  package. For "see who's at the door", "was that the door?", "is there a
+  package outside?", or a yes after you offered to go and look.
+triggers: [door, knock, knocking, doorbell, package, delivery, who, there, outside]
+params:
+  place: {type: string, default: "front door", description: which door}
+steps:
+  - go: "{place}"
+  - spot: "a person, a package, a box, a dog"
+  - notify: "At the {place}: {report}"
+say:
+  done: "I'm at the {place}. {report}"
+  failed: "I couldn't check the {place}: {why}."

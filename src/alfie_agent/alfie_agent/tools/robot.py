@@ -55,6 +55,12 @@ def _hfov(source_topic):
     return _HFOV["center"] if "center" in (source_topic or "") else _HFOV["wide"]
 
 
+# What people call themselves when they mean "turn to whoever is talking".
+_ASKER = frozenset({"me", "at me", "here", "over here", "this way", "us", "my face",
+                    "my eyes", "the speaker", "speaker", "whoever is talking",
+                    "the person talking", "the person speaking", "user", "the user"})
+
+
 # --- handlers -------------------------------------------------------------------
 
 def _robot_status(params):
@@ -74,6 +80,10 @@ def _turn_head(params):
         absolute = target in ("forward", "ahead", "center", "straight")
         res = _body.look(bearing, elev, relative=not absolute, hold_s=hold)
         return {**res, "target": target} if "error" not in res else res
+    if target in _ASKER:
+        return _body.look_at_person(hold_s=hold)
+    if (who := _body.knows_person(target)):
+        return _body.look_at_person(who, hold_s=hold)
     # Anything else is an object to find with the detector, then turn toward.
     if _detect is None:
         return _err("vision isn't available right now.")
@@ -127,9 +137,12 @@ def _timer(params):
     if action == "set":
         secs = float(params.get("minutes") or 0) * 60 + float(params.get("seconds") or 0)
         if params.get("at"):
-            secs = _seconds_until(str(params["at"]))
+            secs = _seconds_until(str(params["at"]), params.get("day"))
             if secs is None:
-                return _err("at must be a clock time like 18:00 or 6:30 pm")
+                return _err("at must be a clock time like 18:00 or 6:30 pm, and day a "
+                            "coming day: tomorrow, friday or 2026-12-24")
+        elif params.get("day"):
+            return _err("say what time that day, in at")
         skill = params.get("skill")
         if skill and (_skills is None or _skills.get(str(skill)) is None):
             return _err(f"no skill named {skill!r}")
@@ -138,7 +151,8 @@ def _timer(params):
             secs = float(every) * 60
         args = params.get("args") if isinstance(params.get("args"), dict) else {}
         return _body.timer_set(secs, params.get("label"), skill=skill or None, args=args,
-                               every_s=float(every) * 60 if every else None)
+                               every_s=float(every) * 60 if every else None,
+                               **({"remind": params["remind"]} if params.get("remind") else {}))
     if action == "list":
         return _body.timer_list()
     if action == "cancel":
@@ -146,11 +160,17 @@ def _timer(params):
     return _err("action must be set, list or cancel")
 
 
-def _seconds_until(text):
-    """Seconds from now until a clock time today (or tomorrow if passed):
-    '18:00', '6:30 pm', '6pm'. None if it can't be read."""
+_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+def _seconds_until(text, day=None):
+    """Seconds from now until a clock time: '18:00', '6:30 pm', '6pm', 'noon'.
+    With no ``day`` the next time the clock shows it; else today, tomorrow, a
+    weekday (the coming one) or a date (2026-12-24). None if it can't be read
+    or has gone by."""
     import datetime as dt
     import re
+    text = {"noon": "12:00", "midnight": "00:00"}.get(text.strip().lower(), text)
     m = re.fullmatch(r"\s*(\d{1,2})(?::(\d{2}))?\s*([ap]\.?m\.?)?\s*", text.lower())
     if not m:
         return None
@@ -163,9 +183,23 @@ def _seconds_until(text):
         return None
     now = dt.datetime.now()
     at = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if at <= now:
+    day = " ".join(str(day or "").lower().split())
+    day = day.removeprefix("on ").removeprefix("next ").removeprefix("this ")
+    if not day:
+        if at <= now:
+            at += dt.timedelta(days=1)
+    elif day == "tomorrow":
         at += dt.timedelta(days=1)
-    return (at - now).total_seconds()
+    elif day in _DAYS:
+        at += dt.timedelta(days=(_DAYS.index(day) - now.weekday()) % 7)
+        if at <= now:
+            at += dt.timedelta(days=7)
+    elif day != "today":
+        try:
+            at = dt.datetime.combine(dt.date.fromisoformat(day), at.time())
+        except ValueError:
+            return None
+    return (at - now).total_seconds() if at > now else None
 
 
 def _task(params):
@@ -216,7 +250,7 @@ def _noticed_tool(params):
     if not _noticed:
         return _err("my senses aren't connected (alfie_senses isn't running).")
     action = str(params.get("action") or "heard").lower().replace(" ", "_")
-    if action == "heard":
+    if action in ("heard", "sound", "sounds", "hear"):     # the model says these too
         return _noticed["heard"](float(params.get("minutes") or 30))
     if action == "where_is":
         what = str(params.get("what") or "").strip()
@@ -247,7 +281,8 @@ _TOOLS = [
         "name": "turn_head",
         "description": "Physically turn your head: 'look left/up/at me', 'face "
                        "the door', 'look at the red cup'. Target is a direction "
-                       "(left, right, up, down, forward, behind) or an object.",
+                       "(left, right, up, down, forward, behind), 'me' for "
+                       "whoever is talking to you, a person's name, or an object.",
         "parameters": {
             "type": "object",
             "properties": {"target": {"type": "string"},
@@ -266,9 +301,11 @@ _TOOLS = [
     },  # list_tools adds the body gestures from the gesture library
     {
         "name": "timer",
-        "description": "Timers: action set (minutes/seconds, or at a clock "
-                       "time like '18:00'; label), list, or cancel (label). You "
-                       "announce when one finishes. With skill (+ args) the "
+        "description": "Timers and reminders: action set (minutes/seconds, or at "
+                       "a clock time like '18:00', with day for another day: "
+                       "tomorrow, friday, 2026-12-24; label), list, or cancel "
+                       "(label). You announce when one finishes. 'Remind me to "
+                       "...': put what in remind. With skill (+ args) the "
                        "timer runs that skill instead ('at 6 tell everyone "
                        "dinner is ready'); every_minutes repeats it ('check on "
                        "the dog every hour').",
@@ -278,6 +315,8 @@ _TOOLS = [
                            "minutes": {"type": "number"},
                            "seconds": {"type": "number"},
                            "at": {"type": "string"},
+                           "day": {"type": "string"},
+                           "remind": {"type": "string"},
                            "label": {"type": "string"},
                            "skill": {"type": "string"},
                            "args": {"type": "object"},
