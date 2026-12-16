@@ -25,15 +25,16 @@ from . import weather
 from . import web
 from . import lloyd
 from . import people
+from . import plan
 
 # One entry per tool module. Order is stable so the system prompt (and the
 # LLM's prefix cache) stays consistent across turns.
 _MODULES = [vault, qmd_search, clock, calc, room, see, estop, memory_tools, facts,
-            robot, weather, web, lloyd, people]
+            robot, weather, web, lloyd, people, plan]
 
 # Tools that move the robot, and tools whose results are untrusted outside
 # content. The harness refuses the first for the rest of a turn after the second.
-MOTION_TOOLS = robot.MOTION_TOOLS | room.MOTION_TOOLS
+MOTION_TOOLS = robot.MOTION_TOOLS | room.MOTION_TOOLS | plan.MOTION_TOOLS
 TAINTING_TOOLS = web.TAINTING_TOOLS | lloyd.TAINTING_TOOLS
 
 # Built lazily on first list_tools(): tool name -> owning module.

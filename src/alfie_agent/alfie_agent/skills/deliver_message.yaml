@@ -10,6 +10,7 @@ description: >-
   came", "go to the family room and tell Dani ...". Leave place empty unless
   the user names a room: you then go where they were last seen.
 triggers: [tell, let, know, message, say, dinner, ready, find]
+match: '\b(tell|remind|warn) (?!me\b|us\b|you\b|a\b|the story)\w+|\blet (?!me\b|us\b|go\b|it\b)\w+ know\b'
 params:
   who: {type: string, description: the person's or dog's name}
   message: {type: string, description: "the words to say to them, e.g. 'dinner is ready' or 'Mom says dinner is ready'"}

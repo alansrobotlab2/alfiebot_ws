@@ -21,6 +21,7 @@ import sys
 import time
 
 from alfie_agent import harness, prompt_builder, tools
+from alfie_agent import plan as plans
 from alfie_agent.llm_client import LLMClient
 from alfie_agent.prefetch import Prefetcher
 from alfie_agent.skills import SkillRegistry
@@ -164,7 +165,8 @@ def main():
         t0 = time.monotonic()
         prefetcher.reset()
         context, _ = prefetcher.build(text)
-        model_text = f"{context}\n\n{text}" if context else text
+        model_text = "\n".join(x for x in (plans.cue(text), text) if x)
+        model_text = f"{context}\n\n{model_text}" if context else model_text
         reply = harness.run_turn(model_text, [], system_prompt=system, llm=llm,
                                  call_tool=call_tool, is_current=lambda: True,
                                  max_tool_iters=2, tools=specs)

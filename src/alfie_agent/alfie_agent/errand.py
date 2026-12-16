@@ -12,7 +12,8 @@ Steps (``say`` templates take {who}, {place}, {message}):
     find: "{who}"     look for a known person (face) or pet: sweep the head all
                       the way around, walk up to anyone/any dog not yet
                       recognized, try the place's other spots. Sets found.
-    say: "..."        speak, facing them; skipped when the find failed.
+    say: "..."        speak, facing them; skipped when the find failed, as are
+                      ask and hand_over.
     return: start     drive back to where the errand started ('previous': to
                       where the last errand started, for "come back").
     mark: "{place}"   remember the robot's current spot as a place.
@@ -346,10 +347,21 @@ def _search_house(ctx, nav):
     ctx['search_all'] = True
 
 
+def went_ok(plan, outcome):
+    """Did the errand do what it was for? Not finding someone is an answer when
+    the errand was to look (look_for), and a failure when it was to tell, ask or
+    give them something, or to find a thing."""
+    if outcome == 'missing':
+        kinds = {next(iter(s)) for s in plan['steps']}
+        return not kinds & {'say', 'ask', 'hand_over', 'seek'}
+    return outcome in ('done', 'lost', 'no_answer')
+
+
 class ErrandRunner:
     def __init__(self, nav, eyes, act):
         self.nav, self.eyes, self.act = nav, eyes, act
         self.origin = None        # where the errand started, once known
+        self.outcome = 'failed'   # or done, missing, no_answer, lost, kept, nothing
 
     # --- the plan -------------------------------------------------------------------
 
@@ -377,7 +389,7 @@ class ErrandRunner:
                 res = self._find(ctx)
                 if res in (True, False):
                     found, res = res, 'ok'
-            elif kind in ('say', 'ask') and found is False:
+            elif kind in ('say', 'ask', 'hand_over') and found is False:
                 continue
             elif kind == 'say':
                 res = 'ok' if self.act.say(fill(value, ctx)) else None
@@ -428,15 +440,19 @@ class ErrandRunner:
             if res is None:
                 return None
             if res in ('lost', 'kept', 'nothing'):
+                self.outcome = res
                 return fill(say.get(res) or 'Done.', ctx)
             if res != 'ok':
                 return fill(say.get('failed') or "I couldn't finish: {why}.",
                             {**ctx, 'why': res})
         if found is False:
+            self.outcome = 'missing'
             return fill(say.get('missing') or "I couldn't find {who}{what}.",
                         {'who': '', 'what': '', **ctx})
         if 'ask' in kinds and not ctx.get('answer'):
+            self.outcome = 'no_answer'
             return fill(say.get('no_answer') or "{who} didn't answer.", ctx)
+        self.outcome = 'done'
         return fill(say.get('done') or 'Done.', ctx)
 
     # --- steps --------------------------------------------------------------------

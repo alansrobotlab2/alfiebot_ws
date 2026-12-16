@@ -83,6 +83,7 @@ from std_srvs.srv import Trigger
 
 from alfie_agent import conversation as convo
 from alfie_agent import activity, harness, head_motion, memory, prompt_builder, tools
+from alfie_agent import plan as plans
 from alfie_agent.ambient import Ambient, where as where_in_view
 from alfie_agent.attention import Attention, FaceObs
 from alfie_agent.body import Body
@@ -373,17 +374,20 @@ class AgentNode(Node):
             lambda prompt, thr: self._nanoowl_detect(prompt, thr),
             threshold=float(self.declare_parameter('ambient_threshold', 0.2).value),
             max_age_s=float(self.declare_parameter('ambient_max_age_s', 90.0).value),
-            allowed=lambda: not (self.body.groot_active() or self.body.task_running()),
+            allowed=lambda: not (self.body.groot_active() or self.body.busy()),
             log=lambda text: self.get_logger().info(text))
 
         # Conversation log (convlog.py): every conversation as the model saw
         # it, tool calls and results included, one JSONL file each, outside
         # the vault. '' turns it off; files older than the retention go.
-        self.convlog = ConvLog(
-            self.declare_parameter('conversation_log_dir',
-                                   '~/.alfie_agent/conversations').value,
-            keep_days=float(self.declare_parameter('conversation_log_days', 30.0).value),
-            log=lambda text: self.get_logger().warn(text))
+        log_dir = self.declare_parameter('conversation_log_dir',
+                                         '~/.alfie_agent/conversations').value
+        log_days = float(self.declare_parameter('conversation_log_days', 30.0).value)
+        self.convlog = ConvLog(log_dir, keep_days=log_days,
+                               log=lambda text: self.get_logger().warn(text))
+        # A plan's own turns (plan.py) go in a file of their own beside them.
+        self.planlog = ConvLog(log_dir, keep_days=0,
+                               log=lambda text: self.get_logger().warn(text))
 
         # Robot-facing ROS I/O for the body tools; announcements (timers, task
         # timeouts) are spoken from _on_tick once Alfie is idle.
@@ -414,6 +418,10 @@ class AgentNode(Node):
         threading.Thread(target=tools.warmup_vault_search, daemon=True).start()
         # Keep the soul + tool specs so the system prompt can be rebuilt per
         # episode with the recent-memory window folded in (see _open_conversation).
+        tools.plan.configure({'start': self._start_plan, 'skip': self._skip_step,
+                              'cancel': self._cancel_plan,
+                              'current': lambda: self.body.plan
+                              if self.body.plan_running() else None})
         self._tool_specs = tools.list_tools()
         # Body gestures a reply may carry as <g:NAME> (alfie_gestures clips)
         self._gestures = set(tools.robot.spoken_gestures())
@@ -507,6 +515,7 @@ class AgentNode(Node):
         self._energy_at = 0.0       # monotonic time of an energy barge the VAD hasn't confirmed
         self._audio_due = 0.0       # monotonic time a reply's first clause went to TTS, until it plays
         self._turn_running = False  # the active turn's worker is still generating
+        self._step_turn = 0         # the turn of a plan's step being generated (0 = none)
         self._timeline = None       # TurnTimeline of the active turn
         self._timeline_logged = False
         self._said_any = False      # the active turn has published any clause
@@ -734,7 +743,7 @@ class AgentNode(Node):
 
         # 0. Hard-wired stop: while the body is moving (a GR00T task, a head
         # motion), a stop word halts it at once — no wake word, no LLM.
-        if convo.is_motion_stop(text) and (self.body.task_running()
+        if convo.is_motion_stop(text) and (self.body.busy()
                                            or self.body.groot_active()
                                            or self.body.head_moving()):
             stopped = self.body.stop_all()
@@ -995,11 +1004,14 @@ class AgentNode(Node):
             line, self._signoff = self._signoff[0], None
             self._speak_announcement(line, listen=False)
         # Announcements (timers, task timeouts) wait for Alfie to be idle.
+        # What he says between two steps of a plan is not the start of a
+        # conversation: he goes on.
         if self._announcements and not (quiet or self._turn_running or self._speaking
-                                        or self._paused):
+                                        or self._paused or self._step_turn):
             said = self._announcements.pop(0)
             text, note = said if isinstance(said, tuple) else (said, None)
-            self._speak_announcement(text, note=note)
+            between = self.body.plan_running() and not self.body.plan.last_step()
+            self._speak_announcement(text, listen=not between, note=note)
         # Fillers: cover silence, never an answer.
         if self._turn_running and not self._paused:
             started = self._timeline.marks.get('turn_start') if self._timeline else None
@@ -1220,6 +1232,8 @@ class AgentNode(Node):
             doing = ''
         if doing:
             model_text = f'{doing}\n{model_text}'
+        if not self.body.plan_running() and (cue := plans.cue(text, who.name)):
+            model_text = f'{cue}\n{model_text}'
         if context:
             model_text = f'{context}\n\n{model_text}'
         self.convlog.event('turn', turn=my_turn, heard=text,
@@ -1343,6 +1357,102 @@ class AgentNode(Node):
                 # Not caught at its first clause, so it is being said; no more.
                 self._leave_lost('after this reply')
         self._maybe_log_timeline(final=not self._said_any)
+
+    # --- plans: several things in order (plan.py) ---
+
+    def _start_plan(self, steps):
+        """The plan tool's ``set``: begin once this turn's reply is out."""
+        if self.body.plan_running():
+            return {'error': 'already working through a plan: add steps to it, or cancel it '
+                             'first', 'steps': self.body.plan.listing()}
+        if self._estopped:
+            return {'error': 'the e-stop is engaged; it has to be cleared first'}
+        who = getattr(self._active_who, 'name', '') or ''
+        plan = plans.Plan(steps, request=self._active_text, who=who, origin=self.body.here())
+        self.body.plan = plan
+        self.get_logger().warn(f'plan for {who or "someone"}: {"; ".join(plan.listing())}')
+        threading.Thread(target=self._work_through, args=(plan,), name='plan',
+                         daemon=True).start()
+        return {'ok': True, 'steps': plan.listing(),
+                'note': 'You carry these out by yourself once this reply is said. Call no '
+                        'more tools now; say in a few words that you are on it.'}
+
+    def _work_through(self, plan):
+        self.planlog.open('plan', self.system_prompt, request=plan.request, who=plan.who,
+                          steps=plan.listing())
+        try:
+            plans.PlanRunner(plan, _PlanAct(self, plan)).run()
+        finally:
+            self.planlog.event('plan', ended=plan.ended, steps=plan.listing(outside=True))
+            self.planlog.close(plan.ended or 'done')
+            self.body.plan_over(plan)
+
+    def _skip_step(self, number=None):
+        plan = self.body.plan
+        res = plan.skip(number)
+        if res.get('was_doing_it'):
+            self.body.skip_task()
+        return res
+
+    def _cancel_plan(self):
+        left = self.body.plan.left()
+        self.body.stop_all('cancelled when asked')
+        return {'ok': True, 'result': 'the plan is cancelled', 'not_done': left}
+
+    def _plan_turn(self, plan, message, match_on, deciding=False, tainted=False):
+        """One model turn for a step of ``plan`` (no one spoke): plans.Turn, or
+        None when someone did before any tool had run. It has the pinned base
+        prompt and no history: what it needs is in ``message``. Not streamed to
+        TTS: whether its words are said depends on what it did."""
+        with self._lock:
+            self._turn += 1
+            my_turn = self._turn
+        self._step_turn = my_turn
+        self.publish_generating(True)
+        turn, transcript = plans.Turn(), {}
+        try:
+            seeing = self._seeing_line(*self._in_view(), *self._pets_in_view())
+            context = self.prefetcher.skills_for(match_on) if match_on else ''
+            text = '\n'.join(x for x in (context, seeing, message) if x)
+            self.planlog.event('turn', turn=my_turn, message=text)
+            with self.body.plan_step() as now:
+                def call_tool(name, args):
+                    args = args or {}
+                    if deciding != (name == 'plan'):
+                        return {'error': 'call plan with action retry, skip or cancel'
+                                if deciding else
+                                'the plan is running already: do this one step with another '
+                                'tool, or with words'}
+                    if deciding and str(args.get('action')) not in ('retry', 'skip', 'cancel'):
+                        return {'error': 'action must be retry, skip or cancel'}
+                    res = tools.call_tool(name, args)
+                    turn.calls.append((name, args, res))
+                    turn.outside = turn.outside or name in tools.TAINTING_TOOLS
+                    return res
+                reply = harness.run_turn(
+                    text, [], system_prompt=self.system_prompt, llm=self.llm,
+                    call_tool=call_tool,
+                    # Once the step moves him its turn is over.
+                    # (When he gives up he still says why.)
+                    is_current=lambda: (self._is_current(my_turn) and now.task is None
+                                        and (deciding or plan.ended is None)),
+                    logger=self.get_logger().info,
+                    max_tool_iters=2 if deciding else self.max_tool_iters,
+                    taint_tools=tools.TAINTING_TOOLS, motion_tools=tools.MOTION_TOOLS,
+                    tools=self._tool_specs, tainted=tainted, transcript=transcript,
+                    trace=lambda ev, **f: self.planlog.event(ev, turn=my_turn, **f))
+                turn.task = now.task
+        finally:
+            self._step_turn = 0
+            if self._is_current(my_turn):
+                self.publish_generating(False)
+        turn.outside = turn.outside or tainted
+        turn.reply = take_gesture(take_style(reply or '')[1])[1].strip()
+        self.planlog.event('reply', turn=my_turn, reply=turn.reply, interrupted=reply is None,
+                           moving=turn.task is not None)
+        if reply is None and turn.task is None and not turn.calls:
+            return None
+        return turn
 
     def _leave_lost(self, how):
         """Alfie could not follow `lost_limit` replies in a row: the talk is
@@ -1522,7 +1632,7 @@ class AgentNode(Node):
                                         origin=f'you heard a {heard}')
 
         def look(bearing):
-            if not self.body.task_running():
+            if not self.body.busy():
                 self.body.look(math.degrees(bearing), None, relative=False, hold_s=3.0)
 
         self.senses = senses_mod.Senses(
@@ -1573,7 +1683,7 @@ class AgentNode(Node):
     def _senses_idle(self):
         return not (not self._llm_ready or self._turn_running or self._speaking
                     or self._paused or self._vad_speech or self._announcements
-                    or self._estopped or self.body.task_running()
+                    or self._estopped or self.body.busy()
                     or self.body.groot_active() or time.monotonic() < self._quiet_until)
 
     def _senses_say(self, text, listen=False, urgent=False, note=None):
@@ -1584,6 +1694,9 @@ class AgentNode(Node):
             if self._turn_running or self._speaking:
                 self.tts_stop_pub.publish(Empty())
                 self._cancel_active('urgent: ' + text)
+            elif self._step_turn:
+                with self._lock:
+                    self._turn += 1      # a plan's step is thinking: it starts over
         else:
             self._announcements.append((text, note) if note else text)
 
@@ -1812,7 +1925,7 @@ class AgentNode(Node):
             return
         if (not self._llm_ready or self._turn_running or self._speaking or self._paused
                 or self._vad_speech or self._announcements or self._estopped
-                or self.body.task_running() or self.body.groot_active()):
+                or self.body.busy() or self.body.groot_active()):
             return
         self._greet = None
         if is_pet:
@@ -1976,6 +2089,67 @@ class AgentNode(Node):
             self.get_logger().info('Base system prompt pinned (resident fork parent).')
         except Exception as e:
             self.get_logger().warn(f'prefix pin failed: {e}')
+
+
+class _PlanAct:
+    """plan.PlanRunner's hands and voice. Runs on the plan's own thread."""
+
+    QUIET_S = 0.7         # nobody talking and nothing to say for this long
+    VAD_WAIT_S = 10.0     # room noise that never ends doesn't hold the plan up
+
+    def __init__(self, node, plan):
+        self.node, self.plan = node, plan
+
+    def _blocked(self, waited):
+        n = self.node
+        return (not n._llm_ready or n._turn_running or n._speaking or n._paused
+                or bool(n._announcements) or n._groot_quiet() or n.body.task_running()
+                or 0.0 < time.monotonic() - n._audio_due < AUDIO_DUE_S
+                or (n._vad_speech and waited < self.VAD_WAIT_S))
+
+    def ready(self):
+        start = quiet_from = time.monotonic()
+        while self.plan.running():
+            now = time.monotonic()
+            if self._blocked(now - start):
+                quiet_from = now
+            elif now - quiet_from >= self.QUIET_S:
+                return True
+            time.sleep(0.05)
+        return False
+
+    def turn(self, message, match_on, deciding=False, tainted=False):
+        return self.node._plan_turn(self.plan, message, match_on, deciding, tainted)
+
+    def wait(self, task, alive):
+        got = self.node.body.wait_task(task, alive)
+        if got is None and self.plan.running():
+            self.node.body.skip_task()      # skipped as it started
+        return got
+
+    def settle(self, calls, alive):
+        # A body gesture answers with how long it plays; the head is watched.
+        seconds = max([float(res.get('seconds') or 0.0) for name, _, res in calls
+                       if name == 'gesture' and isinstance(res, dict)] or [0.0])
+        self.sleep(min(seconds, 15.0), alive)
+        end = time.monotonic() + 15.0
+        while alive() and self.node.body.head_moving() and time.monotonic() < end:
+            time.sleep(0.05)
+
+    def sleep(self, seconds, alive):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if not alive():
+                return False
+            time.sleep(min(0.1, max(0.0, end - time.monotonic())))
+        return alive()
+
+    def say(self, text):
+        if text:
+            self.node._announce(text)
+
+    def log(self, text):
+        self.node.get_logger().warn(f'plan: {text}')
 
 
 def main(args=None):

@@ -243,7 +243,7 @@ class Prefetcher:
     def _skills_leg(self, text):
         if self.skills is None:
             return []
-        found = self.skills.search(stems(text), limit=SKILLS_MAX)
+        found = self.skills.search(stems(text), limit=SKILLS_MAX, text=text)
         if not found and len(keywords(text)) <= FOCUS_SKILL_MAX_KWS:
             focus = self.focus.top(exclude=set(keywords(text)))
             found = self.skills.search({stem(w) for w in focus}, limit=SKILLS_MAX)
@@ -251,6 +251,16 @@ class Prefetcher:
         return [skill_mod.line(s) for s in found]
 
     # --- public API -------------------------------------------------------------
+
+    def skills_for(self, text):
+        """The context block with only the skills that match ``text``: for a
+        plan's step, which is not part of the conversation and leaves its focus
+        alone."""
+        if self.skills is None:
+            return ""
+        from alfie_agent import skills as skill_mod
+        found = self.skills.search(stems(text), limit=SKILLS_MAX, text=text)
+        return render({"skills": [skill_mod.line(s) for s in found]}, self.max_chars)
 
     def build(self, text, speaker=""):
         """

@@ -455,7 +455,7 @@ def test_timer_run_skill_carries_its_origin(skill_tools):
 
 def test_skill_list_tool(skill_tools):
     listed = robot.call_tool("skill_list", {})
-    assert listed["total"] == 24 and len(listed["skills"]) == 24
+    assert listed["total"] == 26 and len(listed["skills"]) == 26
     found = robot.call_tool("skill_list", {"query": "tidy up"})["skills"]
     assert len(found) == 1 and found[0].startswith("clean_room(rounds?:int)")
     robot.configure()

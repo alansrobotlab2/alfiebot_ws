@@ -1,0 +1,16 @@
+# The end of a carry: what is in hand (a plan's pick-up, hold_this) goes to
+# whoever is in front of him.
+name: hand_over
+title: hand it over
+kind: errand
+description: >-
+  Hold out what you are holding to the person in front of you, wait until they
+  have it, then let go. For "give it to me", "hand it over", "here, I'll take
+  it". Only when you are holding something.
+triggers: [hand, give]
+steps:
+  - hand_over: "Here you go. Take it and say thanks, and I'll let go."
+say:
+  done: "There you go."
+  kept: "I'll keep holding it. Say 'let go' when you want it."
+  failed: "I couldn't hand it over: {why}."

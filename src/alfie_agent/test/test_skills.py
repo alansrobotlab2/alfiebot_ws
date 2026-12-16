@@ -33,9 +33,9 @@ def tmp_reg(tmp_path):
 
 
 PACKAGED = ["allow_again", "ask_someone", "bring_soda", "bring_that", "check_door",
-            "check_house",            "clean_room", "come_here", "deliver_message", "find_object", "follow_me",
-            "go_back", "go_there", "go_to_place", "hold_this", "keep_out", "let_go", "look_for",
-            "move_a_little",            "pick_up_soda_can", "put_soda_can_in_trash", "remember_place",
+            "check_house", "clean_room", "come_here", "deliver_message", "find_object", "follow_me",
+            "give_to_person", "go_back", "go_there", "go_to_place", "hand_over", "hold_this",
+            "keep_out", "let_go", "look_for", "move_a_little", "pick_up_soda_can", "put_soda_can_in_trash", "remember_place",
             "tell_everyone", "tell_me_when_seen"]
 
 
@@ -90,6 +90,22 @@ def test_search_ranks_by_shared_words(reg):
     assert found("pick up the soda can")[0] == "pick_up_soda_can"     # the more specific one
     assert found("what time is it") == []
     assert len(reg.search(stems("pick up cans and put them in the trash"), limit=2)) == 2
+
+
+@pytest.mark.parametrize("text, first", [
+    ("go to the kitchen", "go_to_place"), ("take it to the lounge", "go_to_place"),
+    ("tell Danny dinner is ready", "deliver_message"), ("ask Lisa if she's hungry", "ask_someone"),
+    ("give it to Danny", "give_to_person"), ("Hold this for me.", "hold_this"),
+    ("can you take this?", "hold_this")])
+def test_a_match_pattern_puts_a_skill_first(reg, text, first):
+    """Words like "go" and "this" say too little: a pattern offers the skill
+    however many others share a word with the request."""
+    assert reg.search(stems(text), text=text)[0]["name"] == first
+
+
+def test_take_this_to_someone_is_not_holding_it(reg):
+    found = reg.search(stems("take this to Mom"), text="take this to Mom")
+    assert found[0]["name"] == "give_to_person"
 
 
 def test_listing(reg):

@@ -34,6 +34,11 @@ never spins.
     task slot, so status, the stop word, the e-stop, VR takeover and the time
     limit work the same way. ``attach_navigation`` wires in navigation.py;
     without it errands refuse to start.
+  * **Plans** — while a plan (plan.py, several things in order) runs, ``plan``
+    holds it and the body is its own: a task starts only from one of its steps
+    (``plan_step``), so a wave or a timer can't cut in between two of them, and
+    ``stop_all``, the e-stop and a VR takeover end the whole plan. A trained
+    task that ends holding something keeps hold of it for the next step.
   * **Timers** — ``timer`` tool countdowns; ``announce(text)`` speaks when one
     fires.
   * **Activity** — every task records what started it (``origin``: who asked,
@@ -44,6 +49,7 @@ never spins.
     each event as it happens (the agent logs it).
 """
 import ast
+import contextlib
 import json
 import math
 import os
@@ -51,6 +57,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from types import SimpleNamespace
 
 from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
                        ReliabilityPolicy)
@@ -105,6 +112,8 @@ class Body:
         self.nav = self.eyes = None          # attach_navigation
         self._caller = None                  # () -> {"name", "bearing"} of the last asker
         self._last_origin = None             # where the last errand started
+        self.plan = None                     # the plan.Plan he is working through, if any
+        self._step = threading.local()       # .now: the plan step this thread carries out
         self._reply_wait = None              # (threading.Event, [text]) while an errand listens
         self._watches = []                   # sighting watches (watch step)
         self._detect = None                  # nanoowl, for errands that look for things
@@ -585,6 +594,89 @@ class Body:
         with self._lock:
             return self._task is not None
 
+    # --- a plan: several things in order (plan.py) ----------------------------------
+
+    def plan_running(self):
+        plan = self.plan
+        return plan is not None and plan.running()
+
+    def busy(self):
+        """Moving, or between two steps of a plan."""
+        return self.task_running() or self.plan_running()
+
+    def here(self):
+        """(x, y, yaw) on the map, or None."""
+        return self.nav.pose() if self.nav is not None and self.nav.localized() else None
+
+    @contextlib.contextmanager
+    def plan_step(self):
+        """This thread's tool calls carry out the running plan's current step.
+        Yields an object whose ``task`` is the movement they started, if any.
+        Once that plan is stopped they can't start one any more."""
+        self._step.now = now = SimpleNamespace(task=None, plan=self.plan)
+        try:
+            yield now
+        finally:
+            self._step.now = None
+
+    def _plan_refusal(self):
+        """Why something other than the plan, or a step of a plan that was
+        stopped meanwhile, can't move him now; None if it can."""
+        now = getattr(self._step, "now", None)
+        if now is not None:
+            return None if now.plan is not None and now.plan.running() else \
+                {"error": "the plan was stopped"}
+        if self.plan_running():
+            return {"error": "already doing a task: working through a plan. To change it, "
+                             "call plan (add, skip or cancel)"}
+        return None
+
+    def _note_step(self, task):
+        """``task`` was just started: by a step of the plan? A stop that came
+        since the check in _plan_refusal found nothing to stop, so look again."""
+        now = getattr(self._step, "now", None)
+        if now is None:
+            return False
+        now.task = task
+        if now.plan is None or now.plan.ended is not None:
+            self.task_stop("stopped")
+        return True
+
+    def wait_task(self, task, alive):
+        """Block until ``task`` ends: (went well, what was said), or None once
+        ``alive()`` is false."""
+        while alive():
+            if task.get("result") is not None:
+                return task["result"]
+            time.sleep(0.1)
+        return None
+
+    def skip_task(self):
+        """Stop what the current step does, and go on with the plan."""
+        if self.task_running():
+            self.task_stop("skipped")
+        self.stop_head()
+
+    def end_plan(self, why):
+        """Give up the plan, if one runs; True if it did. Stops nothing itself."""
+        plan = self.plan
+        if plan is None or not plan.running():
+            return False
+        plan.end(why)
+        return True
+
+    def plan_over(self, plan):
+        """The runner is through with ``plan``."""
+        if plan.origin is not None:
+            self._last_origin = plan.origin
+        if self.plan is plan:
+            self.plan = None
+        asked = f' {plan.who} asked for' if plan.who else ''
+        left = plan.left()
+        self._event(f'the plan{asked} ("{plan.request}") ' + (
+            f'ended early ({plan.ended}), without: {"; ".join(left)}' if left
+            else "is done"))
+
     def _start_refusal(self):
         """Why a task can't start now, as an error dict, or None."""
         if self._estopped():
@@ -607,6 +699,7 @@ class Body:
             if task is not None:
                 task["cancel"].set()   # under the lock: the worker publishes nothing after
                 self._last = (time.monotonic(), task["description"], why)
+                task["result"] = (False, why)
         self.activate_pub.publish(Bool(data=False))
         if task is None:
             return {"ok": True, "result": "no task was running"}
@@ -621,6 +714,7 @@ class Body:
                 task["cancel"].set()
                 self._last = (time.monotonic(), task["description"],
                               "handed to the VR operator")
+        self.end_plan("handed to the VR operator")
         if task is not None:
             self.node.get_logger().warn(
                 f'task handed to the VR operator: "{task["description"]}"')
@@ -647,6 +741,8 @@ class Body:
         if last is not None:
             out["last"] = {"task": last[1], "result": last[2],
                            "ago_s": round(time.monotonic() - last[0])}
+        if self.plan_running():
+            out["plan"] = self.plan.listing()
         snap = self.activity()
         if snap.get("policy"):
             out["outside_policy_run"] = snap["policy"].get("task") or True
@@ -671,6 +767,8 @@ class Body:
             outside = self._outside_run
             events = list(self._events)
         snap = {}
+        if self.plan_running():
+            snap["plan"] = self.plan.describe()
         if task is not None:
             snap["task"] = {"what": task["description"], "origin": task.get("origin"),
                             "elapsed_s": now - task["t0"], "stage": task.get("stage"),
@@ -713,6 +811,8 @@ class Body:
         return {"ok": True, "stopped_watching": [w["who"] for w in gone]}
 
     def _task_tick(self):
+        if self._estopped():
+            self.end_plan("the e-stop engaged")
         with self._lock:
             task = self._task
         if task is None:
@@ -737,7 +837,7 @@ class Body:
         optionally its own "failed" sentence]}.
         """
         rounds, steps = int(plan["rounds"]), plan["steps"]
-        if (refusal := self._start_refusal()):
+        if (refusal := self._plan_refusal() or self._start_refusal()):
             return refusal
         if self.holding():
             return {"error": "I'm holding something; say 'let go' first"}
@@ -751,6 +851,9 @@ class Body:
             if self._task is not None:
                 return {"error": f"already doing a task: {self._task['description']}"}
             self._task = task
+        # In a plan, what it picked up is for the steps that follow.
+        task["keep"] = self._note_step(task) and steps[-1].get("holds_object") \
+            and not self.plan.last_step()
         self.stop_head()
         threading.Thread(target=self._mission, args=(task,), name=plan["name"],
                          daemon=True).start()
@@ -904,6 +1007,11 @@ class Body:
             msg = "Something went wrong, so I stopped."
         if msg is None:          # cancelled: task_stop already deactivated
             return
+        ok = task.get("ok", False)
+        if ok and task.get("keep"):
+            res = self.start_hold()
+            ok = res == "ok"
+            msg = "I've got it." if ok else f"I can't keep hold of it: {res}."
         with self._lock:
             if self._task is not task or task["cancel"].is_set():
                 return
@@ -914,6 +1022,7 @@ class Body:
         self.node.get_logger().warn(f'{task["description"]} ended: {msg}')
         self._event(f'{self._task_name(task)} ended: "{msg}"')
         self._announce(msg)
+        task["result"] = (ok, msg)
         if msg.startswith(("I stopped", "Something went wrong")):
             # after the client reports idle (its status is 1 Hz)
             self.play_gesture_later("shrug", delay_s=3.0, origin="reflex: task failed")
@@ -968,6 +1077,7 @@ class Body:
                 task["done"] += 1
             if rnd < rounds and say.get("progress"):
                 self._announce(spoken(say["progress"], rnd=rnd))
+        task["ok"] = True
         return spoken(say.get("done") or "Done.", rnd=rounds)
 
     # --- errands: go / find / say / return on the house map ---------------------------
@@ -995,6 +1105,8 @@ class Body:
             return {"error": "the e-stop is engaged; it has to be cleared first"}
         if self.groot_active():
             return {"error": "the GR00T policy is running; stop it first"}
+        if (refusal := self._plan_refusal()):
+            return refusal
         with self._lock:
             running = self._task
         if running is not None:
@@ -1002,6 +1114,8 @@ class Body:
         kinds = [next(iter(st)) for st in plan["steps"]]
         if "take" in kinds and self.holding():
             return {"error": "I'm already holding something; say 'let go' first"}
+        if "hand_over" in kinds and "hold" not in kinds and not self.holding():
+            return {"error": "I'm not holding anything"}
         if "task" in kinds:
             with self._lock:
                 groot = self._groot[1] if self._fresh(self._groot) else None
@@ -1014,7 +1128,10 @@ class Body:
             ctx = errand.prepare(plan, self.nav, self.eyes)
         except errand.ErrandError as e:
             return {"error": str(e)}
-        ctx["previous_origin"] = self._last_origin
+        # In a plan "come back" means where the plan began, not where the last
+        # of its errands did.
+        ctx["previous_origin"] = (self.plan.origin if self.plan_running() else None) \
+            or self._last_origin
         if caller_override is not None:
             ctx["caller"] = caller_override
         elif self._caller is not None:
@@ -1034,6 +1151,7 @@ class Body:
             if self._task is not None:
                 return {"error": f"already doing a task: {self._task['description']}"}
             self._task = task
+        self._note_step(task)
         self.stop_head()
         threading.Thread(target=self._errand, args=(task, ctx), name=plan["name"],
                          daemon=True).start()
@@ -1046,11 +1164,11 @@ class Body:
         return out
 
     def _errand(self, task, ctx):
-        act = _ErrandAct(self, task)
+        act, ok = _ErrandAct(self, task), False
         try:
             runner = errand.ErrandRunner(self.nav, self.eyes, act)
             msg = runner.run(task["plan"], ctx)
-            origin = runner.origin
+            origin, ok = runner.origin, errand.went_ok(task["plan"], runner.outcome)
         except Exception as e:   # noqa: BLE001 - the robot must not be left driving
             self.node.get_logger().error(f'{task["description"]} crashed: {e!r}')
             msg, origin = "Something went wrong, so I stopped.", None
@@ -1060,6 +1178,8 @@ class Body:
         if origin is not None and task["plan"]["name"] != "go_back" and \
                 any(next(iter(s)) != "nudge" for s in task["plan"]["steps"]):
             self._last_origin = origin
+            if self.plan_running() and self.plan.origin is None:
+                self.plan.origin = origin      # he didn't know where he was before
         with self._lock:
             self._reply_wait = None
         if self.groot_active() and not self.task_running_other(task):
@@ -1075,6 +1195,7 @@ class Body:
         self.node.get_logger().warn(f'{task["description"]} ended: {msg}')
         self._event(f'{self._task_name(task)} ended: "{msg}"')
         self._announce(msg)
+        task["result"] = (ok, msg)
 
     def task_running_other(self, task):
         with self._lock:
@@ -1410,8 +1531,9 @@ class Body:
     def stop_all(self, why="stopped by voice"):
         """Stop the task, any GR00T run (whoever started it) and any head
         motion: the hard-wired stop path (no LLM) and the ``task`` tool's
-        stop. Holding, watches and timers are left alone: they don't move."""
-        stopped = []
+        stop. Ends the plan he is working through, also between two steps.
+        Holding, watches and timers are left alone: they don't move."""
+        stopped = ["plan"] if self.end_plan(why) else []
         if self.task_running():
             self.task_stop(why)
             stopped.append("task")

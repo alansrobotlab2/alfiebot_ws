@@ -17,6 +17,7 @@ for the rest of a turn once web content has entered it (see harness.run_turn).
 refused.
 """
 from alfie_agent import head_motion as hm
+from alfie_agent.tools import plan as plan_tool
 
 _body = None
 _detect = None
@@ -211,7 +212,7 @@ def _task(params):
         if not stopped:
             return {"ok": True, "result": "nothing was moving"}
         return {"ok": True, "stopped": stopped, "result": "stopped " + " and ".join(
-            {"task": "the task", "policy": "the GR00T policy", "head": "the head motion"}[s]
+            {"plan": "the plan", "task": "the task", "policy": "the GR00T policy", "head": "the head motion"}[s]
             for s in stopped)}
     if action == "status":
         return _body.task_status()
@@ -222,6 +223,10 @@ def _task(params):
 
 
 def _skill(params, origin=None):
+    if params.get("name") == "plan":     # the model sometimes takes it for a skill
+        inner = params.get("args") if isinstance(params.get("args"), dict) else {}
+        return plan_tool.call_tool("plan", {**inner, **{
+            k: v for k, v in params.items() if k not in ("name", "args")}})
     if _skills is None:
         return _err("my skills aren't loaded right now.")
     # Tolerate arguments given beside the name instead of inside args.

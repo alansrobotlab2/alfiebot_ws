@@ -24,6 +24,7 @@ Skill files are YAML, one per skill, in this directory (or ``skills_dir``):
     kind: sequence              # sequence | prompt
     description: one line saying what it does and when it applies
     triggers: [clean, tidy]     # extra words that should surface it (optional)
+    match: '\\bgo to\\b'         # a pattern that always surfaces it, first (optional)
     params:                     # optional; integer | number | string | boolean
       rounds: {type: integer, default: 3, min: 1, max: 10}
     repeat: rounds              # sequence: a param name or a number (default 1)
@@ -42,6 +43,7 @@ the user's words (``search``), and ``skill_list`` covers the rest. Files are
 re-read when they change, so a new skill needs no restart.
 """
 import difflib
+import re
 import threading
 from pathlib import Path
 
@@ -56,7 +58,7 @@ _KINDS = ("sequence", "prompt", "errand")
 _TYPES = {"integer": int, "number": (int, float), "string": str, "boolean": bool}
 _ABBR = {"integer": "int", "number": "num", "string": "str", "boolean": "bool"}
 _KEYS = {"name", "title", "kind", "description", "triggers", "params", "repeat",
-         "steps", "say", "instructions", "limit_s"}
+         "steps", "say", "instructions", "limit_s", "match"}
 
 
 class SkillError(ValueError):
@@ -90,6 +92,11 @@ def _build(raw, tasks, source):
              "description": " ".join(str(raw["description"]).split()),
              "triggers": [str(t) for t in raw.get("triggers") or ()],
              "params": _params(name, raw.get("params"))}
+    if raw.get("match"):
+        try:
+            skill["match"] = re.compile(str(raw["match"]), re.I)
+        except re.error as e:
+            raise SkillError(f"skill {name}: match is not a pattern ({e})") from None
     if skill["kind"] == "prompt":
         if not str(raw.get("instructions") or "").strip():
             raise SkillError(f"skill {name}: a prompt skill needs instructions")
@@ -220,9 +227,16 @@ class SkillRegistry:
         self.refresh()
         return self._skills.get(name)
 
-    def search(self, words, limit=3):
-        """Skills sharing stemmed words with ``words`` (a set of stems), best first."""
+    def search(self, words, limit=3, text=""):
+        """Skills sharing stemmed words with ``words`` (a set of stems), best first,
+        after those whose ``match`` pattern is in ``text``."""
         self.refresh()
+        first = [s for _, s in sorted(self._skills.items())
+                 if text and s.get("match") and s["match"].search(text)]
+        rest = [s for s in self._by_words(words, limit) if s not in first]
+        return (first + rest)[:limit]
+
+    def _by_words(self, words, limit):
         words = set(words)
         # Most shared words first; on a tie the more specific (shorter) skill.
         hits = sorted((-len(words & kw), len(kw), name)

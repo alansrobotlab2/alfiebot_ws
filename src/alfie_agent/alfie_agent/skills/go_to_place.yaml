@@ -5,10 +5,13 @@ description: >-
   Drive to a place on your map and stay there. For "go to the kitchen",
   "head to the family room", "go wait by the front door".
 triggers: [go, drive, head, move, wait]
+# 'go' alone is too common a word to match on, and a room's name may be in no
+# description ("go to the lounge").
+match: '\b(go|head|drive|run|walk|move|take (it|this|that|them))\b( \w+)? ((over|back|down|up|on|out) )?(in)?to (the|my|your|our|\w+''s)\b'
 params:
   place: {type: string, description: "a room or spot you know, e.g. 'kitchen'"}
 steps:
   - go: "{place}"
 say:
   done: "I'm in the {place}."
-  failed: "I couldn't get to the {place}: {why}."
+  failed: "{why}."

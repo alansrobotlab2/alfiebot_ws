@@ -56,17 +56,20 @@ _SPACES = re.compile(r"\s+")
 # <sigh>, ...) sit inline. The TTS node performs them; history and echo checks
 # use the text without them.
 _STYLE_MARK = re.compile(r"<\s*style\s*[:=]\s*([A-Za-z ,]{1,40}?)\s*>", re.IGNORECASE)
+# What the model adds to it at times: "</style:NAME>", "<style:sad</style>". The TTS
+# would take these for sounds to perform.
+_STRAY_STYLE = re.compile(r"<\s*/?\s*style\b[^<>\s]*(?:\s*>)?", re.IGNORECASE)
 _VOICE_TAG = re.compile(r"<[^<>]{1,40}>")
 
 
 def take_style(clause: str):
     """(style or None, clause without its <style:...> marker). The last marker in
-    the clause wins."""
+    the clause wins; closing and broken ones are dropped."""
     found = _STYLE_MARK.findall(clause)
-    if not found:
+    text = _STRAY_STYLE.sub(" ", _STYLE_MARK.sub(" ", clause))
+    if text == clause:
         return None, clause
-    text = _SPACES.sub(" ", _STYLE_MARK.sub(" ", clause)).strip()
-    return found[-1].strip().lower(), text
+    return found[-1].strip().lower() if found else None, _SPACES.sub(" ", text).strip()
 
 
 # Body gestures (alfie_gestures): a reply may carry one <g:NAME> tag in the

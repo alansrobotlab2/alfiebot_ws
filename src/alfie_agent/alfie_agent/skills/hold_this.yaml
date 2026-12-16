@@ -8,6 +8,7 @@ description: >-
   of it until told to let go. For "hold this", "can you hold this for me?",
   "take this". Not for picking something up off a table or the floor.
 triggers: [hold, take, this, hand, grab, carry]
+match: '\b(hold|take|carry) (this|these)\b(?!( \w+){0,2} to\b)|\bhold (on to )?that\b'
 steps:
   - take: "Put it in my hand and tell me when it's there."
 say:

@@ -3,6 +3,14 @@ from alfie_agent.harness import SpokenFilter
 from alfie_agent.speakable import ClauseStream, strip_voice_tags, take_gesture, take_style
 
 
+def test_take_style_drops_closing_and_broken_markers():
+    assert take_style("<style:cheerful>Got it.</style:cheerful>") == ("cheerful", "Got it.")
+    assert take_style("Starting now.</style:cheerful>") == (None, "Starting now.")
+    assert take_style("</style:wry>") == (None, "")
+    assert take_style("<style:sad</style> I tried.") == (None, "I tried.")
+    assert take_style("In style, <laugh> as  ever.") == (None, "In style, <laugh> as  ever.")
+
+
 def test_take_style_reads_and_removes_the_marker():
     assert take_style("<style:excited> We found the can!") == ("excited", "We found the can!")
     assert take_style("<style: calm slow>Okay.") == ("calm slow", "Okay.")

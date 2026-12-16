@@ -14,6 +14,7 @@ in the middle of a wave-started come_here answered that he didn't know
 tested without ROS.
 
 Snapshot keys (all optional):
+  plan     the plan he is working through, worded (plan.Plan.describe)
   task     {"what", "origin", "elapsed_s", "stage", "limit_s"} the running skill or errand
   policy   {"task"} the GR00T policy running with no skill of Alfie's behind it
   head     label of a head motion playing outside a task
@@ -43,7 +44,7 @@ def describe(snap):
     going on and nothing ended lately."""
     if not snap:
         return ''
-    lines = []
+    lines = [snap['plan']] if snap.get('plan') else []
     task = snap.get('task')
     if task:
         why = f" because {task['origin']}" if task.get('origin') else ''

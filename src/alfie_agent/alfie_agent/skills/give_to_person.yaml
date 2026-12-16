@@ -1,0 +1,22 @@
+# What is in hand goes to someone who may be elsewhere in the house.
+name: give_to_person
+title: give it to {who}
+kind: errand
+description: >-
+  Find a person and hand them what you are holding. For "give it to Dani",
+  "take this to Mom". Only when you are holding something. Leave place empty
+  unless the user names a room: you then look where they were last seen.
+triggers: [give, hand, deliver]
+match: '\b(give|take|bring|hand) (it|this|that|them|the( \w+){1,2}) to (?!me\b|us\b|the\b|my\b|our\b)\w+'
+params:
+  who: {type: string, description: the person's name}
+  place: {type: string, default: "", description: room to look in; empty = where they were last seen}
+steps:
+  - go: "{place}"
+  - find: "{who}"
+  - hand_over: "{who}, this is for you. Take it and say thanks, and I'll let go."
+say:
+  done: "I gave it to {who}."
+  kept: "{who} didn't take it, so I'm still holding it."
+  missing: "I couldn't find {who}, so I'm still holding it."
+  failed: "I couldn't give it to {who}: {why}."

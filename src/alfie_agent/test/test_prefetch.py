@@ -196,7 +196,7 @@ def test_skills_leg_follows_the_episode_focus(sp):
 
 def test_skills_leg_caps_at_three_and_survives_the_char_cap(v):
     class Many:
-        def search(self, words, limit=3):
+        def search(self, words, limit=3, text=""):
             return [{"name": f"s{i}", "params": {}, "description": "d" * 40}
                     for i in range(10)][:limit]
     p = prefetch.Prefetcher(skills=Many(), max_chars=400)

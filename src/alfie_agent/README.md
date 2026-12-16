@@ -416,6 +416,8 @@ half. Safety checks live in `Body`, next to the state they read.
   clear; errands need navigation (see [Errands](#errands)). There is no
   free-text way to start the policy: it only knows its trained task strings.
 - **`skill_list(query?)`** — the skills Alfie has, optionally filtered.
+- **`plan(action, steps?, step?)`** — several things in order; see
+  [Plans](#plans).
 - **`noticed(action, what?, minutes?)`** — what alfie_senses picked up:
   `heard` (sounds in the last N minutes, with a direction or place),
   `where_is` (where and how long ago a thing was seen, from
@@ -430,7 +432,8 @@ half. Safety checks live in `Body`, next to the state they read.
   web content.
 - **Hard-wired stop.** While a task, a GR00T run (whoever started it) or a head
   motion runs, any transcript with a stop word (`stop`, `halt`, `freeze`,
-  `abort`, `cancel`, `let go`, or any stopper) stops them all at once and Alfie
+  `abort`, `cancel`, `let go`, or any stopper) stops them all at once, and the plan they
+  belong to (also between two of its steps, when nothing moves), and Alfie
   says "Stopped.": no wake word, no LLM call (`conversation.is_motion_stop`). A
   hard `barge_in` stops them too.
 
@@ -491,6 +494,9 @@ Four kinds:
   `triggers` share a word with the request, as `name(args) — description`, and
   `skill_list` covers anything it missed. With `prefetch_enabled: false` only
   `skill_list` remains.
+  A skill whose words are too common to match on ("go"), or that takes names
+  no description holds, can have a `match` pattern: when it is in the request
+  the skill is offered first.
 - **Adding one.** A new trained task: add it to `tasks.yaml` with a
   `description`. A routine: add a YAML file here. Files are re-read when they
   change, so the agent needs no restart; the gr00t client does, to pick up a
@@ -505,6 +511,45 @@ Four kinds:
 - **Checking the model's judgement.** `eval/tool_choice_eval.py` runs spoken
   requests through the real prompt, prefetch and LLM with faked tools; it
   includes commands that must start a skill and questions that must not.
+
+## Plans
+
+"Go to the kitchen, see what's on the counter, then come back and tell me" is a
+plan: the model writes the request down as short plain steps (the `plan` tool)
+and Alfie works through them. One skill runs at a time and a turn ends when it
+starts, so without a plan only the first part happened: on 2026-12-16 he was
+asked to go to the kitchen and come back, and stopped in the kitchen.
+
+- **One model turn per step** (`plan.py` `PlanRunner`, `agent_node._plan_turn`),
+  with every tool, the skills that match *that step*, and what the earlier
+  steps found. A step that moves him lasts until the movement ends; "wait two
+  minutes" needs no model. A turn costs about 2 to 4 s between steps.
+- **Several things in one request.** When a request reads like several commands
+  (`plan.cue`), its message says so. The model still decides: one skill may do
+  all of it (`look_for` comes back and reports by itself).
+- **A step that fails** gets a turn in which the model tries it again (once),
+  skips it, or gives up and says so. Giving up leaves him where he is.
+- **Changing it.** The plan is in every turn's message while it runs, so "where
+  are you up to?", "skip the lounge" and "after that, go to the office" work.
+  Someone talking restarts the step being thought about, not the plan.
+- **Stopping it.** The stop word, the e-stop, a VR takeover, `task` stop and
+  `plan` cancel end all of it. Between two steps nothing moves, so `Body.busy()`
+  (not `task_running()`) says whether there is something to stop.
+- **The body is the plan's** while it runs: a wave, a doorbell or a timer can't
+  start a movement between two steps (a timer tries again a minute later).
+- **"Come back"** in a plan goes to where the plan began.
+- **Carrying.** A trained task that ends holding something (`holds_object`)
+  keeps hold of it for the steps after it; `hand_over` and `give_to_person` end
+  a carry. A trained task can't start while he holds something, so "pick up the
+  can, take it to the kitchen and throw it away" stops at the last step.
+- **Web content.** What a step read from the web or lloyd is shown only to a
+  step that just says something, and that turn can't move him.
+- **Looking into one.** The agent log has a `plan:` line per step; the plan's
+  turns are in a conversation log of their own (`"why": "plan"`).
+- **Checking it.** `test/test_plan.py` runs plans through the real `Body`,
+  errands and turn code in a pretend house with a scripted model;
+  `eval/plan_eval.py` does it with the real one (`--only walk`). Run the eval
+  with the agent stopped: beside it, two requests at once crash the LLM engine.
 
 ## Errands
 
@@ -1080,6 +1125,7 @@ colcon test --packages-select alfie_agent          # unit tests in test/
 PYTHONPATH=src/alfie_agent python3 src/alfie_agent/eval/memory_eval.py       # memory A/B
 PYTHONPATH=src/alfie_agent:src/alfie_gr00t python3 src/alfie_agent/eval/tool_choice_eval.py  # tool selection
 PYTHONPATH=src/alfie_agent:src/alfie_gr00t python3 src/alfie_agent/eval/speaker_eval.py      # who is speaking
+PYTHONPATH=src/alfie_agent:src/alfie_gr00t:src/alfie_nav python3 src/alfie_agent/eval/plan_eval.py  # plans; agent stopped
 ```
 The unit tests need no running ROS graph, LLM or QMD (`test/conftest.py` falls
 back to the `alfie_gr00t` source tree when the workspace isn't sourced); the

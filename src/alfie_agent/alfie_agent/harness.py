@@ -378,7 +378,7 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
              logger=None, max_tool_iters=4, max_tokens=None, on_text=None,
              on_tool=None, on_first_delta=None, taint_tools=frozenset(),
              motion_tools=frozenset(), tools=None, trace=None,
-             transcript=None):
+             transcript=None, tainted=False):
     """
     Run one conversational turn, resolving any tool calls.
 
@@ -397,7 +397,8 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
     Untrusted content guard: once a tool in ``taint_tools`` (web pages, lloyd's
     relayed answers) has returned in this turn, tools in ``motion_tools`` are
     refused for the rest of it — a page saying "start the task" must not move
-    the robot. The user can simply ask again in a new turn.
+    the robot. The user can simply ask again in a new turn. ``tainted``: the
+    message itself already holds such content.
 
     ``tools`` (the specs given to the prompt builder) lets native-form string
     arguments stay strings; without it, values that parse as JSON are decoded.
@@ -455,7 +456,6 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
         return raw
 
     turn_t0 = time.monotonic()
-    tainted = False
 
     def record(raw):
         if transcript is not None:
