@@ -24,7 +24,8 @@ def generate_launch_description():
                         'senses_node; needs `ros2 run alfie_senses fetch_models` once)'),
         DeclareLaunchArgument(
             'nav_map', default_value='home',
-            description='Map whose object memory senses uses: ~/alfie_maps/<nav_map>'),
+            description='Map whose object memory senses uses and whose views '
+                        'room_node localizes by: ~/alfie_maps/<nav_map>'),
 
         # On-demand visual room recognition service (teachable place recognition).
         # Subscribes to the left wide eye, serves capture/classify/teach/forget over
@@ -44,6 +45,8 @@ def generate_launch_description():
                 'sim_threshold': 0.6,
                 'margin': 0.08,
                 'vault_root': '~/obsidian',
+                # Whose views alfie_nav's localizer is matched against.
+                'map': LaunchConfiguration('nav_map'),
             }],
             output='screen',
             emulate_tty=True,

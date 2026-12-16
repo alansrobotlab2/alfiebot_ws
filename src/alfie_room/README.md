@@ -1,8 +1,11 @@
 # alfie_room
 
-Teachable, appearance-based room recognition. Alfie has no map, so "which room
-am I in?" is answered by comparing what the cameras see with rooms he has been
-shown. `room_node` embeds views of the left wide eye with DINOv2 ViT-S/14 (ONNX,
+Teachable, appearance-based room recognition, and a first guess of where on the
+map a picture was taken. Without a map, or where no rooms are drawn on it,
+"which room am I in?" is answered by comparing what the cameras see with rooms
+he has been shown. (With navigation running and the rooms drawn in the Map
+Editor, the agent answers from the map instead: alfie_nav README, "Rooms and
+no-go zones".) `room_node` embeds views of the left wide eye with DINOv2 ViT-S/14 (ONNX,
 CUDA) and matches them against a JSON store of learned rooms. The conversation
 agent drives it over local HTTP and owns the head motion.
 
@@ -15,7 +18,7 @@ It starts with bringup. Talk to Alfie:
 | "This is the kitchen" | `learn_room` | The head sweeps all the way around and every view is saved as *kitchen*. |
 | "Learn the kitchen again from here" | `learn_room` | Another sweep is added to the room (more reliable). |
 | "Relearn the kitchen from scratch" | `learn_room(replace)` | The room's old views are dropped first. |
-| "Which room are we in?" | `identify_room` | A glance straight ahead; if that isn't a confident match, a sweep that stops as soon as the views agree. |
+| "Which room are we in?" | `identify_room` | The room drawn on the map, when he knows where he is. Otherwise a glance straight ahead; if that isn't a confident match, a sweep that stops as soon as the views agree. |
 | "Look around, which room is this?" | `identify_room(look_around)` | Straight to the sweep. |
 | "What rooms do you know?" | `list_rooms` | Names and view counts. |
 | "Forget the garage" | `forget_room` | The room is deleted. |
@@ -52,6 +55,12 @@ All bodies are JSON; all fields optional unless noted.
 | `POST /teach` | `name` (required), `captures` or `fresh`, `replace` | `taught`, `views_added`, `exemplars`, `known_rooms` |
 | `POST /forget` | `name` (required) | `forgotten` (null if no such room) |
 | `GET /rooms` | | `{"rooms": {name: views}}` |
+| `POST /view` | | `view` (an id), `stamp_ns`, `brightness`: the current view from the navigation camera |
+| `POST /check` | `view`, `pose: [x, y, yaw]` of the camera | `agrees`, `here` (similarity there), `similarity`, `best` |
+| `POST /locate` | `views: [{view, from_base: [x, y, yaw]}]` | `pose` of the base, `score`, `lead` |
+
+The last three need the map's views (below); while they are being read the
+answer is `{"error": ..., "building": true}`.
 
 Room names match case- and space-insensitively ("Living Room" = "living room").
 
@@ -62,6 +71,17 @@ curl -s localhost:8182/rooms
 
 Each classify also publishes the result on the latched `/alfie/room` (String,
 "unknown" when unsure).
+
+## Where on the map
+
+`map_views.py` embeds the views RTAB-Map stored with the map
+(`~/alfie_maps/<map>.db`, read-only) with the same encoder, and finds where a
+new view fits. alfie_nav's localizer uses it at start-up and after Alfie has
+been carried. It gives a first guess, to about a metre; RTAB-Map does the rest.
+
+The first request after a start reads the views (1086 in 34 s, 2026-12-15) and
+keeps them in `<map>.views.npz`; later only new ones are read. How good it is:
+module doc of `map_views.py`.
 
 ## Scoring
 
@@ -100,10 +120,12 @@ alfie_agent `tools/room.py`).
 | `sim_threshold`, `margin` | 0.6, 0.08 | |
 | `max_exemplars_per_room` | 45 | Last 5 sweeps; oldest dropped |
 | `vault_root` | `~/obsidian` | |
+| `map`, `map_dir` | `nav_map` of the launch, `~/alfie_maps` | The map whose views `/check` and `/locate` use |
+| `nav_image_topic` | `/alfie/depth/left/image_resize` | What the map was built from; subscribed only while used |
 
 ## Tests
 
 ```bash
-cd src/alfie_room && python3 -m pytest -q test/test_room_store.py test/test_encoder_fit.py
+cd src/alfie_room && python3 -m pytest -q test/test_room_store.py test/test_encoder_fit.py test/test_map_views.py
 cd src/alfie_agent && python3 -m pytest -q test/test_room_tools.py   # with install/setup sourced
 ```

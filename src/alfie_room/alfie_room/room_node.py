@@ -1,7 +1,7 @@
 """
 room_node — on-demand visual room recognition service.
 
-Alfie has no map or metric localization, so "which room am I in?" is answered by
+Without rooms drawn on a map, "which room am I in?" is answered by
 *appearance*: does the current camera view look like a room he's been taught? This
 node owns that capability and exposes it to the conversation agent over a tiny
 local HTTP endpoint (mirroring how the agent already reaches the QMD search
@@ -31,6 +31,17 @@ What it does:
         -> remember those views (default: the current view) as that room.
       - ``POST /forget   {"name": ...}`` -> drop a room.
       - ``GET  /rooms`` -> the known-room list.
+    and, for alfie_nav's localizer, where on the map a view was taken
+    (map_views.py: matched against the views the map was built from, on the
+    left rectified eye ``nav_image_topic``, the picture RTAB-Map is given):
+      - ``POST /view  {}`` -> ``{"view": id, "stamp": s}``: embed the first
+        frame to arrive after the request.
+      - ``POST /check {"view": id, "pose": [x, y, yaw]}`` -> does it fit that
+        camera pose on the map?
+      - ``POST /locate {"views": [{"view": id, "from_base": [x, y, yaw]}]}``
+        -> the base pose several views agree on.
+    Until the map's views are embedded (once per map, about a minute) these
+    answer ``{"error": ..., "building": true}``.
   * Publishes a latched ``room`` String after each classify (telemetry / other
     consumers), and best-effort mirrors the known-room names into the Obsidian
     vault (``<vault_root>/alfie/rooms.md``) so the user can see what Alfie knows.
@@ -43,6 +54,7 @@ import itertools
 import json
 import os
 import threading
+import time
 from collections import OrderedDict
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -51,9 +63,11 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 
-from sensor_msgs.msg import CompressedImage
+import numpy as np
+from sensor_msgs.msg import CompressedImage, Image
 from std_msgs.msg import String
 
+from alfie_room.map_views import MapViews
 from alfie_room.room_store import RoomStore
 
 # Fallback source for the encoder when `model_path` is missing: the Transformers.js
@@ -69,6 +83,10 @@ MODEL_REPO_FILE = 'onnx/model.onnx'
 # worth leaves room for concurrent callers).
 MAX_CAPTURES = 64
 FRESH_FRAME_TIMEOUT_S = 1.0
+# The rectified eye (0.4 MB a frame, 7.5 Hz) is subscribed to only while views
+# are being asked for, and this long after.
+NAV_IMAGE_IDLE_S = 30.0
+NAV_FRAME_TIMEOUT_S = 3.0
 
 
 def _internet_available(host='huggingface.co', port=443, timeout=3.0):
@@ -123,6 +141,23 @@ class RoomNode(Node):
         self._capture_ids = itertools.count(1)
         self._capture_lock = threading.Lock()
 
+        # --- where on the map (map_views.py) -----------------------------------
+        self.map_name = self.declare_parameter('map', 'home').value
+        map_dir = self.declare_parameter('map_dir', '~/alfie_maps').value
+        self.nav_image_topic = self.declare_parameter(
+            'nav_image_topic', '/alfie/depth/left/image_resize').value
+        self.map_views = MapViews(
+            os.path.join(os.path.expanduser(map_dir), f'{self.map_name}.db'), meta)
+        self._map_thread = None
+        self._map_state = None           # None | 'building' | 'ready' | why not
+        self._map_retry = 0.0            # after a failure, not again before this
+        self._map_lock = threading.Lock()
+        self._nav_cv = threading.Condition()
+        self._nav_frame, self._nav_seq = None, 0
+        self._nav_sub, self._nav_used = None, 0.0
+        self._views = OrderedDict()      # id -> vec
+        self._view_ids = itertools.count(1)
+
         # --- encoder (lazy) ---------------------------------------------------
         self._encoder = None
         self._encoder_lock = threading.Lock()
@@ -142,6 +177,8 @@ class RoomNode(Node):
         cam_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.create_subscription(CompressedImage, self.left_topic,
                                  self._on_left, cam_qos)
+
+        self.create_timer(10.0, self._drop_nav_image)
 
         # Latched current-room telemetry so late subscribers still get the value.
         room_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
@@ -360,6 +397,119 @@ class RoomNode(Node):
         rooms = self.store.rooms()
         return {'rooms': rooms, 'known_rooms': sorted(rooms)}
 
+    # --- where on the map -----------------------------------------------------
+
+    def _on_nav_image(self, msg):
+        with self._nav_cv:
+            self._nav_frame = msg
+            self._nav_seq += 1
+            self._nav_cv.notify_all()
+
+    def _drop_nav_image(self):
+        with self._nav_cv:
+            if self._nav_sub is not None and time.monotonic() - self._nav_used > NAV_IMAGE_IDLE_S:
+                self.destroy_subscription(self._nav_sub)
+                self._nav_sub = self._nav_frame = None
+
+    def _nav_image(self):
+        """The first rectified frame to arrive from now on, or None."""
+        with self._nav_cv:
+            self._nav_used = time.monotonic()
+            if self._nav_sub is None:
+                # Reliable: best-effort loses most large frames between processes.
+                self._nav_sub = self.create_subscription(
+                    Image, self.nav_image_topic, self._on_nav_image,
+                    QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))
+            seq = self._nav_seq
+            if not self._nav_cv.wait_for(lambda: self._nav_seq > seq, timeout=NAV_FRAME_TIMEOUT_S):
+                return None
+            return self._nav_frame
+
+    def _load_map(self):
+        """Background: embed the map's views (from its cache where it can)."""
+        enc, err = self._get_encoder()
+        if enc is None:
+            self._map_state = err
+            return
+        try:
+            t0 = time.monotonic()
+
+            def progress(k, n):
+                if k == 1 or k % 200 == 0:
+                    self.get_logger().info(f'map {self.map_name!r}: embedding its views, {k}/{n}')
+            new = self.map_views.load(enc.embed_jpeg, stop=lambda: not rclpy.ok(),
+                                      progress=progress)
+            self._map_state = 'ready' if len(self.map_views) else 'the map has no views'
+            self.get_logger().info(f'map {self.map_name!r}: {len(self.map_views)} views to '
+                                   f'localize by ({new} new, {time.monotonic() - t0:.1f} s)')
+        except Exception as e:   # noqa: BLE001 - no map yet, or not RTAB-Map's
+            self._map_state = f'no views of map {self.map_name!r}: {e}'
+            self.get_logger().warn(self._map_state)
+
+    def _map_error(self):
+        """None when the map's views are ready, else the reply to give."""
+        with self._map_lock:
+            if self._map_state == 'ready':
+                return None
+            if self._map_thread is None or not self._map_thread.is_alive():
+                if self._map_state not in (None, 'building') and self._map_retry > time.monotonic():
+                    return {'error': self._map_state}
+                self._map_state, self._map_retry = 'building', time.monotonic() + 30.0
+                self._map_thread = threading.Thread(target=self._load_map, daemon=True)
+                self._map_thread.start()
+            return {'error': "the map's views are still being embedded", 'building': True}
+
+    def handle_view(self, body):
+        not_ready = self._map_error()
+        if not_ready:
+            return not_ready
+        msg = self._nav_image()
+        if msg is None:
+            return {'error': f'no frame on {self.nav_image_topic} within {NAV_FRAME_TIMEOUT_S:.0f} s '
+                             '(is alfie_depth running?)'}
+        if msg.encoding not in ('rgb8', 'bgr8'):
+            return {'error': f'{self.nav_image_topic} is {msg.encoding}, not rgb8'}
+        img = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step)
+        img = img[:, :msg.width * 3].reshape(msg.height, msg.width, 3)
+        if msg.encoding == 'rgb8':
+            img = img[:, :, ::-1]
+        vec = self._encoder.embed_bgr(np.ascontiguousarray(img))
+        with self._capture_lock:
+            vid = next(self._view_ids)
+            self._views[vid] = vec
+            while len(self._views) > MAX_CAPTURES:
+                self._views.popitem(last=False)
+        return {'view': vid, 'stamp': msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
+                'stamp_ns': msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec,
+                'brightness': round(float(img.mean()), 1)}
+
+    def _view_vec(self, vid):
+        with self._capture_lock:
+            if vid not in self._views:
+                raise KeyError(f'unknown or expired view id: {vid}')
+            return self._views[vid]
+
+    def handle_check(self, body):
+        not_ready = self._map_error()
+        if not_ready:
+            return not_ready
+        try:
+            return self.map_views.check(self._view_vec(body.get('view')),
+                                        [float(v) for v in body['pose'][:3]])
+        except (KeyError, TypeError, ValueError) as e:
+            return {'error': f'bad check request: {e}'}
+
+    def handle_locate(self, body):
+        not_ready = self._map_error()
+        if not_ready:
+            return not_ready
+        try:
+            views = [(self._view_vec(v['view']), [float(x) for x in v['from_base'][:3]])
+                     for v in body.get('views') or []]
+        except (KeyError, TypeError, ValueError) as e:
+            return {'error': f'bad locate request: {e}'}
+        return self.map_views.locate(views) or {'error': 'no views given'}
+
     # --- vault mirror (best-effort) ------------------------------------------
 
     def _write_rooms_md(self):
@@ -394,7 +544,9 @@ class RoomNode(Node):
     def _make_server(self):
         node = self
         routes = {'/capture': node.handle_capture, '/classify': node.handle_classify,
-                  '/teach': node.handle_teach, '/forget': node.handle_forget}
+                  '/teach': node.handle_teach, '/forget': node.handle_forget,
+                  '/view': node.handle_view, '/check': node.handle_check,
+                  '/locate': node.handle_locate}
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):  # silence default stderr logging
