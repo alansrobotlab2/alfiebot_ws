@@ -22,8 +22,10 @@ The Foxglove Map Editor panel talks to it over the bridge, std_msgs/String JSON:
                        "speck_max_cells": n, "base_rev": rev}
                       {"id", "action": "save_areas", "rooms": [...], "zones":
                        [...], "rooms_rev", "zones_rev"} (the revs loaded)
-                      {"id", "action": "go", "room": name}: a Nav2 goal at the
-                       room's best spot, on ``goal_pose``
+                      {"id", "action": "go", "room": name}: a Nav2 goal in the
+                       room (rooms.arrive), on ``goal_pose``. It is cancelled
+                       when he stops getting closer (progress.py); if he is not
+                       in the room then, ``areas`` has a warning that says so
                       {"id", "action": "stop"}: every Nav2 goal cancelled
                       {"id", "action": "localize"}: the localizer checks where
                        he is (its answer is on ``localization``)
@@ -44,8 +46,10 @@ import time
 
 import numpy as np
 import rclpy
+from action_msgs.msg import GoalStatus, GoalStatusArray
 from action_msgs.srv import CancelGoal
 from geometry_msgs.msg import PoseStamped
+from nav2_msgs.action import NavigateToPose
 from nav_msgs.msg import OccupancyGrid
 from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException
@@ -58,6 +62,10 @@ from tf2_ros import Buffer, TransformListener
 from alfie_nav import keepout as ko
 from alfie_nav import mapedit as me
 from alfie_nav import rooms as rm
+from alfie_nav.progress import Progress
+
+ACTIVE = (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING, GoalStatus.STATUS_CANCELING)
+TAKEN_S = 15.0       # Nav2 has this long to take a goal
 
 
 class MapFilter(Node):
@@ -95,7 +103,11 @@ class MapFilter(Node):
         self.pose_pub = self.create_publisher(PoseStamped, 'map_editor/pose', 1)
         self.create_subscription(OccupancyGrid, 'map', self._on_map, latched)
         self.create_subscription(String, 'map_editor/request', self._on_request, 10)
+        self.latched = latched
         self.create_timer(1.0, self._check_file)
+        self.trip, self.trip_subs = None, []     # the Go under way (_watch_trip)
+        self.trip_warning = None                 # how the last one failed
+        self.create_timer(1.0, self._check_trip)
         self.goal_pub = self.create_publisher(PoseStamped, 'goal_pose', 1)
         self.cancel_clis = [self.create_client(CancelGoal, f'{action}/_action/cancel_goal')
                             for action in ('navigate_to_pose', 'navigate_through_poses')]
@@ -240,7 +252,8 @@ class MapFilter(Node):
             'zones': [{'name': n, 'points': [list(p) for p in v]}
                       for n, v in sorted(self.zones.zones().items())],
             'rooms_rev': self.rooms.doc()['rev'], 'zones_rev': self.zones.rev(),
-            'warnings': list(self.area_warnings), 'error': self.rooms.error,
+            'warnings': self.area_warnings + ([self.trip_warning] if self.trip_warning else []),
+            'error': self.rooms.error,
         }
 
     def _save_areas(self, req):
@@ -279,15 +292,11 @@ class MapFilter(Node):
         why = self.why_not_go()
         if why:
             raise ValueError(why)
-        try:
-            tf = self.buffer.lookup_transform('map', self.base, Time())
-        except Exception as e:   # noqa: BLE001
-            raise ValueError("he doesn't know where he is on the map") from e
-        t, q = tf.transform.translation, tf.transform.rotation
-        robot = (t.x, t.y, math.atan2(2 * (q.w * q.z + q.x * q.y),
-                                      1 - 2 * (q.y * q.y + q.z * q.z)))
-        spots = rm.pick_spots(*self.planning, rooms[key]['points'], self.zones.zones(), robot,
-                              rooms[key]['spot'])
+        robot = self._pose()
+        if robot is None:
+            raise ValueError("he doesn't know where he is on the map")
+        spots = rm.arrive(*self.planning, rooms[key]['points'], self.zones.zones(), robot,
+                          rooms[key]['spot'])
         if not spots:
             raise ValueError(f'there is nowhere to stand in the {key} that he can get to '
                              '(walls, furniture or a no-go zone in the way)')
@@ -297,10 +306,97 @@ class MapFilter(Node):
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.pose.position.x, msg.pose.position.y = x, y
         msg.pose.orientation.z, msg.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
+        self._watch_trip(key)
         self.goal_pub.publish(msg)
         self.get_logger().info(f'map_filter: sent to the {key} at ({x:.2f}, {y:.2f}) '
                                'from the Map Editor')
         return {'goal': [round(x, 3), round(y, 3), round(yaw, 3)]}
+
+    def _pose(self):
+        """His (x, y, yaw) on the map, or None."""
+        try:
+            tf = self.buffer.lookup_transform('map', self.base, Time())
+        except Exception:   # noqa: BLE001 - no buffer, no TF yet, not localized
+            return None
+        t, q = tf.transform.translation, tf.transform.rotation
+        return t.x, t.y, math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+
+    # --- a Go under way -------------------------------------------------------------
+
+    def _watch_trip(self, room):
+        """Follow the goal about to be sent. Nav2 takes it from a topic, so it
+        is known by being newer than now. The action's topics are subscribed to
+        only meanwhile: its feedback comes at 100 Hz."""
+        self._end_trip()
+        self.trip = {'room': room, 'sent': self.get_clock().now().nanoseconds,
+                     't0': time.monotonic(), 'id': None, 'status': None, 'replaced': False,
+                     'progress': Progress(time.monotonic())}
+        self.trip_subs = [
+            self.create_subscription(GoalStatusArray, 'navigate_to_pose/_action/status',
+                                     self._on_trip_status, self.latched),
+            self.create_subscription(NavigateToPose.Impl.FeedbackMessage,
+                                     'navigate_to_pose/_action/feedback',
+                                     self._on_trip_feedback, 1)]
+
+    def _end_trip(self, warning=None):
+        self.trip = None
+        for sub in self.trip_subs:
+            self.destroy_subscription(sub)
+        self.trip_subs = []
+        if warning != self.trip_warning:
+            self.trip_warning = warning
+            self._publish_state()
+
+    def _on_trip_status(self, msg):
+        trip = self.trip
+        if trip is None:
+            return
+        for s in msg.status_list:
+            stamp, uuid = s.goal_info.stamp, bytes(s.goal_info.goal_id.uuid)
+            newer = stamp.sec * 1_000_000_000 + stamp.nanosec >= trip['sent']
+            if trip['id'] is None and newer:
+                trip['id'] = uuid
+            if uuid == trip['id']:
+                trip['status'] = s.status
+            elif trip['id'] is not None and newer and s.status in ACTIVE:
+                trip['replaced'] = True          # sent somewhere else meanwhile
+
+    def _on_trip_feedback(self, msg):
+        if self.trip is not None and bytes(msg.goal_id.uuid) == self.trip['id']:
+            self.trip['progress'].update(msg.feedback.distance_remaining, time.monotonic())
+
+    def _check_trip(self):
+        """Once a second: is he there, has he given up, or is he stuck?"""
+        trip, now = self.trip, time.monotonic()
+        if trip is None:
+            return
+        room, why = trip['room'], None
+        if trip['id'] is None:
+            if now - trip['t0'] > TAKEN_S:
+                self._end_trip(f"he didn't set off for the {room}: navigation did not take the goal")
+            return
+        if trip['replaced'] or trip['status'] in (GoalStatus.STATUS_SUCCEEDED,
+                                                  GoalStatus.STATUS_CANCELED):
+            self._end_trip()
+            return
+        if trip['status'] == GoalStatus.STATUS_ABORTED:
+            why = 'the way was blocked, or he got stuck'
+        elif trip['progress'].stuck(now):
+            why = "he got stuck and wasn't getting any closer"
+            req = CancelGoal.Request()
+            req.goal_info.goal_id.uuid = list(trip['id'])      # this one, nobody else's
+            if self.cancel_clis[0].service_is_ready():
+                self.cancel_clis[0].call_async(req)
+        if why is None:
+            return
+        pose, rooms = self._pose(), self.rooms.rooms()
+        if pose is not None and room in rooms and \
+                rm.room_at(rooms, pose[0], pose[1], edge_m=0.0) == room:
+            self.get_logger().info(f'map_filter: {why}, but he is in the {room}: that will do')
+            self._end_trip()
+        else:
+            self.get_logger().warn(f'map_filter: no way to the {room}: {why}')
+            self._end_trip(f"he couldn't get to the {room}: {why}")
 
     def _ask_localizer(self):
         if self.localize is None:
@@ -309,6 +405,7 @@ class MapFilter(Node):
         return {}
 
     def _stop(self):
+        self._end_trip()
         for cli in self.cancel_clis:
             if cli.service_is_ready():
                 cli.call_async(CancelGoal.Request())     # no id, no stamp: all goals

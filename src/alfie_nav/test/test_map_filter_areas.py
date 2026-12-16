@@ -2,6 +2,8 @@
 import json
 import math
 
+from action_msgs.msg import GoalStatus, GoalStatusArray
+from nav2_msgs.action import NavigateToPose
 from nav_msgs.msg import OccupancyGrid
 import numpy as np
 import pytest
@@ -22,6 +24,29 @@ class Tf:
         t.transform.translation.x = t.transform.translation.y = 1.0
         t.transform.rotation.w = 1.0
         return t
+
+
+class At(Tf):
+    """He stands at (x, y)."""
+
+    def __init__(self, x, y):
+        self.x, self.y = x, y
+
+    def lookup_transform(self, *a, **kw):
+        t = super().lookup_transform()
+        t.transform.translation.x, t.transform.translation.y = self.x, self.y
+        return t
+
+
+class Cancel:
+    def __init__(self):
+        self.sent = []
+
+    def service_is_ready(self):
+        return True
+
+    def call_async(self, req):
+        self.sent.append(req)
 
 
 class Pub:
@@ -149,3 +174,92 @@ def test_localize_needs_a_localizer(node):
     asked = []
     node.localize = lambda: asked.append(1)
     assert ask(node, action='localize')['ok'] and asked
+
+
+# --- a Go under way -------------------------------------------------------------------
+
+def status(node, *goals):
+    """What Nav2 says of its goals: (id byte, status, seconds after the Go)."""
+    m = GoalStatusArray()
+    for uid, st, after in goals:
+        g = GoalStatus()
+        g.goal_info.goal_id.uuid = [uid] * 16
+        ns = node.trip['sent'] + int(after * 1e9)
+        g.goal_info.stamp.sec, g.goal_info.stamp.nanosec = divmod(ns, 1_000_000_000)
+        g.status = st
+        m.status_list.append(g)
+    node._on_trip_status(m)
+
+
+def feedback(node, uid, left):
+    m = NavigateToPose.Impl.FeedbackMessage()
+    m.goal_id.uuid = [uid] * 16
+    m.feedback.distance_remaining = left
+    node._on_trip_feedback(m)
+
+
+def set_off(node):
+    ask(node, action='save_areas', rooms=[ROOM], zones=[])
+    node.cancel_clis = [Cancel()]
+    assert ask(node, action='go', room='kitchen')['ok']
+    status(node, (9, GoalStatus.STATUS_SUCCEEDED, -60), (1, GoalStatus.STATUS_EXECUTING, .1))
+    feedback(node, 1, 6.0)
+    feedback(node, 9, 1.0)                        # some other goal's
+    assert node.trip['id'] == bytes([1] * 16) and node.trip['progress'].best == 6.0
+
+
+def wait(node, seconds):
+    node.trip['progress'].since -= seconds
+
+
+def test_a_go_that_gets_nowhere_is_cancelled_and_said(node):
+    set_off(node)
+    wait(node, 30)
+    node._check_trip()
+    assert node.trip is not None and node.cancel_clis[0].sent == []
+    wait(node, 40)
+    node._check_trip()
+    (req,) = node.cancel_clis[0].sent
+    assert bytes(req.goal_info.goal_id.uuid) == bytes([1] * 16)        # this goal only
+    assert node.trip is None and node.trip_subs == []
+    assert "couldn't get to the kitchen" in state(node)['warnings'][0]
+    assert ask(node, action='go', room='kitchen')['ok'] and state(node)['warnings'] == []
+
+
+def test_stuck_in_the_room_is_arrived(node):
+    set_off(node)
+    node.buffer = At(5.5, 5.5)
+    wait(node, 70)
+    node._check_trip()
+    assert len(node.cancel_clis[0].sent) == 1 and node.trip is None
+    assert state(node)['warnings'] == []
+
+
+@pytest.mark.parametrize('goals, said', [
+    ([(1, GoalStatus.STATUS_SUCCEEDED, .1)], False),
+    ([(1, GoalStatus.STATUS_CANCELED, .1)], False),
+    ([(1, GoalStatus.STATUS_ABORTED, .1)], True),
+    # sent elsewhere meanwhile (by voice): Nav2 aborts this one for that
+    ([(1, GoalStatus.STATUS_ABORTED, .1), (2, GoalStatus.STATUS_EXECUTING, 5)], False)])
+def test_how_a_go_ends(node, goals, said):
+    set_off(node)
+    status(node, *goals)
+    node._check_trip()
+    assert node.trip is None and node.cancel_clis[0].sent == []
+    assert bool(state(node)['warnings']) == said
+
+
+def test_stop_ends_the_watching(node):
+    set_off(node)
+    ask(node, action='stop')
+    assert node.trip is None and len(node.cancel_clis[0].sent) == 1
+
+
+def test_nobody_took_the_goal(node):
+    ask(node, action='save_areas', rooms=[ROOM], zones=[])
+    ask(node, action='go', room='kitchen')
+    node._check_trip()
+    assert node.trip is not None
+    node.trip['t0'] -= 20
+    node._check_trip()
+    assert "didn't set off" in state(node)['warnings'][0]

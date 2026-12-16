@@ -22,13 +22,13 @@ class House(FakeWorld):
 
     drive_s = 0.05
 
-    def go(self, x, y, yaw, cancelled, timeout_s):
+    def go(self, x, y, yaw, cancelled):
         end = time.monotonic() + self.drive_s
         while time.monotonic() < end:
             if cancelled():
                 return 'cancelled'
             time.sleep(0.01)
-        return super().go(x, y, yaw, cancelled, timeout_s)
+        return super().go(x, y, yaw, cancelled)
 
     def at(self):
         return self.places.nearest(*self.robot[:2])[0]

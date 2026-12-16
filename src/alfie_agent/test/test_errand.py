@@ -39,6 +39,7 @@ class FakeWorld:
         self.goals, self.said, self.looks = [], [], []
         self.cancel = threading.Event()
         self.blocked = set()              # goal xy (rounded) that fail
+        self.stuck_at, self.why_stuck = None, "I got stuck and wasn't getting any closer"
         self.localize_after_looks = None
         self.started = False
         self.things = []                  # (label, x, y) the detector can see
@@ -59,12 +60,15 @@ class FakeWorld:
     def pose(self):
         return self.robot
 
-    def go(self, x, y, yaw, cancelled, timeout_s):
+    def go(self, x, y, yaw, cancelled):
         self.goals.append((round(x, 2), round(y, 2)))
         if cancelled():
             return 'cancelled'
         if (round(x, 1), round(y, 1)) in self.blocked:
             return 'the way was blocked'
+        if self.stuck_at is not None:             # gets this far and no further
+            self.robot = (*self.stuck_at, yaw)
+            return self.why_stuck
         self.robot = (x, y, yaw)
         return 'arrived'
 
@@ -543,15 +547,26 @@ def _square(x0, y0, x1, y1):
     return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
 
 
-def _drawn(tmp_path, *rooms):
-    """Places with rooms on an open 10 x 10 m floor."""
+def _drawn(tmp_path, *rooms, spots=None, world=None):
+    """Places with rooms on an open 10 x 10 m floor. ``world``: a list to put
+    the FakeWorld in, for places that know where he is."""
     import numpy as np
     from alfie_nav.rooms import MappedPlaces, RoomStore
     store = RoomStore(tmp_path / 'home.rooms.json')
-    store.save([{'name': n, 'points': p} for n, p in rooms])
+    store.save([{'name': n, 'points': p, 'spot': (spots or {}).get(n)} for n, p in rooms])
     grid = (np.zeros((200, 200), np.int8), (0.0, 0.0), 0.05)
     return MappedPlaces(tmp_path / 'home.places.json', store, ZoneStore(tmp_path / 'z.json'),
-                        grid=lambda: grid)
+                        grid=lambda: grid,
+                        robot=lambda: world[0].robot if world else None)
+
+
+def _house(tmp_path, *rooms, beings=(), start=(1.0, 1.0, 0.0), **kw):
+    """A FakeWorld whose rooms know where he stands."""
+    holder = []
+    world = FakeWorld(_drawn(tmp_path, *rooms, world=holder, **kw), beings)
+    world.robot = start
+    holder.append(world)
+    return world
 
 
 def _run(world, name, **args):
@@ -576,10 +591,92 @@ def test_a_room_answers_to_all_its_names_and_is_visited_once(tmp_path):
 
 def test_a_blocked_spot_is_not_the_whole_room(tmp_path):
     world = FakeWorld(_drawn(tmp_path, ('kitchen', _square(5, 5, 9, 9))))
-    first = world.places.poses('kitchen')[0]
+    first = world.places.arrive('kitchen')[0]
     world.blocked = {(round(first[0], 1), round(first[1], 1))}
     assert _run(world, 'go_to_place', place='kitchen') == "I'm in the kitchen."
     assert len(world.goals) == 2
+
+
+KITCHEN = ('kitchen', _square(5, 0, 9.5, 4))
+OFFICE = ('office', _square(0.2, 0, 3, 4))
+
+
+def test_he_stops_a_step_inside_a_room(tmp_path):
+    world = _house(tmp_path, KITCHEN)
+    assert _run(world, 'go_to_place', place='kitchen') == "I'm in the kitchen."
+    (x, _), = world.goals
+    assert 5.6 < x < 6.7
+    # from the other side he stops at the other side
+    world = _house(tmp_path, KITCHEN, start=(7.0, 9.0, 0.0))
+    _run(world, 'go_to_place', place='kitchen')
+    assert world.goals[0][1] > 2.3
+
+
+def test_he_goes_to_the_spot_he_was_given_and_nowhere_else(tmp_path):
+    world = _house(tmp_path, KITCHEN, spots={'kitchen': [9.0, 1.0, 0.0]})
+    _run(world, 'go_to_place', place='kitchen')
+    assert world.goals == [(9.0, 1.0)]
+    world = _house(tmp_path, KITCHEN, spots={'kitchen': [9.0, 1.0, 0.0]})
+    world.blocked = {(9.0, 1.0)}
+    assert "couldn't get to the kitchen" in _run(world, 'go_to_place', place='kitchen')
+    assert world.goals == [(9.0, 1.0)]
+
+
+def test_stuck_inside_the_room_is_arrived_and_he_stays_put(tmp_path):
+    world = _house(tmp_path, KITCHEN, spots={'kitchen': [9.0, 1.0, 0.0]})
+    world.stuck_at = (5.5, 2.0)
+    assert _run(world, 'go_to_place', place='kitchen') == "I'm in the kitchen."
+    assert world.goals == [(9.0, 1.0)] and world.robot[:2] == (5.5, 2.0)
+
+
+def test_stuck_outside_the_room_is_not(tmp_path):
+    world = _house(tmp_path, KITCHEN)
+    world.stuck_at = (4.5, 2.0)
+    assert "couldn't get to the kitchen" in _run(world, 'go_to_place', place='kitchen')
+    assert len(world.goals) == 2                 # a step in, then the open floor
+
+
+def test_being_stopped_is_not_arriving_nor_a_reason_to_try_elsewhere(tmp_path):
+    world = _house(tmp_path, KITCHEN)
+    world.stuck_at, world.why_stuck = (6.5, 2.0), errand.STOPPED
+    assert 'cancelled' in _run(world, 'go_to_place', place='kitchen')
+    assert len(world.goals) == 1
+
+
+def test_stuck_but_not_sure_where_he_is_is_not_arrived(tmp_path):
+    world = _house(tmp_path, KITCHEN)
+    world.stuck_at = (6.5, 2.0)
+    run = errand.ErrandRunner(world, world, world)
+    world._localized = False
+    assert run._drive(6.0, 2.0, 0.0, 'the kitchen', room='kitchen') != 'ok'
+
+
+def test_back_in_the_room_he_started_from_is_back(tmp_path):
+    world = _house(tmp_path, KITCHEN, OFFICE, beings=[('Danny', 'person', 6.5, 2.0)])
+    real_go = world.go
+
+    def go(x, y, yaw, cancelled):
+        if x < 3:                                # the way back ends just inside the office
+            world.stuck_at = (2.8, 2.0)
+        return real_go(x, y, yaw, cancelled)
+    world.go = go
+    assert _run(world, 'look_for', who='Danny', place='kitchen') == 'Danny is in the kitchen.'
+    assert world.robot[:2] == (2.8, 2.0)
+
+
+def test_finding_someone_starts_at_the_door(tmp_path):
+    """In view from there: he does not go to the spot first."""
+    world = _house(tmp_path, KITCHEN, beings=[('Danny', 'person', 6.8, 1.6)],
+                   spots={'kitchen': [9.0, 1.0, 0.0]})
+    assert _run(world, 'look_for', who='Danny', place='kitchen') == 'Danny is in the kitchen.'
+    assert 5.6 < world.goals[0][0] < 6.7 and (9.0, 1.0) not in world.goals
+
+
+def test_finding_someone_goes_further_in_when_nobody_is_in_view(tmp_path):
+    world = _house(tmp_path, KITCHEN, spots={'kitchen': [9.0, 1.0, 0.0]})
+    said = _run(world, 'look_for', who='Danny', place='kitchen')
+    assert "didn't see Danny" in said
+    assert 5.6 < world.goals[0][0] < 6.7 and world.goals[1] == (9.0, 1.0)
 
 
 def test_patrol_visits_small_rooms_next_to_each_other(tmp_path):

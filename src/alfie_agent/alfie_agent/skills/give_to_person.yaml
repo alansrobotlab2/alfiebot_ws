@@ -8,6 +8,7 @@ description: >-
   unless the user names a room: you then look where they were last seen.
 triggers: [give, hand, deliver]
 match: '\b(give|take|bring|hand) (it|this|that|them|the( \w+){1,2}) to (?!me\b|us\b|the\b|my\b|our\b)\w+'
+limit_s: 1200
 params:
   who: {type: string, description: the person's name}
   place: {type: string, default: "", description: room to look in; empty = where they were last seen}

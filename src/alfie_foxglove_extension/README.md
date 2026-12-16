@@ -218,8 +218,9 @@ no-go zones"):
   the whole area. Rooms may overlap; the smallest one at a point counts.
 - In the list: **Go** sends him to the saved room (he starts driving once you
   confirm), **Stop** cancels where he is going, **Set spot** chooses where he
-  stands and which way he faces. Without a spot he picks open floor near the
-  middle, clear of furniture and zones.
+  stands and which way he faces. Without a spot he stops about a metre in
+  from where he enters, clear of furniture and zones. If he gets stuck he stops
+  trying after a minute; a banner says so unless he is in the room by then.
 - **Save** writes `<map>.rooms.json` and `<map>.keepout.json` beside the map;
   zones are in force within a second or two. A banner says so if Nav2's mask
   does not have a saved zone. Unsaved zones stop nobody.

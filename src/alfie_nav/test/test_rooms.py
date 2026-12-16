@@ -194,6 +194,79 @@ def test_the_chosen_spot_comes_first_unless_a_zone_covers_it():
     assert got and all(not (x > 7 and y < 1) for x, y, _ in got)
 
 
+# --- going into a room --------------------------------------------------------------------
+
+OFFICE = square(4.1, 0, 8, 4)
+
+
+def test_he_stops_a_step_inside_the_door_facing_in():
+    data = house()
+    x, y, yaw = rm.arrive(data, (0, 0), RES, OFFICE, robot=(1, 1, 0))[0]
+    assert 4.1 + .6 < x < 4.1 + 1.7 and 1 < y < 3           # the door is at x 4, y 1.5..2.5
+    assert abs(yaw) < math.radians(45)                      # on into the room
+    assert clearance(data, x, y) >= rm.STAND_CLEAR_M - RES
+
+
+def test_he_stops_by_the_door_he_comes_through():
+    data = house()
+    col = int(4 / RES)
+    data[int(1.5 / RES):int(2.5 / RES), col:col + 2] = 100      # two doors, at the ends
+    data[int(.3 / RES):int(1.2 / RES), col:col + 2] = 0
+    data[int(2.8 / RES):int(3.7 / RES), col:col + 2] = 0
+    low = rm.arrive(data, (0, 0), RES, OFFICE, robot=(2, .7, 0))[0]
+    high = rm.arrive(data, (0, 0), RES, OFFICE, robot=(2, 3.3, 0))[0]
+    assert low[1] < 1.9 and high[1] > 2.1 and low[0] < 5.8 and high[0] < 5.8
+
+
+def test_an_island_in_the_middle_does_not_matter():
+    data = house()
+    data[int(1.0 / RES):int(3.0 / RES), int(5.7 / RES):int(7.0 / RES)] = 100
+    x, y, _ = rm.arrive(data, (0, 0), RES, OFFICE, robot=(1, 1, 0))[0]
+    assert 4.7 < x < 5.5 and clearance(data, x, y) >= rm.TIGHT_CLEAR_M
+
+
+def test_his_spot_is_the_only_place_he_goes_unless_a_zone_covers_it():
+    data, spot = house(), [7.5, .5, 1.57]
+    assert rm.arrive(data, (0, 0), RES, OFFICE, robot=(1, 1, 0), spot=spot) == [tuple(spot)]
+    got = rm.arrive(data, (0, 0), RES, OFFICE, {'z': square(7, 0, 8, 1)}, (1, 1, 0), spot)
+    assert got[0][0] < 5.8 and tuple(spot) not in got
+
+
+def test_looking_for_someone_starts_at_the_door_and_goes_on_to_the_spot():
+    data, spot = house(), [7.5, .5, 1.57]
+    got = rm.arrive(data, (0, 0), RES, OFFICE, robot=(1, 1, 0), spot=spot, looking=True)
+    assert got[0][0] < 5.8 and got[1] == tuple(spot) and len(got) > 2
+
+
+def test_in_the_room_already_he_stays():
+    me_ = (6.5, 2.5, .3)
+    assert rm.arrive(house(), (0, 0), RES, OFFICE, robot=me_)[0] == me_
+    # in the doorway he is not: a step further in
+    assert rm.arrive(house(), (0, 0), RES, OFFICE, robot=(4.2, 2, 0))[0][0] > 4.2 + .6
+
+
+def test_a_way_that_cuts_the_corner_of_a_room_is_not_the_way_in():
+    """The outline reaches through the door: he is in when he stays in."""
+    data = house()
+    ell = [[2, 1], [2.6, 1], [2.6, 3.9], [4.1, 3.9], [4.1, 0], [8, 0], [8, 4], [2, 4]]
+    x, _, _ = rm.arrive(data, (0, 0), RES, ell, robot=(1, 2, 0))[0]
+    assert x > 4.6
+
+
+def test_a_room_too_shallow_for_a_step_uses_its_open_floor():
+    data = house()
+    strip = square(4.1, 0, 4.9, 4)
+    got = rm.arrive(data, (0, 0), RES, strip, robot=(1, 1, 0))
+    assert got and all(4.1 < x < 4.9 for x, _, _ in got)
+
+
+def test_no_way_in_is_nowhere_to_go_and_no_robot_is_no_step():
+    data = house()
+    assert rm.arrive(data, (0, 0), RES, square(8.1, 0, 12, 4), robot=(1, 1, 0)) == []
+    assert rm.arrive(data, (0, 0), RES, OFFICE)[0][:2] == \
+        rm.pick_spots(data, (0, 0), RES, OFFICE)[0][:2]
+
+
 # --- rooms as places --------------------------------------------------------------------
 
 def mapped(tmp_path, grid=True, robot=(1, 1, 0)):
@@ -267,6 +340,18 @@ def test_no_way_in_still_gives_nav2_something_to_fail_on(tmp_path):
     places, _, _ = mapped(tmp_path)
     (x, y, _), = places.poses('garage')
     assert rm.contains(square(8.1, 0, 12, 4), x, y)
+
+
+def test_places_know_how_to_arrive(tmp_path):
+    places, _, _ = mapped(tmp_path)
+    places.add('the couch', 1.0, 3.0, 0.0)
+    assert 4.7 < places.arrive('the office')[0][0] < 5.8          # a step in, not the middle
+    assert places.arrive('couch') == [(1.0, 3.0, 0.0)]
+    assert len(places.arrive('office', looking=True)) > len(places.arrive('office')[:1])
+    (x, y, _), = places.arrive('garage')                          # no way in: Nav2 says why
+    assert rm.contains(square(8.1, 0, 12, 4), x, y)
+    blind, _, _ = mapped(tmp_path, grid=False)
+    assert blind.arrive('office') == blind.poses('office')
 
 
 def test_without_a_grid_rooms_still_have_names_and_a_middle(tmp_path):

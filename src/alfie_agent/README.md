@@ -585,7 +585,7 @@ word, the e-stop, VR takeover and the time limit (15 min, or the skill's
 | "Check the house" | `check_house` | every room (2.5 m rule as `tell_everyone`), a full head sweep in each, comes back: "the family room: Danny and Gracie; the kitchen: someone I didn't recognize" |
 
 **Without a room**, a `find` starts where the person or dog was last seen,
-then tries every other place on the map, nearest first, one spot each
+then tries every other place on the map, nearest first, up to two spots each
 ("I looked all around the house and didn't see Gracie").
 
 **Whole bodies** (alfie_senses `bodies`): a body counts as a person for
@@ -640,8 +640,15 @@ for people, tilted down for dogs) and watches at each stop for the face or
 dog to be recognized. Faces are recognized out to about 1.5 m only, so a face
 or dog seen but not recognized is placed on the map with the depth image and
 Alfie walks up to 1.1 m from it to look again. A box whose real size (from
-depth) can't be a face or a dog is ignored. Then the place's other taught
-spots, up to 3. Found: he walks up, faces them and speaks.
+depth) can't be a face or a dog is ignored. He looks from a step inside the
+room first and goes further in only if they are not in view: to the room's set
+spot, then open floor, up to 3 places in all (a taught place: its other spots).
+Found: he walks up, faces them and speaks.
+
+**Going into a room**: to its set spot, else a step inside (alfie_nav README,
+"Rooms and no-go zones"). Stuck on the way but inside the room counts as
+there. `find_object` goes to the set spot or the middle instead, since small
+things are only recognized near by.
 
 **What it needs** (each missing piece is a clear refusal the LLM passes on):
 

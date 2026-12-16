@@ -129,7 +129,7 @@ export function AreaList(props: AreaListProps): ReactElement {
                         </button>
                         <button
                           className={`me-btn${placingSpot ? " on" : ""}`}
-                          title="Where to stand in this room: press on the map and drag the way he should face. Without one he picks open floor near the middle."
+                          title="Where to stand in this room: press on the map and drag the way he should face. Without one he stops about a metre in from where he enters."
                           onClick={() => {
                             props.onPlaceSpot(a.id);
                           }}

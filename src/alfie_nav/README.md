@@ -176,14 +176,27 @@ Both are outlines on the map, drawn in the Foxglove **Map Editor** panel
 with the Save button.
 
 - **Rooms** (`rooms.py`) are kept in `~/alfie_maps/<map>.rooms.json`. Nobody
-  has to teach them: going to a room means going to a spot inside its outline
-  where he can stand, picked when he is sent (`pick_spots`): on the planning
-  map, 0.35 m clear of walls and furniture (0.22 m if the room has nothing
-  better), outside the no-go zones, on floor connected to where he is, near the
-  middle. Further spots, up to four in all and at least 1.2 m apart, are tried
-  when the first is blocked. A spot set in the panel comes first, unless a
-  no-go zone covers it. Names errands use as words (`all`, `everything`,
+  has to teach them. Names errands use as words (`all`, `everything`,
   `start`, `previous`, `pointed`) are refused.
+- **Where he stops in a room** (`arrive`), worked out when he is sent:
+  - At the spot set in the panel, if there is one, and nowhere else (unless a
+    no-go zone covers it).
+  - Otherwise a step inside: about 1 m (0.7-1.6 m) in from where his way there
+    enters the outline, facing on into the room. The way is searched on the
+    planning map with the costs Nav2's planner uses. If that place is taken, or
+    the room is too shallow for it, open floor near the middle (`pick_spots`).
+    In the room already, he stays where he is.
+  - Looking for someone: the step inside first, even with a spot set, then the
+    spot, then open floor further in, at least 1.2 m apart.
+
+  Every place but a set spot is 0.35 m clear of walls and furniture (0.22 m if
+  there is nothing better), outside the no-go zones and on floor connected to
+  where he is.
+- **Stuck on the way** (`progress.py`): a drive is given up when the path left
+  has not become 0.25 m shorter for 60 s, however long it has taken so far. If
+  he is inside the room by then, he has arrived and stays there. This goes for
+  the agent's drives and for **Go** in the panel, not for goals sent from
+  elsewhere (the 3D panel, RViz): those end when Nav2's retries do.
 - The agent has rooms and taught places as one list (`MappedPlaces`): "go to
   the kitchen", patrols, "is Gracie in the kitchen", where things and people
   were last seen, and "which room are we in?" all go by the outlines. A point
@@ -348,8 +361,8 @@ pose restore of "After carrying him":
   passes only zero.
 
 A goal that fails (a closed door, a blocked hallway) is reported by the agent
-as "the way was blocked, maybe a closed door, or I got stuck", and errands try
-the place's other spots.
+as "the way was blocked, maybe a closed door, or I got stuck", unless he is in
+the room he was sent to (see "Rooms and no-go zones").
 
 One step (0.15-0.18 m) is not caught: the 0.35 m threshold is two stair steps.
 It cannot simply be lowered. Re-measured 2026-12-07 on the full-resolution
@@ -418,7 +431,7 @@ only while subscribed). The actions:
 |---|---|
 | `save` | the edits and speck size (`edits`, `speck_max_cells`, `base_rev`; a stale `base_rev` is refused) |
 | `save_areas` | all rooms and no-go zones at once (`rooms`, `zones`, `rooms_rev`, `zones_rev`) |
-| `go` | a Nav2 goal at the room's best spot (`room`), on `goal_pose` |
+| `go` | a Nav2 goal in the room (`room`), on `goal_pose`. Cancelled when he stops getting closer; if he is not in the room then, `areas.warnings` says so |
 | `stop` | every Nav2 goal cancelled |
 | `localize` | the localizer checks where he is |
 

@@ -41,7 +41,8 @@ from tf2_ros import Buffer, TransformException, TransformListener
 
 from alfie_msgs.msg import Bodies, Faces, Pets
 from alfie_agent import head_motion as hm
-from alfie_agent.errand import Sighting, match_name
+from alfie_agent.errand import Sighting, STOPPED, match_name
+from alfie_nav.progress import Progress
 
 WIDE_HFOV_DEG = 104.0
 GUESS_M = 2.0              # distance assumed when depth has nothing at a box
@@ -306,23 +307,37 @@ class Navigation:
         if handle is not None:
             handle.cancel_goal_async()
 
-    def go(self, x, y, yaw, cancelled, timeout_s):
-        """Drive to (x, y, yaw) on the map. Blocks the calling (task) thread."""
+    def go(self, x, y, yaw, cancelled):
+        """Drive to (x, y, yaw) on the map, for as long as he keeps getting
+        closer (alfie_nav progress.py). Blocks the calling (task) thread.
+        'arrived', 'cancelled' (by ``cancelled``), STOPPED, or why not."""
         if not self.client.wait_for_server(timeout_sec=2.0):
             return "navigation isn't running"
         goal = self._goal(x, y, yaw)
         self.node.get_logger().info(f'nav: goal ({x:.2f}, {y:.2f}, {math.degrees(yaw):.0f} deg)')
-        why, res = self._run_action(self.client, goal, cancelled, timeout_s)
+        progress = Progress(time.monotonic())
+
+        def feedback(msg):
+            progress.update(msg.feedback.distance_remaining, time.monotonic())
+
+        why, res = self._run_action(
+            self.client, goal, cancelled, feedback=feedback,
+            give_up=lambda: "I got stuck and wasn't getting any closer"
+            if progress.stuck(time.monotonic()) else None)
         if why != 'failed':
+            if why not in ('arrived', 'cancelled'):
+                left = 'no path' if progress.best is None else f'{progress.best:.1f} m left'
+                self.node.get_logger().warn(f'nav: gave up on ({x:.2f}, {y:.2f}), {left}: {why}')
             return why
         msg = getattr(res.result, 'error_msg', '') if res is not None else ''
         return ('the way was blocked, maybe a closed door, or I got stuck'
                 + (f' ({msg})' if msg else ''))
 
     @staticmethod
-    def _run_action(client, goal, cancelled, timeout_s, feedback=None):
+    def _run_action(client, goal, cancelled, timeout_s=math.inf, feedback=None, give_up=None):
         """Send a goal and wait for its end: ('arrived' | 'cancelled' | 'failed'
-        | why not, the result response or None)."""
+        | why not, the result response or None). ``give_up()`` says why to
+        stop waiting, or None."""
         sent = client.send_goal_async(goal, feedback_callback=feedback)
 
         def drop(fut):             # given up on before the server answered it
@@ -342,20 +357,21 @@ class Navigation:
         result = handle.get_result_async()
         deadline = time.monotonic() + timeout_s
         while not result.done():
-            if cancelled() or time.monotonic() > deadline:
-                timed_out = not cancelled()
+            why = 'cancelled' if cancelled() else \
+                'it took too long' if time.monotonic() > deadline else give_up and give_up()
+            if why:
                 stop = handle.cancel_goal_async()
                 end = time.monotonic() + 3.0
                 while not stop.done() and time.monotonic() < end:
                     time.sleep(0.05)
-                return ('it took too long' if timed_out else 'cancelled'), None
+                return why, None
             time.sleep(0.1)
         res = result.result()
         status = res.status if res is not None else GoalStatus.STATUS_UNKNOWN
         if status == GoalStatus.STATUS_SUCCEEDED:
             return 'arrived', res
         if status == GoalStatus.STATUS_CANCELED:
-            return 'navigation was cancelled', res
+            return STOPPED, res
         return 'failed', res
 
     # --- small moves: no map, no planning ---------------------------------------------

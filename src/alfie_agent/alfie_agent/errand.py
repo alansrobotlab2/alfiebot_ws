@@ -7,7 +7,8 @@ Gracie is in the kitchen" are errands: skills of kind ``errand``
 
 Steps (``say`` templates take {who}, {place}, {message}):
 
-    go: "{place}"     drive to a named place (its most central spot). An empty
+    go: "{place}"     drive to a named place (a room: its set spot, else a step
+                      inside; stuck but inside it is there too). An empty
                       place means "where {who} was last seen".
     find: "{who}"     look for a known person (face) or pet: sweep the head all
                       the way around, walk up to anyone/any dog not yet
@@ -65,7 +66,7 @@ the same against the real robot (navigation.py, Body) and against the fakes in
 test/test_errand.py:
 
     nav   ready() -> None | why not; pose() -> (x, y, yaw) | None;
-          go(x, y, yaw, cancelled, timeout_s) -> 'arrived' | 'cancelled' | why not
+          go(x, y, yaw, cancelled) -> 'arrived' | 'cancelled' | why not
           (``cancelled()`` -> bool is polled);
           can_nudge() -> None | why not; nudge('back' | 'forward' | 'turn',
           metres or rad CCW+, cancelled) -> (as go, how far he got);
@@ -115,9 +116,10 @@ RECOGNIZE_S = {'person': 4.0, 'pet': 6.0, None: 6.0}
 STANDOFF_M = 1.1          # stop this far from someone we walk up to
 NEAR_ENOUGH_M = 1.8       # closer than this: don't drive, just look
 SAME_M = 0.8              # candidates closer than this are the same one
-MAX_SPOTS = 3             # spots of a place to search from
+MAX_SPOTS = 3             # spots of a place to go to, or to search from
+HOUSE_SPOTS = 2           # ... in each room when looking all over the house
 MAX_CANDIDATES = 4        # unrecognized people/dogs to walk up to per spot
-GO_TIMEOUT_S = 150.0
+STOPPED = 'navigation was cancelled'     # by someone else: Stop in the Map Editor, the e-stop
 HEAD_TIMEOUT_S = 5.0
 LOCALIZE_DWELL_S = 1.5    # per head stop while waiting for RTAB-Map to recognize the place
 LOCALIZE_MAX_S = 120.0    # the localizer looks round up to three times
@@ -220,6 +222,7 @@ def prepare(plan, nav, eyes):
     args = dict(plan.get('args') or {})
     ctx = {k: str(v) for k, v in args.items() if isinstance(v, (str, int, float))}
     kinds = [next(iter(s)) for s in plan['steps']]
+    ctx['looking'] = 'find' in kinds      # for someone: how to go into a room
     if any(k in MAPPED for k in kinds):
         why = nav.ready()
         if why:
@@ -457,30 +460,52 @@ class ErrandRunner:
 
     # --- steps --------------------------------------------------------------------
 
-    def _drive(self, x, y, yaw, what):
+    def _drive(self, x, y, yaw, what, room=None):
+        """'ok', None (cancelled) or why not. Stuck on the way but inside
+        ``room`` is there too: someone who can't get to the far side of the
+        kitchen is still in the kitchen."""
         self.act.stage(f'driving to {what}')
-        res = self.nav.go(x, y, yaw, self.act.cancelled, GO_TIMEOUT_S)
+        res = self.nav.go(x, y, yaw, self.act.cancelled)
         if res == 'arrived':
             return 'ok'
         if res == 'cancelled':
             return None
+        if room and res != STOPPED and self._inside(room):
+            self.act.log(f'{what}: {res}; in the {room} all the same, so staying here')
+            return 'ok'
         return f"I couldn't get to {what} ({res})"
+
+    def _inside(self, room):
+        """Is he in the room drawn as ``room``, and sure of it?"""
+        pose = self.nav.pose() if self.nav.localized() else None
+        in_room = getattr(self.nav.places, 'in_room', None)
+        if pose is None or in_room is None or not in_room(room, pose[0], pose[1]):
+            return False
+        # A pantry drawn inside the kitchen is the pantry.
+        return self.nav.places.room_here(pose[0], pose[1]) == self.nav.places.resolve(room)
 
     def _go_place(self, ctx):
         if ctx.get('pointed') is not None:
             return self._approach(ctx['pointed'], 'where you pointed',
                                   standoff=POINTED_STANDOFF_M,
                                   near_enough=POINTED_STANDOFF_M + 0.3)
+        # Where to stop depends on where he comes from, so it is asked now.
+        place = ctx.get('place')
+        if place and self.nav.places.knows(place):
+            ctx['spots'] = self.nav.places.arrive(place, looking=bool(ctx.get('looking')))
         spots = ctx.get('spots') or []
         if not spots:
-            return f"I don't know where the {ctx.get('place')} is"
+            return f"I don't know where the {place} is"
         why = None
-        for x, y, yaw in spots[:MAX_SPOTS]:     # the central spot, else another
-            why = self._drive(x, y, yaw, f"the {ctx['place']}")
+        for spot in spots[:MAX_SPOTS]:
+            if why is not None:
+                self.act.log(f'{why}; trying another spot')
+            why = self._drive(*spot, f'the {place}', room=place)
             if why in ('ok', None):
-                ctx['at_spot'] = (x, y, yaw)
+                ctx['at_spot'] = self.nav.pose() or spot
                 return why
-            self.act.log(f'{why}; trying another spot')
+            if STOPPED in why:
+                return why
         return why
 
     def _block(self, name, ctx):
@@ -536,7 +561,9 @@ class ErrandRunner:
         origin = ctx.get('previous_origin' if previous else 'origin')
         if origin is None:
             return "I don't remember where I came from" if previous else 'ok'
-        return self._drive(*origin, 'where you sent me from' if previous else 'where I started')
+        room_here = getattr(self.nav.places, 'room_here', None)
+        return self._drive(*origin, 'where you sent me from' if previous else 'where I started',
+                           room=room_here(origin[0], origin[1]) if room_here else None)
 
     def _mark(self, name, ctx):
         pose = self.nav.pose()
@@ -609,17 +636,17 @@ class ErrandRunner:
         try:
             for i, place in enumerate(places):
                 if i > 0:
-                    spots = self.nav.places.poses(place)
+                    spots = self.nav.places.arrive(place, looking=True)
                     if not spots:
                         continue
-                    res = self._drive(*spots[0], f'the {place}')
+                    res = self._drive(*spots[0], f'the {place}', room=place)
                     if res is None:
                         return None
                     if res != 'ok':
                         self.act.log(f'{res}; skipping the {place}')
                         continue
-                    ctx.update(place=place, spots=spots, at_spot=spots[0])
-                got = self._search_place(ctx, MAX_SPOTS if len(places) == 1 else 1)
+                    ctx.update(place=place, spots=spots, at_spot=self.nav.pose() or spots[0])
+                got = self._search_place(ctx, MAX_SPOTS if len(places) == 1 else HOUSE_SPOTS)
                 if got:
                     # Where they really are: we may have walked up to them
                     # through a doorway into the next room.
@@ -635,18 +662,25 @@ class ErrandRunner:
             self.eyes.stop()
 
     def _search_place(self, ctx, max_spots):
+        """From where he stopped, a step inside the room, then from further in."""
         who, kind = ctx['who'], ctx.get('kind')
         here = ctx.get('at_spot') or self.nav.pose()
         spots = [here] + [s for s in (ctx.get('spots') or [])
                           if here is None or math.hypot(s[0] - here[0], s[1] - here[1]) > 1.0]
-        checked = []
+        checked, looked = [], None
         for i, spot in enumerate(spots[:max_spots]):
             if i > 0:
                 res = self._drive(*spot, f"another spot in the {ctx.get('place')}")
                 if res is None:
                     return None
                 if res != 'ok':
-                    continue
+                    # As far as he got is worth a look too, if he got anywhere.
+                    self.act.log(res)
+                    pose = self.nav.pose()
+                    if STOPPED in res or pose is None or looked is None or \
+                            math.hypot(pose[0] - looked[0], pose[1] - looked[1]) < 1.0:
+                        continue
+            looked = self.nav.pose()
             self.act.stage(f'looking for {who}')
             hit, candidates = self._sweep(who, kind)
             if hit is None:
@@ -1010,7 +1044,7 @@ class ErrandRunner:
             if not self._drawn(name) and any(
                     math.hypot(spot[0] - v[0], spot[1] - v[1]) < TOUR_SKIP_M for v in spots):
                 continue
-            res = self._drive(*spot, f'the {name}')
+            res = self._drive(*self.nav.places.arrive(name)[0], f'the {name}', room=name)
             if res is None:
                 return None
             if res != 'ok':
@@ -1086,7 +1120,8 @@ class ErrandRunner:
                 spots = self.nav.places.poses(place)
                 if not spots:
                     continue
-                res = self._drive(*spots[0], f'the {place}')
+                # Not from the door: small things are only recognized near by.
+                res = self._drive(*spots[0], f'the {place}', room=place)
                 if res is None:
                     return None
                 if res != 'ok':
@@ -1160,7 +1195,7 @@ class ErrandRunner:
                         math.hypot(spots[0][0] - v[0], spots[0][1] - v[1]) < TOUR_SKIP_M
                         for v in visited)):
                     continue
-                res = self._drive(*spots[0], f'the {name}')
+                res = self._drive(*self.nav.places.arrive(name)[0], f'the {name}', room=name)
                 if res is None:
                     return None
                 if res != 'ok':

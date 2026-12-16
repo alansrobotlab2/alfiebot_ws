@@ -9,6 +9,7 @@ description: >-
   done". Leave place empty unless the user names a room.
 triggers: [ask, question, whether, answer]
 match: '\bask (?!me\b|us\b|you\b|lloyd\b|a\b)\w+'
+limit_s: 1200
 params:
   who: {type: string, description: the person's name}
   question: {type: string, description: "the question as you'll say it to them, e.g. 'Mom asks: would you like pizza?'"}

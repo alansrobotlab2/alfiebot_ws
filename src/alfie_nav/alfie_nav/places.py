@@ -122,6 +122,12 @@ class PlaceStore:
         key = self.resolve(name)
         return [] if key is None else self._taught(key)
 
+    def arrive(self, name, looking=False):
+        """[(x, y, yaw)] to drive to when sent to a place now, in the order to
+        try them; ``looking`` for someone there. For a taught place its poses;
+        a room on the map has more to say (rooms.py)."""
+        return self.poses(name)
+
     def _taught(self, key):
         """``poses`` of the place stored as exactly ``key``."""
         with self._lock:

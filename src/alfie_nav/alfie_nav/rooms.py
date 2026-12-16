@@ -19,8 +19,15 @@ has been rebuilt they mean nothing, so they are left out until saved again.
 
 Going to a room is going to a place inside its outline where Alfie can stand
 (``pick_spots``): clear of walls and furniture on the planning map, outside
-the no-go zones, connected to where he is, near the middle of the room. So a
-room works without him ever having been taught it, and follows the map.
+the no-go zones, connected to where he is. So a room works without him ever
+having been taught it, and follows the map. Which place (``arrive``):
+
+- the user's own ``spot``, when there is one, and nowhere else;
+- else about a metre in from where his way there enters the room
+  (``step_in``), as people do: the middle of a room is often a table or an
+  island, and the far side of one is a long way round;
+- to look for someone he steps in first even when there is a spot, and the
+  spot and the open floor further in (``pick_spots``) come after that.
 
 ``MappedPlaces`` is the PlaceStore (places.py) with the rooms in it: the same
 ``names`` / ``resolve`` / ``poses`` / ``nearest``, so errands, patrols, object
@@ -35,7 +42,8 @@ import threading
 import time
 
 import numpy as np
-from scipy import ndimage
+from scipy import ndimage, sparse
+from scipy.sparse.csgraph import dijkstra
 
 from alfie_nav import keepout, mapedit
 from alfie_nav.places import NEAR_M, PlaceStore, _stamp_of, normalize
@@ -46,6 +54,9 @@ PASS_CLEAR_M = 0.17      # he fits through (nav2.yaml: the footprint's inscribed
 OPEN_ENOUGH_M = 0.8      # more open than this is no better
 SPOT_APART_M = 1.2       # spots of one room are this far apart
 MAX_SPOTS = 4
+STEP_IN_M = 1.0          # he stops this far into a room, along his way in ...
+STEP_IN_RANGE_M = (0.7, 1.6)    # ... or somewhere in this stretch, where it is more open
+INSIDE_M = 0.5           # this far inside the outline he is in the room, not in its doorway
 ROBOT_NEAR_M = 0.6       # the floor he stands on may be unseen: start within this
 EDGE_M = 0.5             # this close outside an outline (a wall, a doorway) is still the room
 MIN_AREA_M2 = 0.05
@@ -264,7 +275,83 @@ def room_at(rooms, x, y, edge_m=EDGE_M):
 
 # --- where to stand -------------------------------------------------------------------------
 
-def pick_spots(data, origin, res, points, zones=None, robot=None, spot=None, n=MAX_SPOTS):
+class _Floor:
+    """The planning grid as seen from one room: where he can pass and stand."""
+
+    def __init__(self, data, origin, res, points, zones=None, robot=None):
+        self.origin, self.res, self.shape = origin, res, data.shape
+        self.blocked = keepout.mask_on(zones or {}, origin, res, data.shape)
+        lethal = (data >= 100) | self.blocked
+        self.room = keepout.mask_on({'room': points}, origin, res, data.shape)
+        self.wall_m = self._far_from(lethal)
+        self.passable = (data >= 0) & ~lethal & (self.wall_m >= PASS_CLEAR_M)
+        self.start = None            # the passable cell he is at
+        if robot is not None:
+            jj, ii = np.nonzero(self.passable)
+            if len(jj):
+                xs, ys = self.xy(jj, ii)
+                d = np.hypot(xs - robot[0], ys - robot[1])
+                k = int(d.argmin())
+                if d[k] <= ROBOT_NEAR_M:
+                    self.start = int(jj[k]), int(ii[k])
+                    labels, _ = ndimage.label(self.passable, structure=np.ones((3, 3), int))
+                    self.passable &= labels == labels[self.start]
+        # From furniture too: he passes it, but does not stop against it.
+        self.clear = self._far_from(lethal | (data >= mapedit.OCCUPIED))
+        self.stand = self.room & self.passable & (data < mapedit.OCCUPIED)
+
+    def _far_from(self, mask):
+        return ndimage.distance_transform_edt(~mask) * self.res if mask.any() else \
+            np.full(mask.shape, np.inf)
+
+    def xy(self, j, i):
+        return self.origin[0] + (i + 0.5) * self.res, self.origin[1] + (j + 0.5) * self.res
+
+    def cell(self, x, y):
+        return (int(math.floor((y - self.origin[1]) / self.res)),
+                int(math.floor((x - self.origin[0]) / self.res)))
+
+    def in_a_zone(self, x, y):
+        j, i = self.cell(x, y)
+        return bool(0 <= j < self.shape[0] and 0 <= i < self.shape[1] and self.blocked[j, i])
+
+    def route(self, x, y):
+        """His way to (x, y) as (rows, cols), or None. Cells cost what they
+        cost Nav2's planner (nav2.yaml: the inflation layer's scaling 4.0 and
+        radius 0.45, NavFn's neutral cost 50 and factor 0.8), so that this is
+        the way he will really come."""
+        end = self.cell(x, y)
+        if self.start is None or not (0 <= end[0] < self.shape[0] and 0 <= end[1] < self.shape[1]
+                                      and self.passable[end]):
+            return None
+        ok, (h, w) = self.passable, self.shape
+        number = np.full(ok.shape, -1)
+        jj, ii = np.nonzero(ok)
+        number[jj, ii] = np.arange(len(jj))
+        cost = 1.0 + np.where(self.wall_m < 0.45,
+                              4.0 * np.exp(-4.0 * (self.wall_m - PASS_CLEAR_M)), 0.0)
+        a_, b_, costs = [], [], []
+        for dj, di in ((0, 1), (1, 0), (1, 1), (1, -1)):
+            a = slice(0, h - dj), slice(max(0, -di), w - max(0, di))
+            b = slice(dj, h), slice(max(0, di), w + min(0, di))
+            both = ok[a] & ok[b]
+            a_.append(number[a][both])
+            b_.append(number[b][both])
+            costs.append(math.hypot(dj, di) * (cost[a][both] + cost[b][both]) / 2)
+        graph = sparse.csr_matrix(
+            (np.concatenate(costs), (np.concatenate(a_), np.concatenate(b_))), (len(jj),) * 2)
+        _, before = dijkstra(graph, directed=False, indices=number[self.start],
+                             return_predecessors=True)
+        path, k = [], int(number[end])
+        while k >= 0:                # the start has a negative predecessor
+            path.append(k)
+            k = int(before[k])
+        path = np.array(path[::-1])
+        return jj[path], ii[path]
+
+
+def pick_spots(data, origin, res, points, zones=None, robot=None, spot=None, n=MAX_SPOTS,
+               floor=None):
     """[(x, y, yaw)] in the room ``points`` where Alfie can stand, best first.
 
     ``data``   the planning grid (int8 H x W; -1 unknown, 100 lethal, between
@@ -277,44 +364,18 @@ def pick_spots(data, origin, res, points, zones=None, robot=None, spot=None, n=M
     over the rest of it. Empty when there is nowhere to stand. Headings are the
     direction he comes from, so that he does not turn on arrival.
     """
-    blocked = keepout.mask_on(zones or {}, origin, res, data.shape)
-    lethal = (data >= 100) | blocked
-    room = keepout.mask_on({'room': points}, origin, res, data.shape)
-    h, w = data.shape
-
-    def cell(x, y):
-        return int(math.floor((y - origin[1]) / res)), int(math.floor((x - origin[0]) / res))
-
+    floor = floor or _Floor(data, origin, res, points, zones, robot)
     out = []
-    if spot is not None:
-        j, i = cell(spot[0], spot[1])
-        if not (0 <= j < h and 0 <= i < w and blocked[j, i]):
-            out.append((float(spot[0]), float(spot[1]), float(spot[2])))
-
-    def far_from(mask):
-        return ndimage.distance_transform_edt(~mask) * res if mask.any() else \
-            np.full(mask.shape, np.inf)
-
-    passable = (data >= 0) & ~lethal & (far_from(lethal) >= PASS_CLEAR_M)
-    if robot is not None:
-        labels, _ = ndimage.label(passable, structure=np.ones((3, 3), int))
-        jj, ii = np.nonzero(labels)
-        if len(jj):
-            d = np.hypot(origin[0] + (ii + 0.5) * res - robot[0],
-                         origin[1] + (jj + 0.5) * res - robot[1])
-            k = int(d.argmin())
-            if d[k] <= ROBOT_NEAR_M:
-                passable &= labels == labels[jj[k], ii[k]]
-    clear = far_from(lethal | (data >= mapedit.OCCUPIED))
-    floor = room & passable & (data >= 0) & (data < mapedit.OCCUPIED)
+    if spot is not None and not floor.in_a_zone(spot[0], spot[1]):
+        out.append(tuple(float(v) for v in spot))
     for need in (STAND_CLEAR_M, TIGHT_CLEAR_M):
-        jj, ii = np.nonzero(floor & (clear >= need))
+        jj, ii = np.nonzero(floor.stand & (floor.clear >= need))
         if len(jj):
             break
     else:
         return out
-    xs, ys = origin[0] + (ii + 0.5) * res, origin[1] + (jj + 0.5) * res
-    open_ = np.minimum(clear[jj, ii], OPEN_ENOUGH_M)
+    xs, ys = floor.xy(jj, ii)
+    open_ = np.minimum(floor.clear[jj, ii], OPEN_ENOUGH_M)
     size = max(0.5, math.sqrt(len(jj)) * res)
     # The middle of the floor he can stand on, not of the outline: that one can
     # lie in a wall (an L-shaped room) or under the table.
@@ -334,6 +395,66 @@ def pick_spots(data, origin, res, points, zones=None, robot=None, spot=None, n=M
         else:
             score = np.where(apart < SPOT_APART_M / 2, -np.inf, score)
     return out
+
+
+def step_in(floor, points, robot, to):
+    """(x, y, yaw) about STEP_IN_M into the room on the way to ``to`` (a place
+    to stand in it), facing on into the room. His own pose when he is in the
+    room already. None when the room is too shallow on that way, or there is
+    no way: then ``to`` itself is the place."""
+    if contains(points, robot[0], robot[1]) and \
+            edge_distance(points, robot[0], robot[1]) >= INSIDE_M:
+        return tuple(float(v) for v in robot)
+    way = floor.route(to[0], to[1])
+    if way is None:
+        return None
+    jj, ii = way
+    xs, ys = floor.xy(jj, ii)
+    # From where he enters it for good: a way can cut a corner of the outline.
+    outside = np.nonzero(~floor.room[jj, ii])[0]
+    first = int(outside[-1]) + 1 if len(outside) else 0
+    if first >= len(jj):
+        return None
+    along = np.concatenate([[0.0], np.cumsum(np.hypot(np.diff(xs), np.diff(ys)))])
+    deep = along - along[first]
+    here = floor.stand[jj, ii] & (deep >= STEP_IN_RANGE_M[0]) & (deep <= STEP_IN_RANGE_M[1])
+    here[:first] = False
+    for need in (STAND_CLEAR_M, TIGHT_CLEAR_M):
+        good = here & (floor.clear[jj, ii] >= need)
+        if good.any():
+            break
+    else:
+        return None
+    score = np.minimum(floor.clear[jj, ii], 0.5) - 0.3 * np.abs(deep - STEP_IN_M)
+    k = int(np.argmax(np.where(good, score, -np.inf)))
+    # The way he would go on from here, or, at the end of it, the way he came.
+    on = int(np.argmin(np.abs(deep - deep[k] - 1.0)))
+    a, b = (k, on) if deep[on] - deep[k] >= 0.3 else (first, k)
+    return float(xs[k]), float(ys[k]), math.atan2(ys[b] - ys[a], xs[b] - xs[a])
+
+
+def arrive(data, origin, res, points, zones=None, robot=None, spot=None, looking=False):
+    """[(x, y, yaw)] to go to in a room, in the order to try them (module doc).
+
+    Sent there: the user's ``spot`` alone; without one, a step inside, and the
+    open floor near the middle should that be taken. ``looking`` for someone:
+    a step inside, then further in."""
+    floor = _Floor(data, origin, res, points, zones, robot)
+    if spot is not None and floor.in_a_zone(spot[0], spot[1]):
+        spot = None
+    if spot is not None and not looking:
+        return [tuple(float(v) for v in spot)]
+    open_floor = pick_spots(data, origin, res, points, zones, robot, floor=floor)
+    first = None
+    if robot is not None and (open_floor or spot is not None):
+        first = step_in(floor, points, robot, (open_floor or [spot])[0])
+    out = [first] if first is not None else []
+    if spot is not None:
+        out.append(tuple(float(v) for v in spot))
+    for s in open_floor:
+        if all(math.hypot(s[0] - o[0], s[1] - o[1]) >= SPOT_APART_M for o in out):
+            out.append(s)
+    return out[:MAX_SPOTS if looking else 2]
 
 
 class MappedPlaces(PlaceStore):
@@ -433,6 +554,15 @@ class MappedPlaces(PlaceStore):
             self._spots[key] = cached
         # Nowhere to stand that we know of: let Nav2 try the middle and say why not.
         return list(cached[1]) or [(*_middle(room['points']), 0.0)]
+
+    def arrive(self, name, looking=False):
+        key = self.resolve(name)
+        room, robot, got = self.rooms().get(key) if key else None, self._robot(), self._grid()
+        if room is None or got is None:
+            return super().arrive(name, looking)
+        zones = self.zone_store.zones() if self.zone_store is not None else {}
+        return arrive(*got, room['points'], zones, robot, room['spot'], looking) or \
+            self.poses(name)
 
     def nearest(self, x, y, max_m=NEAR_M):
         rooms = self.rooms()
