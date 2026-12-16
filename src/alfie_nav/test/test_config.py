@@ -418,6 +418,8 @@ def test_recoveries_do_not_spin():
         tags = [e.tag for e in root.iter()]
         assert 'Spin' not in tags, name
         assert 'Wait' in tags and 'BackUp' in tags and 'ClearEntireCostmap' in tags
+        # Nose-in to something he can only get out backwards: that comes first.
+        assert [e.tag for e in next(root.iter('RoundRobin'))] == ['BackUp', 'Sequence', 'Wait']
         backup = next(root.iter('BackUp'))
         assert float(backup.get('backup_speed')) <= 0.10   # velocity smoother's reverse cap
         assert name in launch

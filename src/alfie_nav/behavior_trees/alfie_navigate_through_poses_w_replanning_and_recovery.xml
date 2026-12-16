@@ -7,7 +7,7 @@
   Alfie: Nav2's navigate_through_poses_w_replanning_and_recovery.xml with the recoveries changed
   (alfie_nav, 2026-12-13). Everything else is as shipped with Jazzy 1.3.
 
-  Recoveries, in turn: clear both costmaps; wait 3 s; back up 0.15 m.
+  Recoveries, in turn: back up 0.15 m; clear both costmaps; wait 3 s.
   - No Spin. The stock Spin turns 90 deg left whichever side the path is on,
     to refresh a 360 deg lidar's view; Alfie's camera only sees where the head
     points, and nav_head already turns the head to the path. On the first goal
@@ -54,12 +54,12 @@
         <ReactiveFallback name="RecoveryFallback">
           <GoalUpdated/>
           <RoundRobin name="RecoveryActions">
+            <BackUp backup_dist="0.15" backup_speed="0.08" error_code_id="{backup_error_code}"/>
             <Sequence name="ClearingActions">
               <ClearEntireCostmap name="ClearLocalCostmap-Subtree" service_name="local_costmap/clear_entirely_local_costmap"/>
               <ClearEntireCostmap name="ClearGlobalCostmap-Subtree" service_name="global_costmap/clear_entirely_global_costmap"/>
             </Sequence>
             <Wait wait_duration="3.0"/>
-            <BackUp backup_dist="0.15" backup_speed="0.08" error_code_id="{backup_error_code}"/>
           </RoundRobin>
         </ReactiveFallback>
       </Sequence>

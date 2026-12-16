@@ -16,10 +16,15 @@
   office door and the north corridor (4.6 m north of it, 4.8-5.2 m east of it): a few cm
   of nvblox change decided it. The shim turned him towards one, MPPI towards the other, and
   he stood there until the progress checker gave up (2026-12-14). IsPathValid gets 200 ms:
-  at bt_navigator's default 20 ms the planner server's answers time out (as the costmap
-  clears do), which reads as invalid and brings back the replan every second.
+  at Nav2's stock 20 ms the planner server's answers time out (as the costmap
+  clears did), which reads as invalid and brings back the replan every second.
 
-  Recoveries, in turn: clear both costmaps; wait 3 s; back up 0.15 m.
+  Recoveries, in turn: back up 0.15 m; clear both costmaps; wait 3 s.
+  - BackUp first (2026-12-16). The controller drives forward only, so nose-in to
+    furniture he creeps at 1 cm/s or stands. At the start of two drives that day
+    backing up freed him within seconds, but as the third recovery it came 50 s
+    and 2 min after the goal; now it comes after about 30 s (two attempts of
+    15 s). If something is behind him it fails at once and the next one runs.
   - No Spin. The stock Spin turns 90 deg left whichever side the path is on,
     to refresh a 360 deg lidar's view; Alfie's camera only sees where the head
     points, and nav_head already turns the head to the path. On the first goal
@@ -71,12 +76,12 @@
         <ReactiveFallback name="RecoveryFallback">
           <GoalUpdated/>
           <RoundRobin name="RecoveryActions">
+            <BackUp backup_dist="0.15" backup_speed="0.08" error_code_id="{backup_code_id}"/>
             <Sequence name="ClearingActions">
               <ClearEntireCostmap name="ClearLocalCostmap-Subtree" service_name="local_costmap/clear_entirely_local_costmap"/>
               <ClearEntireCostmap name="ClearGlobalCostmap-Subtree" service_name="global_costmap/clear_entirely_global_costmap"/>
             </Sequence>
             <Wait wait_duration="3.0"/>
-            <BackUp backup_dist="0.15" backup_speed="0.08" error_code_id="{backup_code_id}"/>
           </RoundRobin>
         </ReactiveFallback>
       </Sequence>

@@ -21,7 +21,14 @@
     robot_base_frame: base_footprint
     odom_topic: /alfie/odom
     bt_loop_duration: 10
-    default_server_timeout: 20
+    # How long a recovery or action server may take to answer before the tree
+    # counts it as failed; the tree keeps ticking meanwhile. 140 of 209 local
+    # costmap clears took longer than Nav2's 20 ms (median 26, worst 225,
+    # 2026-12-14..16), so they counted as failed though they were done. On
+    # 2026-12-16 (kitchen to office) the clears and the wait timed out like
+    # that, the backup was refused ("Collision Ahead"), and the goal was given
+    # up within 0.3 s of the first stall, its 6 retries unused.
+    default_server_timeout: 500
     wait_for_service_timeout: 1000
     action_server_result_timeout: 900.0
     navigators: ["navigate_to_pose", "navigate_through_poses"]
@@ -118,10 +125,17 @@
         time_step: 3
       AckermannConstraints:
         min_turning_r: 0.2
+      # No PreferForward / Twirling: nothing left for them to weigh. No
+      # GoalAngleCritic: the shim turns him to the goal's heading once he is
+      # there (rotate_to_goal_heading). From 0.5 m out the critic already held
+      # him to that heading, and as he neither strafes nor reverses he then
+      # stood beside the goal, 0.2-0.35 m off, until every retry was used up
+      # (2026-12-16: 4 min beside a waypoint on open floor). In simulation, on
+      # an empty floor, every approach without it ends at the first try. Close
+      # to furniture he can still stop short: that is for the recoveries.
       critics: [
         "ConstraintCritic", "CostCritic", "GoalCritic",
-        "GoalAngleCritic", "PathAlignCritic", "PathFollowCritic",
-        "PathAngleCritic"]   # no PreferForward / Twirling: nothing left for them to weigh
+        "PathAlignCritic", "PathFollowCritic", "PathAngleCritic"]
       ConstraintCritic:
         enabled: true
         cost_power: 1
@@ -131,11 +145,6 @@
         cost_power: 1
         cost_weight: 5.0
         threshold_to_consider: 1.4
-      GoalAngleCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 3.0
-        threshold_to_consider: 0.5
       CostCritic:
         enabled: true
         cost_power: 1

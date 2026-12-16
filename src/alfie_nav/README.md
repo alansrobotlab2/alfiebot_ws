@@ -160,7 +160,7 @@ Alfie sees only where the head points, and nvblox forgets what he saw about
   down, two frames show the floor ahead, then he goes.
 - **The path is kept until something blocks it.** A goal is planned once and replanned only when an obstacle lands on the path (checked every second) or the goal changes (`behavior_trees/`). Replanned every second, the planner flipped between two routes of nearly equal length round the furniture, and he turned back and forth until the progress checker gave up. Waypoints (navigate_through_poses) still replan every 3 s.
 - **Giving up.** Nav2 ends an attempt when he has neither moved 0.3 m nor turned 0.5 rad in 15 s (`PoseProgressChecker`), then tries its recoveries. Until 2026-12-15 only distance counted, and over half of those aborts came in the middle of a turn.
-- **Recoveries**, in turn: clear both costmaps, wait 3 s (the head looks again along the path), back up 0.15 m. There is no Spin: the stock one turns 90° left whichever side the path is on (`behavior_trees/`, see the comment in each).
+- **Recoveries**, in turn: back up 0.15 m, clear both costmaps, wait 3 s (the head looks again along the path). Backing up is first because the controller only drives forward: nose-in to furniture he creeps or stands until he has backed off (2026-12-16). There is no Spin: the stock one turns 90° left whichever side the path is on (`behavior_trees/`, see the comment in each).
 - VR, joystick and GR00T all outrank `nav` in the mux. Taking the controls stops Nav2 driving, and the mux's e-stop gate applies as usual.
 
 Until 2026-12-12 MPPI ran the Omni model: it strafed and reversed at up to
