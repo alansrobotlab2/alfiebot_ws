@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.0
+
+- Map Editor: a room can have several names, separated by commas ("family
+  room, living room, den"). Alfie understands all of them and says the first,
+  which is also the label on the map. A name two rooms share is refused, and
+  says which. Needs the alfie_nav of the same change.
+
 ## 0.8.1
 
 - Map Editor: the toolbar says which tools are for what. **Clean map** (Brush,

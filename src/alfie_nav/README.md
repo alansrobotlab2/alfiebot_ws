@@ -190,6 +190,11 @@ with the Save button.
   up to 0.5 m outside one (in a doorway) still counts as in it. Call a room
   what you say when you talk to him. A room wins over a taught place of the
   same name.
+- **Several names**: type them with commas ("family room, living room, den").
+  Asking for any of them means that room; the first is the one he says, and
+  the one patrols, sightings and "where am I" use, so the room is visited and
+  listed once. The file keeps the others under `also`. No two rooms may share
+  a name.
 - **No-go zones** are the keepout polygons (see "Safety"), so one drawn in the
   panel and one made by voice are the same thing.
 - **After a map rebuild** the outlines may be off. Each file keeps a summary of

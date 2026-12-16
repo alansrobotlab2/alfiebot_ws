@@ -1,7 +1,7 @@
 // Rooms and no-go zones on the Map Editor's canvas, with the handles of the
 // selected one, and which handle is under the pointer.
 
-import { Area, Pt, Spot, labelPoint } from "./areas";
+import { Area, Pt, Spot, labelPoint, ownName } from "./areas";
 
 export type ToScreen = (x: number, y: number) => [number, number];
 
@@ -141,7 +141,7 @@ export function drawAreas(
       drawSpot(ctx, a.spot, at, c);
     }
     const [lx, ly] = at(...labelPoint(a.points));
-    label(ctx, a.name === "" ? "(no name)" : a.name, lx, a.spot ? ly - 14 : ly);
+    label(ctx, ownName(a) === "" ? "(no name)" : ownName(a), lx, a.spot ? ly - 14 : ly);
     if (a.id !== opts.selected || !opts.handles) {
       continue;
     }

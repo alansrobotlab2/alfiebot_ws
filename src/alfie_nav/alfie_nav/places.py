@@ -99,6 +99,10 @@ class PlaceStore:
             self._load()
             return sorted(self._data['places'])
 
+    def knows(self, name):
+        """Is there a place of exactly this name (normalized)?"""
+        return normalize(name) in self.names()
+
     def resolve(self, name):
         """The stored place a spoken name means, or None. Exact after
         normalizing, then a close spelling ('family-room', 'living rooms')."""
@@ -116,9 +120,12 @@ class PlaceStore:
     def poses(self, name):
         """[(x, y, yaw)] of a place, most central first; [] if unknown."""
         key = self.resolve(name)
-        if key is None:
-            return []
+        return [] if key is None else self._taught(key)
+
+    def _taught(self, key):
+        """``poses`` of the place stored as exactly ``key``."""
         with self._lock:
+            self._load()
             entries = list(self._data['places'].get(key, []))
         pts = [(float(p['x']), float(p['y']), float(p.get('yaw', 0.0))) for p in entries]
         if len(pts) < 3:

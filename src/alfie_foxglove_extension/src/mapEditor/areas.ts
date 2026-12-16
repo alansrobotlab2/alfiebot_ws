@@ -1,5 +1,5 @@
 // Rooms and no-go zones: named outlines on the map. Pure geometry and the
-// rules of alfie_nav/rooms.py (validate_areas, normalize), so that what the
+// rules of alfie_nav/rooms.py (validate_areas, split_names), so that what the
 // panel calls fine is what the map_filter node will save. Keep them in step.
 
 import { Grid, round3 } from "./mapedit";
@@ -13,6 +13,7 @@ export type Area = {
   /** Local to the panel; the robot knows areas by name. */
   id: number;
   kind: AreaKind;
+  /** A room's may be several, "family room, living room": see namesOf. */
   name: string;
   points: Pt[];
   spot: Spot | null;
@@ -50,6 +51,23 @@ export function normalizeName(name: string): string {
   return words.join(" ");
 }
 
+/** Every name of an area, its own first. Commas separate a room's names; a
+ * zone has one. */
+export function namesOf(a: Pick<Area, "kind" | "name">): string[] {
+  const parts = a.kind === "room" ? a.name.split(",") : [a.name];
+  return [...new Set(parts.map(normalizeName).filter((n) => n !== ""))];
+}
+
+/** What is typed, as the robot keeps it: "Family Room,the den" -> "family room, den". */
+export function tidyName(kind: AreaKind, name: string): string {
+  return namesOf({ kind, name }).join(", ");
+}
+
+/** What Alfie calls it: the first of its names. */
+export function ownName(a: Pick<Area, "kind" | "name">): string {
+  return namesOf(a)[0] ?? "";
+}
+
 export function fromState(s: AreasState): Area[] {
   return [
     ...s.rooms.map((r): Area => ({
@@ -74,7 +92,7 @@ export function canonAreas(areas: readonly Area[]): string {
   return areas
     .map((a) => {
       const spot = a.kind === "room" && a.spot ? a.spot.join(",") : "-";
-      return `${a.kind}|${normalizeName(a.name)}|${a.points.map((p) => p.join(",")).join(";")}|${spot}`;
+      return `${a.kind}|${tidyName(a.kind, a.name)}|${a.points.map((p) => p.join(",")).join(";")}|${spot}`;
     })
     .sort()
     .join("\n");
@@ -130,14 +148,16 @@ export function problems(areas: readonly Area[]): Map<number, string> {
   const out = new Map<number, string>();
   const seen = new Set<string>();
   for (const a of areas) {
-    const name = normalizeName(a.name);
-    const key = `${a.kind}|${name}`;
-    if (name === "") {
+    const names = namesOf(a);
+    const reserved = names.find((n) => RESERVED.includes(n));
+    const taken = names.find((n) => seen.has(`${a.kind}|${n}`));
+    if (names.length === 0) {
       out.set(a.id, "needs a name");
-    } else if (RESERVED.includes(name)) {
-      out.set(a.id, `"${name}" can't be a name: errands use that word`);
-    } else if (seen.has(key)) {
-      out.set(a.id, `has the name of another ${a.kind === "room" ? "room" : "no-go zone"}`);
+    } else if (reserved != undefined) {
+      out.set(a.id, `"${reserved}" can't be a name: errands use that word`);
+    } else if (taken != undefined) {
+      const what = a.kind === "room" ? "room" : "no-go zone";
+      out.set(a.id, `"${taken}" is also the name of another ${what}`);
     } else if (a.points.length < 3 || a.points.length > MAX_CORNERS) {
       out.set(a.id, `needs 3 to ${MAX_CORNERS} corners`);
     } else if (crossesItself(a.points)) {
@@ -148,7 +168,9 @@ export function problems(areas: readonly Area[]): Map<number, string> {
     } else if (a.spot && !contains(a.points, a.spot[0], a.spot[1])) {
       out.set(a.id, "has its spot outside the outline");
     }
-    seen.add(key);
+    for (const n of names) {
+      seen.add(`${a.kind}|${n}`);
+    }
   }
   return out;
 }

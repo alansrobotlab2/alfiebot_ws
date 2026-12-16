@@ -210,7 +210,9 @@ no-go zones"):
   first again, double-click or press Enter to finish; Shift keeps a side
   straight; Backspace takes one back) or **Box** (drag). Corners snap to those
   of a neighbour. Type the room's name straight away: it is what you call it
-  when you talk to Alfie, so use the names alfie_room was taught.
+  when you talk to Alfie, so use the names alfie_room was taught. A room can
+  have several, separated by commas ("family room, living room, den"): Alfie
+  understands all of them and says the first.
 - **Select**: drag an outline to move it, a corner to reshape it, the dot in
   the middle of a side to add a corner. Delete removes the picked corner, or
   the whole area. Rooms may overlap; the smallest one at a point counts.

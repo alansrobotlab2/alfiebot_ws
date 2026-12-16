@@ -1510,7 +1510,7 @@ class AgentNode(Node):
 
         def door():
             if door_action not in ('offer', 'go') or nav.ready() or not nav.localized() \
-                    or 'front door' not in nav.places.names():
+                    or not nav.places.knows('front door'):
                 return None
             return door_action
 

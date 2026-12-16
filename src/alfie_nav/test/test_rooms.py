@@ -65,6 +65,22 @@ def test_two_rooms_of_one_name_are_refused():
         rm.validate_areas([ROOMS[0], {**ROOMS[1], 'name': 'The Kitchen'}], 'room')
 
 
+def test_a_room_can_have_several_names():
+    got = rm.validate_areas([{**ROOMS[0], 'name': 'Family Room,the  Den , , den'}], 'room')
+    assert list(got) == ['family room'] and got['family room']['also'] == ['den']
+    assert rm.validate_areas(ROOMS, 'room')['kitchen']['also'] == []
+    with pytest.raises(ValueError, match='two rooms are called "den"'):
+        rm.validate_areas([{**ROOMS[0], 'name': 'family room, den'},
+                           {**ROOMS[1], 'name': 'office, den'}], 'room')
+    with pytest.raises(ValueError, match='"start" can\'t be a name'):
+        rm.validate_areas([{**ROOMS[0], 'name': 'hall, start'}], 'room')
+    with pytest.raises(ValueError, match='no name'):
+        rm.validate_areas([{**ROOMS[0], 'name': ' , the'}], 'room')
+    # a no-go zone has one name, whatever is in it
+    assert list(rm.validate_areas([{**ROOMS[0], 'name': 'stairs, up'}], 'no-go zone')) == \
+        ['stairs, up']
+
+
 def test_an_l_shape_does_not_cross_itself():
     ell = [[0, 0], [4, 0], [4, 1], [1, 1], [1, 4], [0, 4]]
     assert not rm.crosses_itself(ell)
@@ -93,6 +109,17 @@ def test_store_round_trip_and_stale_save(tmp_path):
     with pytest.raises(ValueError, match='changed on the robot'):
         store.save(ROOMS, base_rev=1)
     assert sorted(store.rooms()) == ['kitchen']
+
+
+def test_other_names_survive_the_file_and_old_files_have_none(tmp_path):
+    path = tmp_path / 'home.rooms.json'
+    rm.RoomStore(path).save([{**ROOMS[0], 'name': 'family room, living room, den'}, ROOMS[1]])
+    assert rm.RoomStore(path).rooms()['family room']['also'] == ['living room', 'den']
+    doc = json.loads(path.read_text())
+    for r in doc['rooms'].values():
+        del r['also']
+    path.write_text(json.dumps(doc))
+    assert [r['also'] for r in rm.RoomStore(path).rooms().values()] == [[], []]
 
 
 def test_a_broken_file_keeps_the_rooms_we_had(tmp_path):
@@ -192,6 +219,32 @@ def test_rooms_are_places(tmp_path):
     assert places.nearest(1.0, 2.9) == ('kitchen', 0.0)      # the room, not the couch in it
     assert places.in_room('office', 5, 1) and not places.in_room('office', 3, 1)
     assert places.in_room('couch', 1, 3) is None
+
+
+def test_any_name_of_a_room_finds_it(tmp_path):
+    places, store, _ = mapped(tmp_path)
+    store.save([{**ROOMS[0], 'name': 'family room, living room'}, ROOMS[1]],
+               basis=store.doc()['basis'])
+    places.add('living room', 1.0, 1.0, 0.0)       # taught by its other name
+    places.add('couch', 1.0, 3.0, 0.0)
+    assert places.names() == ['couch', 'family room', 'office']       # once, not twice
+    assert places.resolve('the Living Room') == 'family room'
+    assert places.resolve('livingroom') == 'family room'              # misheard
+    assert places.poses('living room') == places.poses('family room')
+    assert 0 < places.poses('living room')[0][0] < 4
+    assert places.is_room('living room') and places.in_room('living room', 1, 1)
+    assert not places.in_room('living room', 5, 1) and places.in_room('couch', 1, 3) is None
+    assert places.knows('living room') and not places.knows('livingroom')
+    assert places.nearest(1.0, 1.0) == ('family room', 0.0)
+    assert places.nearest(1.0, 6.0)[0] == 'couch'       # not the spot taught in the room
+
+
+def test_spots_taught_under_either_name_count_without_a_grid(tmp_path):
+    places, store, _ = mapped(tmp_path, grid=False)
+    store.save([{**ROOMS[0], 'name': 'family room, den'}])
+    places.add('den', 1.0, 1.0, 0.0)
+    places.add('family room', 3.0, 3.0, 0.0)
+    assert sorted(p[0] for p in places.poses('den')) == [1.0, 3.0]
 
 
 def test_outside_every_room_is_not_the_nearest_room(tmp_path):

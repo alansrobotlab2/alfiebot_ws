@@ -566,6 +566,14 @@ def test_a_drawn_room_needs_no_teaching(tmp_path):
     assert 5 < x < 9 and 5 < y < 9 and said == "I'm in the kitchen."
 
 
+def test_a_room_answers_to_all_its_names_and_is_visited_once(tmp_path):
+    world = FakeWorld(_drawn(tmp_path, ('family room, living room', _square(5, 5, 9, 9))))
+    assert _run(world, 'go_to_place', place='the living room') == "I'm in the family room."
+    errand.PATROL_DWELL_S = 0.01
+    said = _run(world, 'check_house')
+    assert said.count('family room') == 1 and 'living room' not in said
+
+
 def test_a_blocked_spot_is_not_the_whole_room(tmp_path):
     world = FakeWorld(_drawn(tmp_path, ('kitchen', _square(5, 5, 9, 9))))
     first = world.places.poses('kitchen')[0]

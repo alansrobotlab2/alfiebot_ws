@@ -5,9 +5,14 @@ A room is a polygon in the map frame, drawn in the Foxglove Map Editor panel
 and kept next to the map in ``~/alfie_maps/<map>.rooms.json``:
 
     {"version": 1, "rev": 3, "saved": "2026-12-15 17:02:11",
-     "rooms": {"kitchen": {"points": [[x, y], ...], "spot": [x, y, yaw] | null}},
+     "rooms": {"family room": {"points": [[x, y], ...], "spot": [x, y, yaw] | null,
+                               "also": ["living room", "den"]}},
      "basis": {...}}
 
+A room can have several names, typed with commas between them ("family room,
+living room, den"). The first is the room's own: what Alfie calls it, and the
+only one in ``names``. The others (``also``) mean the same room to anyone who
+asks for it. Files from before this have no ``also``.
 ``spot`` is where to stand in the room if the user chose one. ``basis``
 describes the grid the outlines were drawn on (mapedit.basis): on a map that
 has been rebuilt they mean nothing, so they are left out until saved again.
@@ -97,24 +102,54 @@ def crosses_itself(points):
     return False
 
 
+def split_names(text):
+    """'Family Room, the den' -> ['family room', 'den']: a room's names, its
+    own first."""
+    out = []
+    for part in str(text or '').split(','):
+        name = normalize(part)
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def all_names(name, room):
+    """Every name of the room stored as ``name``, its own first."""
+    return [name, *(room.get('also') or ())]
+
+
+def called(rooms):
+    """{any name of a room: the room's own name}"""
+    return {n: own for own, r in rooms.items() for n in all_names(own, r)}
+
+
 def validate_areas(areas, what):
     """[{name, points, spot?}] as drawn -> {normalized name: {points, spot}}.
-    ValueError with a sentence for the user."""
+    The name of a room may be several, with commas; those after the first are
+    its ``also``. ValueError with a sentence for the user."""
     if not isinstance(areas, list):
         raise ValueError(f'the {what}s must be a list')
     if len(areas) > MAX_AREAS:
         raise ValueError(f'too many {what}s ({len(areas)} > {MAX_AREAS})')
-    out = {}
+    out, taken = {}, set()
     for a in areas:
         if not isinstance(a, dict):
             raise ValueError(f'a {what} needs a name and corners')
-        name = normalize(a.get('name'))
-        if not name:
+        if what == 'room':
+            also = a.get('also') or []
+            also = [also] if isinstance(also, str) else also
+            names = split_names(','.join(str(n) for n in (a.get('name') or '', *also)))
+        else:
+            names = [n for n in (normalize(a.get('name')),) if n]
+        if not names:
             raise ValueError(f'a {what} has no name')
-        if name in RESERVED:
-            raise ValueError(f'"{name}" can\'t be a name: errands use that word')
-        if name in out:
-            raise ValueError(f'two {what}s are called "{name}"')
+        for n in names:
+            if n in RESERVED:
+                raise ValueError(f'"{n}" can\'t be a name: errands use that word')
+            if n in taken:
+                raise ValueError(f'two {what}s are called "{n}"')
+        taken.update(names)
+        name = names[0]
         pts = a.get('points')
         if not isinstance(pts, (list, tuple)) or not 3 <= len(pts) <= MAX_CORNERS:
             raise ValueError(f'{what} "{name}" needs 3 to {MAX_CORNERS} corners')
@@ -135,6 +170,8 @@ def validate_areas(areas, what):
                 raise ValueError(f'the spot of "{name}" is outside its outline')
             spot = [x, y, round(yaw, 3)]
         out[name] = {'points': pts, 'spot': spot}
+        if what == 'room':
+            out[name]['also'] = names[1:]
     return out
 
 
@@ -188,7 +225,8 @@ class RoomStore:
             return self._doc
 
     def rooms(self):
-        """{name: {'points': [[x, y], ...], 'spot': [x, y, yaw] | None}}"""
+        """{name: {'points': [[x, y], ...], 'spot': [x, y, yaw] | None,
+        'also': [other names]}}"""
         return dict(self.doc()['rooms'])
 
     def save(self, areas, basis=None, base_rev=None):
@@ -336,30 +374,40 @@ class MappedPlaces(PlaceStore):
         return dict(doc['rooms'])
 
     def is_room(self, name):
-        return normalize(name) in self.rooms()
+        return normalize(name) in called(self.rooms())
 
     def in_room(self, name, x, y):
         """Is (x, y) in room ``name``? None when it is not a drawn room."""
-        room = self.rooms().get(normalize(name))
-        return None if room is None else contains(room['points'], x, y)
+        rooms = self.rooms()
+        own = called(rooms).get(normalize(name))
+        return None if own is None else contains(rooms[own]['points'], x, y)
 
     def room_here(self, x, y):
         return room_at(self.rooms(), x, y)
 
     # --- the PlaceStore interface -------------------------------------------------
 
+    def _known(self):
+        """{any name of a place or room: the name it goes by}"""
+        return {**{n: n for n in super().names()}, **called(self.rooms())}
+
     def names(self):
-        return sorted(set(super().names()) | set(self.rooms()))
+        """Each place and room once, by its own name: a tour that went by every
+        name would visit a room with two of them twice."""
+        return sorted(set(self._known().values()))
+
+    def knows(self, name):
+        return normalize(name) in self._known()
 
     def resolve(self, name):
         key = normalize(name)
         if not key:
             return None
-        names = self.names()
-        if key in names:
-            return key
-        close = difflib.get_close_matches(key, names, n=1, cutoff=0.75)
-        return close[0] if close else None
+        known = self._known()
+        if key in known:
+            return known[key]
+        close = difflib.get_close_matches(key, sorted(known), n=1, cutoff=0.75)
+        return known[close[0]] if close else None
 
     def poses(self, name):
         key = self.resolve(name)
@@ -367,7 +415,9 @@ class MappedPlaces(PlaceStore):
         if room is None:
             return super().poses(name)
         robot, got = self._robot(), self._grid()
-        taught = [p for p in super().poses(key) if contains(room['points'], p[0], p[1])]
+        # Taught under any of its names ("this is the den").
+        taught = [p for n in all_names(key, room) for p in self._taught(n)
+                  if contains(room['points'], p[0], p[1])]
         if got is None:
             return ([tuple(room['spot'])] if room['spot'] else []) + taught or \
                 [(*_middle(room['points']), 0.0)]
@@ -391,7 +441,7 @@ class MappedPlaces(PlaceStore):
             return here, 0.0
         # Outside every outline: a taught spot may still be near, but not the
         # spot of a room we know this point is not in.
-        return super().nearest(x, y, max_m, skip=rooms)
+        return super().nearest(x, y, max_m, skip=called(rooms))
 
     def last_seen(self, who):
         """The rooms may have been drawn, or changed, since: name it now."""

@@ -3,7 +3,7 @@
 
 import { ReactElement, useEffect, useRef, useState } from "react";
 
-import { Area, normalizeName, signedArea } from "./areas";
+import { Area, ownName, signedArea, tidyName } from "./areas";
 import { areaColor } from "./drawAreas";
 
 export type AreaListProps = {
@@ -49,7 +49,7 @@ function NameField({
   }, [focus, onFocused]);
   const commit = () => {
     // As the robot will store it, and as he will understand it.
-    const name = normalizeName(text);
+    const name = tidyName(area.kind, text);
     setText(name);
     if (name !== area.name) {
       onRename(name);
@@ -60,7 +60,12 @@ function NameField({
       ref={ref}
       className="me-name"
       value={text}
-      placeholder={area.kind === "room" ? "Room name, e.g. kitchen" : "Zone name"}
+      placeholder={area.kind === "room" ? "Name, or several: den, family room" : "Zone name"}
+      title={
+        area.kind === "room"
+          ? "Separate several names with commas. Alfie understands all of them and says the first."
+          : undefined
+      }
       onChange={(e) => {
         setText(e.target.value);
       }}
@@ -115,9 +120,9 @@ export function AreaList(props: AreaListProps): ReactElement {
                         <button
                           className="me-btn primary"
                           disabled={noGo != undefined}
-                          title={noGo ?? `Send Alfie to the ${a.name}`}
+                          title={noGo ?? `Send Alfie to the ${ownName(a)}`}
                           onClick={() => {
-                            props.onGo(a.name);
+                            props.onGo(ownName(a));
                           }}
                         >
                           Go

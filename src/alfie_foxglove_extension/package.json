@@ -3,7 +3,7 @@
   "displayName": "Alfie",
   "description": "Custom Foxglove panels for the Alfie robot",
   "publisher": "alfie",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "license": "Apache-2.0",
   "main": "./dist/extension.js",
   "keywords": [],

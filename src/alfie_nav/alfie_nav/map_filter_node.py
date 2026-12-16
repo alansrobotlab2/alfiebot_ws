@@ -16,7 +16,8 @@ The Foxglove Map Editor panel talks to it over the bridge, std_msgs/String JSON:
   map_editor/state    latched, on change: the edits, speck size, soft value,
                       the grid's geometry, warnings, and ``areas``: {"rooms":
                       [{"name", "points", "spot"}], "zones": [{"name",
-                      "points"}], "rooms_rev", "zones_rev", "warnings"}
+                      "points"}], "rooms_rev", "zones_rev", "warnings"};
+                      a room's "name" may be several: "family room, den"
   map_editor/request  {"id", "action": "save", "edits": [...],
                        "speck_max_cells": n, "base_rev": rev}
                       {"id", "action": "save_areas", "rooms": [...], "zones":
@@ -233,7 +234,9 @@ class MapFilter(Node):
 
     def _areas_state(self):
         return {
-            'rooms': [{'name': n, **r} for n, r in sorted(self.rooms.rooms().items())],
+            # All its names in one, as typed in the panel and as it is saved.
+            'rooms': [{'name': ', '.join(rm.all_names(n, r)), 'points': r['points'],
+                       'spot': r['spot']} for n, r in sorted(self.rooms.rooms().items())],
             'zones': [{'name': n, 'points': [list(p) for p in v]}
                       for n, v in sorted(self.zones.zones().items())],
             'rooms_rev': self.rooms.doc()['rev'], 'zones_rev': self.zones.rev(),
@@ -266,8 +269,8 @@ class MapFilter(Node):
     def _go(self, name):
         """Send Alfie to a room: a goal on Nav2's goal_pose topic."""
         rooms = self.rooms.rooms()
-        key = rm.normalize(name)
-        if key not in rooms:
+        key = rm.called(rooms).get(next(iter(rm.split_names(name)), ''))
+        if key is None:
             raise ValueError(f'no room called "{name}" is saved on the robot')
         if self.planning is None:
             raise ValueError('there is no planning map yet')

@@ -78,6 +78,18 @@ def test_saved_rooms_and_zones_come_back(node):
     assert not r['ok'] and 'changed on the robot' in r['error']
 
 
+def test_several_names_reach_the_panel_as_one_and_any_of_them_goes(node):
+    assert ask(node, action='save_areas', rooms=[{**ROOM, 'name': 'Family Room,the den'}],
+               zones=[])['ok']
+    r, = state(node)['rooms']
+    assert r['name'] == 'family room, den' and set(r) == {'name', 'points', 'spot'}
+    assert ask(node, action='save_areas', rooms=[r], zones=[])['ok']      # and back
+    assert state(node)['rooms'][0]['name'] == 'family room, den'
+    for name in ('den', 'family room', 'family room, den'):
+        assert ask(node, action='go', room=name)['ok']
+    assert 'no room called' in ask(node, action='go', room='')['error']
+
+
 def test_a_bad_zone_saves_no_rooms_either(node):
     r = ask(node, action='save_areas', rooms=[ROOM], zones=[{**ZONE, 'name': ''}])
     assert not r['ok'] and 'no name' in r['error'] and node.rooms.rooms() == {}
