@@ -182,6 +182,10 @@ ros2 topic hz /alfie/low/headstate
 tool only ever talks to it. Check `ros2 topic echo /alfie/estop_state`, and that
 the mux config knows the `tool` source (`alfie_bringup/config/command_mux.yaml`).
 
-**An arm reports `side: unknown`** — the board's serial isn't in the firmware's
-provisioning table, and `applyArmCmd` refuses to energise servos in that state.
-The board serial shown on the panel is what needs adding to `arm_control.cpp`.
+**An arm stays "module offline" though its board is up** — the board's serial
+isn't in the firmware's provisioning table. Such a board comes up under
+`alfie/low/unknown_arm` (which servotool doesn't subscribe to) and keeps every
+servo's torque off. Read `board_serial` from
+`ros2 topic echo /alfie/low/unknown_arm/armstate`, put it in `ARM_SERIAL_LEFT`
+or `ARM_SERIAL_RIGHT` in `alfie_firmware/picoarmdriver/include/config.h`, and
+re-flash. The `side:` chip on the panel shows the side a board reports.

@@ -6,7 +6,7 @@ What Alfie notices on his own, beyond faces and dogs (alfie_face):
 |---|---|---|
 | `body_node` | `bodies` (alfie_msgs/Bodies) | people tracked by their whole body, from the front or behind, with 17 pose keypoints, map position, and gestures: **pointing** (and where the arm's line meets the floor), a **raised / waving hand**, **lying down** |
 | `sound_node` | `sound_events` (alfie_msgs/SoundEvent) | household sounds with a direction: doorbell, knock, barking, smoke alarm (plus a 2.8–3.6 kHz alarm-tone detector), breaking glass, a baby crying, a scream, a ringing phone, an appliance beep, running water |
-| `objects_node` | `~/alfie_maps/<map>.objects.json` | where everyday things were last seen on the map (keys, phone, wallet, glasses, remote, soda can, mug, bottle, bag, laptop, shoes, ...), and forgets a spot it can clearly see is empty |
+| `objects_node` | `~/alfie_maps/<map>.objects.json` | where everyday things were last seen on the map (keys, phone, wallet, glasses, remote, soda can, cup, bottle, bag, laptop, shoes, ...), and forgets a spot it can clearly see is empty; `objects/scan` (std_srvs/Trigger) scans now |
 
 Bringup runs all three in one process, `senses_node` (`launch_senses:=true`,
 the default), so their models share one torch/CUDA context. That saves about
@@ -15,8 +15,10 @@ GR00T loaded. The single nodes (`ros2 run alfie_senses body_node`, ...) are
 there for testing. `senses_node` takes `enable_body`, `enable_sound` and
 `enable_objects` (all true by default) to turn a node off.
 
-All of them pause while a GR00T policy runs; `objects_node` also pauses while
-the agent is generating. body_node and objects_node call alfie_nanoowl's
+body_node and objects_node pause while a GR00T policy runs; `objects_node`
+also pauses while the agent is generating and scans only while the head is
+still. sound_node keeps listening during a GR00T run; it is silent while Alfie
+speaks and for 1 s after. body_node and objects_node call alfie_nanoowl's
 `nanoowl/detect`, and must use the same eye as nanoowl: each camera branch
 stamps its own frames, and frames are matched by stamp. Bringup passes
 `PET_IMAGE_TOPIC` (the full left eye) to both.
@@ -27,11 +29,11 @@ stamps its own frames, and frames are matched by stamp. Bringup passes
 ros2 run alfie_senses fetch_models     # once, while online
 ```
 
-The models are fetched into `~/alfiebot_ws/models/<name>/` and every file's
-sha256 is checked against the hub. The nodes only load from there. If a model
-is missing, the node logs this command and keeps running without that
-feature: body_node still tracks people with no gestures, and sound_node
-publishes nothing.
+The models are fetched into `~/alfiebot_ws/models/<name>/` and the weights'
+sha256 is checked against the hub (`fetch_models vitpose` fetches one). The
+nodes only load from there. If a model is missing, the node logs this command
+and keeps running without that feature: body_node still tracks people with no
+gestures, and sound_node publishes nothing.
 
 - `vitpose`: usyd-community/vitpose-base-simple (Apache-2.0). 17 COCO keypoints per person box, fp16, about 10 ms a person. The crop and heatmap decoding are in `pose.py` (4.5 ms, against about 45 ms for transformers' processor).
 - `ast`: MIT/ast-finetuned-audioset-10-10-0.4593 (BSD-3). The 527 AudioSet classes, about 25 ms for 3 s of audio padded to its 10 s input.
@@ -49,7 +51,7 @@ These live in alfie_agent, in `senses.py` and `errand.py`.
 
 **Waving:** a raised or waving hand while Alfie is free gets "Yes, Alan?" with the listening window open. With `wave_action: come` (the default), he first drives over to that person (the come_here errand, aimed at that track), with the listening window open as he sets off, so "no, stay there" needs no wake word.
 
-**Lying down:** someone lying down for 4 s is asked "are you OK?", twice. "Help", or no answer to either question, raises the alarm: it is announced three times and sent to `notify_url`.
+**Lying down:** someone lying down for 4 s is asked "are you OK?", and asked again if there is no clear answer. "Help", or no clear answer to both, raises the alarm: it is announced three times and sent to `notify_url`.
 
 **Pointing:** the `go_there` and `bring_that` skills (`go: pointed`), and `noticed` with action `pointing`.
 
@@ -61,8 +63,8 @@ These live in alfie_agent, in `senses.py` and `errand.py`.
 
 ## Limits
 
-- Depth comes from the stereo pair: about 0.3–8 m, and worst on plain walls. Pointing rays only count when they meet the floor within 6 m.
-- "Lying" means the torso is more than 55° from vertical and the hips are below 0.45 m, or the box is wider than it is tall. Someone on a sofa can trigger it. The recheck waits 10 minutes after "I'm fine".
+- Depth comes from the stereo pair: about 0.3–8 m, and worst on plain walls. A pointing ray gives the spot where it meets the floor within 6 m; one that doesn't (pointing level or up) gives the point 3 m along it.
+- "Lying" means the torso is more than 55° from vertical and the hips are below 0.45 m (without depth: the box is wider than it is tall). Someone on a sofa can trigger it. The recheck waits 10 minutes after "I'm fine".
 - A "person" box only becomes a body once ViTPose finds a person in it (9 of 17 confident points with a shoulder) and it has been matched for 3 frames; two boxes whose poses coincide are one person. Photos and screens showing people still pass.
 - A raised hand means the wrist a quarter of a torso above the shoulder for about 1.5 s, on a box at least 110 px tall (`gesture_min_box_px`, about 4.5 m for someone standing). The agent answers one wave per 20 s, whoever it is.
 - OWL-ViT confuses small things: a phone and a remote, keys and jewellery. The object store keeps the 4 newest spots of each kind.

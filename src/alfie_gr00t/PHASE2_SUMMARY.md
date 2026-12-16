@@ -1,5 +1,12 @@
 # Phase 2 Implementation Summary
 
+> Historical summary from 2025-12-29 (Gen1 hardware). Much of it no longer
+> matches the code: `/alfie/robotlowcmd` and the `/alfie/low/gdb*` topics are
+> gone, the recorder takes state and actions both from `/alfie/robotlowstate`,
+> bags go into dated recording sessions under `~/alfie_data/raw/`, and
+> `check_topics.sh` still checks the old topics. For the current workflow see
+> [DATA_COLLECTION.md](DATA_COLLECTION.md).
+
 ## ✅ Completed: Data Recording Pipeline
 
 ### What We Built
@@ -67,17 +74,17 @@
 ros2 launch alfie_gr00t data_collection.launch.py
 
 # Terminal 2: Start recording
-ros2 topic pub --once /recording/start std_msgs/msg/Bool '{data: true}'
+ros2 topic pub --once /alfie/recording/start std_msgs/msg/Bool '{data: true}'
 
 # Teleoperate Alfie to pick up can...
 
 # Stop recording
-ros2 topic pub --once /recording/stop std_msgs/msg/Bool '{data: true}'
+ros2 topic pub --once /alfie/recording/stop std_msgs/msg/Bool '{data: true}'
 ```
 
 ### 3. Review Episodes
 ```bash
-ros2 run alfie_gr00t episode_manager --ros-args -p dataset:=<dataset>
+ros2 run alfie_gr00t episode_manager --ros-args -p dataset:=<session>
 ```
 
 ## Data Format

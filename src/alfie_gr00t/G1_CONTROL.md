@@ -3,7 +3,17 @@
 Analysis of the server/client architecture and the 3-layer action smoothing pipeline
 used when running the GR00T N1.6 policy on the Unitree G1 robot.
 
-Reference: [examples/GR00T-WholeBodyControl/README.md](../../examples/GR00T-WholeBodyControl/README.md)
+Reference: `examples/GR00T-WholeBodyControl/README.md` (Isaac-GR00T, N1.6)
+
+> **Paths (checked 2026-12-15).** File paths and line numbers in this doc are relative to the
+> Isaac-GR00T repository root at the N1.6 release (tags `n1.6-release` / `n1.6.1-release`), not to this
+> package; read them with `git -C ~/Isaac-GR00T show n1.6.1-release:<path>`. The local checkout
+> `~/Isaac-GR00T` is at N1.7, where the G1 example is `examples/GR00TWholeBodyControl` (a real-robot
+> N1.7 + GEAR-SONIC example, embodiment `UNITREE_G1_SONIC`), `external_dependencies/GR00T-WholeBodyControl`
+> and `gr00t/eval/sim/GR00T-WholeBodyControl` are gone (so the sim client command below does not run there),
+> the `unitree_g1` embodiment config is replaced by `unitree_g1_sonic` and
+> `unitree_g1_full_body_with_waist_height_nav_cmd`, `Gr00tSimPolicyWrapper` is at `gr00t_policy.py:676`
+> and `MultiStepWrapper.step()` at `multistep_wrapper.py:297`.
 
 ---
 
@@ -81,7 +91,7 @@ overlap between consecutive chunks is what provides implicit smoothing at bounda
 
 ## Layer 1: Chunk Overlap (MultiStepWrapper)
 
-**File:** [`gr00t/eval/sim/wrapper/multistep_wrapper.py`](../../gr00t/eval/sim/wrapper/multistep_wrapper.py)
+**File:** `gr00t/eval/sim/wrapper/multistep_wrapper.py`
 
 The model predicts an action chunk of **30 steps** (the full UNITREE_G1 action horizon,
 defined by `delta_indices` in the embodiment config). The client only executes
@@ -172,7 +182,7 @@ upper_body_policy_type = wbc_config.get("upper_body_policy_type", "interpolation
 
 ## What Gr00tSimPolicyWrapper Does NOT Do
 
-**File:** [`gr00t/policy/gr00t_policy.py:420-617`](../../gr00t/policy/gr00t_policy.py)
+**File:** `gr00t/policy/gr00t_policy.py:420-617`
 
 Despite the name, `Gr00tSimPolicyWrapper` performs **no action smoothing**. It is
 purely a format adapter that translates between:
@@ -186,7 +196,7 @@ The `--use-sim-policy-wrapper` flag on the server just enables this key remappin
 
 ## UNITREE_G1 Embodiment Config
 
-**File:** [`gr00t/configs/data/embodiment_configs.py:13-90`](../../gr00t/configs/data/embodiment_configs.py)
+**File:** `gr00t/configs/data/embodiment_configs.py:13-90`
 
 | Property | Value |
 |----------|-------|

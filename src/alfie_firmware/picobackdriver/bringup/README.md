@@ -17,6 +17,11 @@ cp /tmp/main.cpp.real src/main.cpp
 The `#include "../include/config.h"` path works from either location, so no edit
 is needed when swapping.
 
+Stop the bringup first (`alfie stop`): the micro-ROS agent holds the port, and
+the test firmware has no micro-ROS at all. `position_test.cpp` talks over the
+USB serial port instead (`~/.platformio/penv/bin/pio device monitor -e back`).
+After the real firmware is back, the actuator needs homing again.
+
 ---
 
 ## position_test.cpp
@@ -108,11 +113,11 @@ Two limits on what it can tell you:
 - Rise times under ~150 ms are the **acceleration ramp** (0.35 m/s^2), not the
   loop. Judge the gains by overshoot, settling and steady-state error.
 - `MIN_PWM_UPWARD` (100) is a floor on any non-zero output, and duty 100 already
-  gives ~18.7 mm/s. Against a 46 mm/s cap that leaves a **2.5:1** controllable
-  range, and commands below the floor make the loop chatter. Steps below
+  gives ~18.7 mm/s. Against the 48 mm/s cap (`MAX_ACTUATOR_VELOCITY`) that
+  leaves a **2.5:1** controllable range, and commands below the floor make the loop chatter. Steps below
   `--min-trackable` are skipped rather than producing nonsense.
 
-**Re-measure the break-away duty before tuning.** MIN_PWM_UPWARD = 100 was set
-from a duty sweep taken with the broken encoder decoder, so the erratic motion
-at duty 60-90 may have been counting noise rather than stiction. If the true
-floor is lower, the controllable range widens considerably.
+**The floor is measured, not a leftover.** MIN_PWM_UPWARD = 100 was first set
+from a duty sweep taken with the broken encoder decoder, and re-measured on the
+56:1 with the fixed one (2026-10-25, `config.h`): nothing moves at duty 60-80,
+duty 90 is unreliable, and 100 is the lowest duty where every burst moved.

@@ -59,11 +59,13 @@ motor current.** See `config.h`, "WHY THERE IS NO CURRENT TRIP".
 
 ## Calibrated constants
 
-> **56:1 fitted 2026-10-25.** The constants below are the 56:1 values, rescaled
-> from the 90:1 calibration by gearbox ratio. They are not yet confirmed on
-> hardware. The performance table and its fit are 90:1 measurements. Re-run
-> `position_test.cpp` calibration and the duty sweep, and verify encoder phasing
-> and PH polarity by hand before the first powered move.
+> **56:1 fitted 2026-10-25.** The counts-per-metre below is the datasheet 56:1
+> ratio through the geometry the 90:1 calibration confirmed; it has not been
+> re-measured with `position_test.cpp`'s calibration (`config.h`: "confirm on
+> hardware"). Encoder phasing and PH polarity were verified on the 56:1 by
+> burst (PH flipped, the encoder did not), and `MAX_ACTUATOR_VELOCITY` and
+> `MIN_PWM_UPWARD` were re-measured on it. The performance table and its fit
+> are 90:1 measurements.
 
 ```
 GEAR_RATIO              56.0        56:1 datasheet (90:1 calibrated to 90.1 against datasheet 90)
@@ -257,9 +259,10 @@ fields above, and the BNO085 IMU data.
 
 ## Calibration (homing)
 
-Homes to the bottom limit switch and zeroes position. **Required before any
-position command is meaningful** — without it, every position is measured
-against an arbitrary origin.
+Homes to the bottom limit switch and zeroes position. **Required before the
+back moves at all:** `BackCmd` is ignored until homing has succeeded, and
+while it runs. Any reboot of the board (a flash, a `usb_guard` reboot) loses
+it; robot_init calls the service at bringup.
 
 ```bash
 ros2 service call /alfie/low/calibrate_back alfie_msgs/srv/BackRequestCalibration
@@ -313,6 +316,12 @@ sudo cp ../99-alfie-pico.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
+Flash with the bringup stopped (`alfie stop`, then `alfie start`): the
+micro-ROS agent holds the port, and uploads on a busy USB hub have left boards
+unable to enumerate until a power cycle. The reboot after the upload loses the
+homing, so the back needs calibrating again (`alfie restart init`, or the
+service call above).
+
 ⚠️ **`pio run | tail` reports `tail`'s exit code.** A build can fail while the
 shell reports success. Check the output, not the status.
 
@@ -338,15 +347,24 @@ and `lib/`. See [`bringup/README.md`](bringup/README.md).
 │   ├── config.h              # All constants, heavily annotated with WHY
 │   └── driverboard.h         # DriverBoard class and state structs
 ├── lib/
+│   ├── imu/                  # BNO085 reports, with reset and re-init when it stops streaming
 │   ├── motor_control/        # Motor, encoder, safety detectors, LED
 │   ├── ros_interface/        # micro-ROS entities, calibration service
 │   └── ws2812/               # PIO-based RGB LED driver
 ├── src/
 │   └── main.cpp              # Dual-core entry points
 ├── bringup/                  # Hardware bring-up tools (not compiled)
-└── extra_packages/
-    └── alfie_msgs/           # Custom ROS 2 messages
+├── extra_packages/
+│   └── alfie_msgs/           # Custom ROS 2 messages
+├── fix_atomic.py             # pre-build: drops micro-ROS's conflicting 64-bit atomics
+├── fix_bno08x.py             # pre-build: bounds the BNO08x library's one unbounded wait, drops its Serial print
+└── reboot_after_upload.py    # post-upload: kicks a board stuck in BOOTSEL into the app
 ```
+
+It also builds against `../shared_lib` (`lib_extra_dirs`): `uros_clock` (the
+micro-ROS clock fix, `-DALFIE_UROS_CLOCK_WRAP -Wl,--wrap=clock_gettime`),
+`usb_guard` (re-attaches or reboots the board when its USB link is gone) and
+`heartbeat_sync` (the green heartbeat blinks in step with the other boards).
 
 `config.h` is the primary reference. It records the reasoning behind each
 constant, including dead ends, so they are not re-explored.
@@ -359,9 +377,11 @@ constant, including dead ends, so they are not re-explored.
   is 350 mm and **there is no top limit switch** — only the bottom is switched.
   Nothing stops an overrun except the stall detector, after it has been pushing
   into the stop. 0.340 would be cheap insurance.
-- **`MIN_PWM_UPWARD` was measured with the broken encoder decoder** (see below)
-  and may be conservative. Re-measuring could widen the 2.5:1 controllable speed
-  range considerably.
+- **`MIN_PWM_UPWARD` (100) leaves a narrow controllable range.** Re-measured
+  on the 56:1 with the fixed decoder: nothing moves at duty 60-80, duty 90 is
+  unreliable, 100 is the lowest duty where every burst moved. Duty 100
+  already gives ~18.7 mm/s (`bringup/pid_tune.py`), so against
+  `MAX_ACTUATOR_VELOCITY` (48 mm/s) the controllable range is about 2.6:1.
 - **No current measurement anywhere in the system** — IPROPI is grounded. Load is
   inferred from the voltage-speed relationship, not measured.
 

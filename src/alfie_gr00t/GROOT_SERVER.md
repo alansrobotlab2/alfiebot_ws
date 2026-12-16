@@ -1,304 +1,356 @@
-# GR00T N1.6 Inference Server
+# GR00T N1.7 Inference Server
 
-This document explains the GR00T N1.6 inference server for Alfiebot, which runs the NVIDIA GR00T model on-device using TensorRT for real-time policy execution.
+This document explains the GR00T N1.7 inference server for Alfiebot,
+`alfie_gr00t/scripts/groot_inference_server.py`. It runs the NVIDIA GR00T model
+on the robot's Jetson AGX Orin with Isaac-GR00T's full-pipeline TensorRT
+engines and serves action chunks to the client node over ZeroMQ. How it is
+launched on the robot is in [ORIN_AGX_SERVER.md](ORIN_AGX_SERVER.md).
 
 ## Architecture
 
-The server uses ZeroMQ REP/REQ pattern to receive observations and return action predictions:
+The server wraps Isaac-GR00T's `Gr00tPolicy` in a `JpegPolicyWrapper` and
+serves it through Isaac-GR00T's `PolicyServer` (REQ/REP) plus its own async
+PUSH/PULL sockets:
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│                    Jetson Orin NX (Server)                      │
+│               Jetson AGX Orin (server and client)               │
 │                                                                 │
 │  ┌───────────────────────────────────────────────────────────┐ │
-│  │              GR00T Inference Server Node                  │ │
+│  │        groot_inference_server.py (Isaac-GR00T venv)       │ │
 │  │                                                           │ │
-│  │  1. Receives observation via ZeroMQ REP                   │ │
-│  │     - 4 JPEG images (352x256)                            │ │
-│  │     - 22D normalized state vector                        │ │
-│  │     - Language task description                          │ │
+│  │  1. Receives an observation                               │ │
+│  │     - 4 JPEG images (352x256)                             │ │
+│  │     - 22D state vector, physical units                    │ │
+│  │     - Language task description                           │ │
+│  │     - RTC prefix (optional)                               │ │
 │  │                                                           │ │
-│  │  2. Processes observation                                │ │
-│  │     - Decodes JPEG images → RGB                          │ │
-│  │     - Prepares observation dict                          │ │
+│  │  2. Processes the observation                             │ │
+│  │     - Decodes JPEG images -> RGB                          │ │
+│  │     - Splits the state into body-part groups              │ │
+│  │     - GR00T processor (normalize, tokenize, collate)      │ │
 │  │                                                           │ │
-│  │  3. Runs inference                                       │ │
-│  │     - TensorRT engine (15-20 FPS)                        │ │
-│  │     - or PyTorch model (slower fallback)                 │ │
+│  │  3. Runs inference                                        │ │
+│  │     - TensorRT full-pipeline engines (deployed)           │ │
+│  │     - or PyTorch (~390 ms, too slow for the client)       │ │
 │  │                                                           │ │
-│  │  4. Returns action prediction                            │ │
-│  │     - 16-step action horizon (16 x 22D)                  │ │
-│  │     - Inference timing statistics                        │ │
-│  │                                                           │ │
+│  │  4. Returns the action chunk                              │ │
+│  │     - 16 x 22D action chunk, physical units               │ │
+│  │     - Server timing breakdown                             │ │
 │  └───────────────────────────────────────────────────────────┘ │
 │                              │                                  │
 │                              ▼                                  │
-│                  ZeroMQ REP (bind)                             │
-│            ipc:///tmp/groot_inference.sock                     │
-│                     or tcp://*:5555                            │
+│      REQ/REP tcp://127.0.0.1:5555 (ping, info, get_action)      │
+│      PULL tcp://127.0.0.1:5556 <- client observations           │
+│      PUSH tcp://127.0.0.1:5557 -> client actions                │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
 ## Features
 
-### Transport Modes
+### Sockets
 
-| Mode | Address | Latency | Use Case |
-|------|---------|---------|----------|
-| **IPC** | `ipc:///tmp/groot_inference.sock` | ~1ms | On-device inference (default) |
-| **TCP** | `tcp://*:5555` | ~2-5ms | Remote PC server |
+| Socket | Address | Use |
+|--------|---------|-----|
+| **REQ/REP** | `tcp://<host>:5555` (`--port`) | Ping, `info`, synchronous `get_action` (open-loop eval, diagnostic scripts, client with `use_async_zmq: false`) |
+| **PULL** | `tcp://<host>:5556` (`--async-pull-port`) | Observations from the live client (`use_async_zmq: true`, the default) |
+| **PUSH** | `tcp://<host>:5557` (`--async-push-port`) | Action chunks to the live client |
 
-IPC (Inter-Process Communication) uses Unix domain sockets and is ~5x faster than TCP localhost. Always use IPC for on-device deployment.
+All sockets are TCP; the server has no IPC transport. The deployment binds
+`127.0.0.1` (`host` in `config/groot_server.yaml`); the script's own default
+is `0.0.0.0`. The PULL and PUSH sockets keep one message each (HWM 1), so a
+stale observation is dropped rather than queued.
 
 ### Inference Modes
 
-1. **Production Mode** (default)
-   - Loads trained GR00T model checkpoint
-   - Runs TensorRT accelerated inference
-   - Target: 15-20 FPS on Jetson Orin NX
+1. **Production** (`--checkpoint`)
+   - Loads the GR00T N1.7 checkpoint with `Gr00tPolicy`
+   - With `--trt-engine-dir`, runs Isaac-GR00T's full-pipeline TensorRT
+     engines (ViT + LLM + action head); without it, PyTorch
+   - Runs 3 warmup inferences on black frames before binding its sockets
 
-2. **Replay Mode** (episode playback)
-   - Replays pre-recorded actions from a LeRobot-format dataset
-   - No GPU or model required
-   - Actions are normalized using `stats.json` before serving
-   - Advances 1 step per client request (real-time at 15 FPS)
-   - Enabled by setting `dataset_path` to a dataset directory
+2. **Replay** (`--dataset-path`)
+   - Serves recorded actions from a LeRobot-format dataset through
+     Isaac-GR00T's `ReplayPolicy`; no model is loaded
+   - See [Episode Replay Mode](#episode-replay-mode)
 
-3. **Mock Mode** (testing)
-   - Returns dummy actions without GPU/model
-   - Useful for testing communication pipeline
-   - Action pattern: exponential decay to zero (hold position)
+There is no mock mode.
 
 ## Message Protocol
 
-### Request (Client → Server)
+Messages use Isaac-GR00T's `MsgSerializer` format: msgpack, with numpy arrays
+encoded as `{"__ndarray_class__": True, "as_npy": <bytes>}`
+(`core/zmq_client.py` has a compatible copy for system python).
 
-The server receives msgpack-encoded observations:
+### Request (Client -> Server)
+
+REQ/REP requests name an endpoint:
 
 ```python
 {
-    "timestamp": 1704307200.123,           # Unix timestamp
-    "frame_id": 42,                        # Monotonic frame counter
-    "images": {
-        "left_wide": b"...",               # JPEG bytes, 352x256
-        "right_wide": b"...",
-        "left_center": b"...",
-        "right_center": b"...",
+    "endpoint": "get_action",
+    "data": {
+        "observation": {
+            "left_wide": b"...",               # JPEG bytes, 352x256
+            "right_wide": b"...",
+            "left_center": b"...",
+            "right_center": b"...",
+            "state": [0.0, 0.0, ...],          # 22D, physical units
+            "language": "find the can and pick it up",
+            # RTC (client rtc_enabled, see core/rtc_prefix.py):
+            "prev_actions": [[...], ...],      # K x 22: actions committed for the K frames after the observation
+            "rtc_frozen_steps": 3,             # how many of them run before this chunk arrives
+        },
+        "options": None,
     },
-    "state": [0.0, 0.0, ...],              # 22D normalized state
-    "language": "find the can and pick it up"
 }
 ```
 
-### Response (Server → Client)
+The live client pushes the same `{"endpoint": "get_action", "data":
+{"observation": {...}}}` message on the PULL socket, with an `obs_id` counter
+in the observation. The image keys are optional (missing cameras are skipped);
+`hybrid_image_test.py` also sends `raw_images` (raw RGB arrays, no JPEG) in
+some of its tests.
 
-The server returns msgpack-encoded actions:
+### Endpoints (REQ/REP)
+
+| Endpoint | Reply |
+|----------|-------|
+| `ping` | `{"status": "ok", "message": "Server is running"}` |
+| `info` | `{"checkpoint", "policy_ckpt", "trt_engine_dir", "denoising_steps"}`; the client tags takeover episodes with `policy_ckpt` |
+| `get_action` | Action chunk, below |
+| `reset` | Resets the policy |
+| `get_modality_config` | The policy's modality config |
+
+The REQ/REP socket is bound only after the model is loaded and warmed up, so
+a ping is answered only once the server can serve. `kill` is also registered by
+`PolicyServer`, but the script runs its own receive loop and ignores it; stop
+the service instead.
+
+### Response (Server -> Client)
+
+`get_action` returns a two-element list, `[action, info]`:
 
 ```python
-{
-    "actions": [                           # 16-step action horizon
-        [0.1, 0.2, ...],                  # Step 0 (22D)
-        [0.1, 0.2, ...],                  # Step 1
-        ...
-        [0.1, 0.2, ...]                   # Step 15
-    ],
-    "inference_time_ms": 25.3,
-    "status": "ok"                         # or "error"
-}
+[
+    {
+        "actions": [                       # H-step action chunk (H = 16)
+            [0.1, 0.2, ...],               # Step 0 (22D, physical units)
+            ...
+            [0.1, 0.2, ...],               # Step 15
+        ],
+    },
+    {
+        "server_timing": {                 # milliseconds
+            "prep_ms": 3.1, "vla_prep_ms": 9.8, "gpu_infer_ms": 140.2,
+            "infer_ms": 150.4, "reassemble_ms": 0.1, "handler_ms": 153.5, ...
+        },
+        # PUSH replies only:
+        "obs_id": 42,
+        "rtc_overlap": 6, "rtc_frozen": 3,  # when an RTC prefix was used
+    },
+]
 ```
+
+The timing values above are illustrative. `core/zmq_client.py` turns the REQ/REP
+reply into `{"actions", "status": "ok", "server_timing", "client_timing"}`.
 
 ### Error Response
 
-On error, the server returns:
+When a REQ/REP request fails, the server logs the traceback and replies:
 
 ```python
-{
-    "actions": [],
-    "inference_time_ms": 0.0,
-    "status": "error",
-    "error_message": "Model inference failed: ..."
-}
+{"error": "<exception message>"}
 ```
+
+The client logs `Server error: ...` and treats the request as failed. A failure
+on the async path is only logged on the server; nothing is pushed back.
 
 ## Configuration
 
-Edit [config/groot_server.yaml](config/groot_server.yaml):
+`launch/groot_server.launch.py` turns each key of
+[config/groot_server.yaml](config/groot_server.yaml) into the matching flag
+(see [ORIN_AGX_SERVER.md](ORIN_AGX_SERVER.md)); a launch argument overrides a
+key for one run. Current keys:
 
 ```yaml
 groot_server:
-  ros__parameters:
-    # Transport: "ipc" for on-device, "tcp" for remote
-    transport: "ipc"
-    ipc_path: "/tmp/groot_inference.sock"
-
-    # Model configuration
-    model_checkpoint: "/home/alfie/alfiebot_ws/models/groot_alfiebot_latest.pth"
-    use_tensorrt: true
-    mock_mode: false
-    action_horizon: 16
-    device: "cuda:0"
-
-    # Replay mode (set dataset_path to enable)
-    dataset_path: ""              # Path to LeRobot-format dataset (empty = disabled)
-    episode_index: 0              # Which episode to replay (0-based)
-    stats_path: ""                # Auto-detected from {dataset_path}/meta/stats.json
+  isaac_groot_dir: "/home/alfie/Isaac-GR00T"           # working directory
+  python: "/home/alfie/Isaac-GR00T/.venv/bin/python"   # venv interpreter
+  checkpoint: "/home/alfie/Isaac-GR00T/checkpoints/alfie/checkpoint-v4-40000"
+  embodiment: "NEW_EMBODIMENT"
+  device: "cuda:0"
+  trt_engine_dir: "/home/alfie/Isaac-GR00T/gr00t_trt_deployment/alfie_v4_40k_int8_rtc/engines"
+  denoising_steps: 8
+  fused_action_head: false      # per-step action-head engines
+  gpu_image_preprocessing: true
+  host: "127.0.0.1"
+  port: 5555
+  async_pull_port: 5556
+  async_push_port: 5557
+  rtc: true
+  rtc_frozen_steps: -1          # -1 = as sent by the client
+  rtc_overlap_steps: 0          # 0 = as sent by the client
+  rtc_ramp_rate: 3.0
+  verbose: false
 ```
+
+The launch also accepts `gpu_timeslice_us` (bringup passes it). The action
+horizon is not a setting: it comes from the checkpoint's `processor_config.json`
+(action `delta_indices` 0..15 = 16 steps for checkpoint-v4-40000), and
+`action_chunk_size` in `groot_client.yaml` must match it.
+
+### CLI Arguments
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `--checkpoint`, `-c` | `""` | GR00T checkpoint directory (production mode) |
+| `--embodiment`, `-e` | `new_embodiment` | Embodiment tag |
+| `--device`, `-d` | `cuda:0` | CUDA device |
+| `--host` | `0.0.0.0` | Bind host for all three sockets |
+| `--port`, `-p` | `5555` | REQ/REP port |
+| `--async-pull-port` | `5556` | PULL port (client observations) |
+| `--async-push-port` | `5557` | PUSH port (actions to the client) |
+| `--trt-engine-dir` | `""` | Full-pipeline TRT `engines/` dir; empty = PyTorch |
+| `--fused-action-head` / `--no-fused-action-head` | on | Fused action-head engine for the step count when the dir has one, or the per-step engines |
+| `--gpu-image-preprocessing` / `--no-gpu-image-preprocessing` | on | VLM image preprocessing on the GPU |
+| `--denoising-steps` | `0` | Flow-matching steps (0 = checkpoint default, 4) |
+| `--rtc` | off | Real-Time Chunking from the client's `prev_actions` |
+| `--rtc-frozen-steps` | `-1` | Replace the client's frozen count (-1 = as sent) |
+| `--rtc-overlap-steps` | `0` | Cap the client's overlap (0 = as sent) |
+| `--rtc-ramp-rate` | `3.0` | Ramp rate from frozen to free steps |
+| `--no-backbone-pipeline` | off | Don't overlap the next backbone on a second CUDA stream (REQ/REP prefetch requests only) |
+| `--compile-backbone`, `--compile-backbone-mode` | off, `default` | torch.compile the backbone (PyTorch mode only) |
+| `--compile-action-head` | off | torch.compile the action encoder/decoder |
+| `--torch-compile` | off | torch.compile the DiT (PyTorch mode only) |
+| `--verbose`, `-v` | off | Library INFO logs, warnings and per-request diagnostics |
+| `--dataset-path`, `--episode-index`, `--execution-horizon` | `""`, `0`, `16` | Replay mode |
 
 ## Running the Server
 
 ### Prerequisites
 
-**1. Install GR00T SDK:**
-```bash
-# Install NVIDIA GR00T SDK (requires NGC access)
-pip install nvidia-groot
-```
-
-**2. Install dependencies:**
-```bash
-pip install pyzmq msgpack numpy opencv-python
-```
-
-**3. Build the package:**
-```bash
-cd ~/alfiebot_ws
-colcon build --packages-select alfie_gr00t --symlink-install
-source install/setup.bash
-```
-
-**4. Train or download a model checkpoint:**
-```bash
-# Place your trained model here:
-mkdir -p ~/alfiebot_ws/models
-cp /path/to/groot_alfiebot_latest.pth ~/alfiebot_ws/models/
-```
+1. Isaac-GR00T checked out at `~/Isaac-GR00T` with its venv at
+   `~/Isaac-GR00T/.venv` (torch, TensorRT and `gr00t` live there, not in
+   system python).
+2. The checkpoint under `~/Isaac-GR00T/checkpoints/alfie/` and full-pipeline
+   engines built for it under `~/Isaac-GR00T/gr00t_trt_deployment/`
+   (`scripts/deployment/build_trt_pipeline.py`). Engines are tied to the
+   venv's TensorRT version.
+3. The backbone (`nvidia/Cosmos-Reason2-2B`) in `~/.cache/huggingface`: the
+   server sets `HF_HUB_OFFLINE=1`; export `HF_HUB_OFFLINE=0` once on a fresh
+   machine to allow the download.
+4. The package built (plain `colcon build`, no `--symlink-install`); the launch
+   runs the installed copy of the script:
+   ```bash
+   cd ~/alfiebot_ws
+   colcon build --packages-select alfie_gr00t
+   source install/setup.bash
+   ```
 
 ### Launch Methods
 
-**On-device inference (server + client together):**
-```bash
-# Launches both server and client with IPC transport
-ros2 launch alfie_gr00t groot_inference.launch.py
-```
-
-**Mock mode (testing without GPU/model):**
-```bash
-ros2 launch alfie_gr00t groot_inference.launch.py mock_mode:=true
-```
-
-**Server only (no client):**
-```bash
-ros2 run alfie_gr00t groot_server --ros-args \
-    -p transport:=ipc \
-    -p model_checkpoint:=/home/alfie/alfiebot_ws/models/groot_alfiebot_latest.pth
-```
-
-**Remote TCP server:**
-```bash
-# Run on remote PC
-ros2 run alfie_gr00t groot_server --ros-args \
-    -p transport:=tcp \
-    -p bind_host:=* \
-    -p bind_port:=5555
-```
-
-### Custom Model
+**On the robot (normal use):** the `alfie@groot_server` user service.
 
 ```bash
-ros2 launch alfie_gr00t groot_inference.launch.py \
-    model_checkpoint:=/path/to/custom_model.pth
+alfie restart groot_server    # reload the server (1-4 min)
+alfie logs groot_server
 ```
 
-## ROS2 Topics
-
-| Topic | Type | Description |
-|-------|------|-------------|
-| `/alfie/groot_server/status` | std_msgs/String | Server status and statistics |
-
-### Status Message
-
-Published at 1 Hz:
-
-```python
-{
-    'total_requests': 1234,
-    'average_inference_ms': 24.5,
-    'last_inference_ms': 25.3,
-    'mock_mode': False,
-    'replay_mode': False,
-    'bind_address': 'ipc:///tmp/groot_inference.sock'
-}
-
-# When in replay mode, additional fields are included:
-{
-    'replay_mode': True,
-    'replay_episode': 0,
-    'replay_step': 150,
-    'replay_total_steps': 410,
-    'replay_done': False,
-    ...
-}
+**Server only, by hand (services stopped):**
+```bash
+ros2 launch alfie_gr00t groot_server.launch.py
 ```
+
+**Manual command:** see [ORIN_AGX_SERVER.md](ORIN_AGX_SERVER.md).
+
+`launch/groot_inference.launch.py` starts the client only.
+
+The ROS node `groot_server` (`alfie_gr00t/nodes/groot_server.py`) is stale: it
+imports a `GrootInferenceServer` class that the script no longer has, so
+`ros2 run alfie_gr00t groot_server` fails. There is no server status topic.
 
 ## Performance
 
-### Expected Performance on Jetson Orin NX 16GB
+### Jetson AGX Orin 64GB (checkpoint-v4-40000, INT8 RTC engines, 8 steps)
 
-| Mode | FPS | Latency | GPU Memory |
-|------|-----|---------|------------|
-| TensorRT FP16 | 15-20 | 50-65ms | ~4GB |
-| PyTorch FP32 | 5-8 | 125-200ms | ~6GB |
-| Mock Mode | 1000+ | <1ms | 0 |
+| Backend | Per inference | Robot round trip | GPU memory |
+|---------|---------------|------------------|------------|
+| TRT, per-step action head (deployed) | 158 ms offline | 155 ms | 4.1 GiB |
+| TRT, fused 8-step action head | 140 ms offline | 131 ms | 8.5 GiB |
+| PyTorch | ~390 ms | - | - |
+
+Offline figures and memory are from 2026-12-12 (stack down); robot round trips
+from `~/gr00t_ab/2026-11-12` and `-13`. Both TRT variants fit inside the
+client's `latency_skip: 3` (200 ms). At 4 denoising steps the round trip was
+~100 ms, which allows `latency_skip: 2`.
 
 ### Optimization Tips
 
-1. **Use TensorRT:** Set `use_tensorrt: true` for 3x speedup
-2. **Use IPC transport:** 5x faster than TCP for on-device
-3. **FP16 inference:** Enabled by default in TensorRT mode
-4. **Batch size 1:** Optimized for real-time single-sample inference
+1. **Use the TRT engines:** PyTorch is too slow for the client's timing
+2. **Denoising steps:** 8 keeps the head scan and full-rate base turns that 4
+   averages away (2026-11-12)
+3. **Per-step vs fused:** the fused head saves ~20 ms per inference for about
+   4.3 GiB more GPU memory
+4. **GPU image preprocessing:** on by default, ~10 ms less CPU per request
 
 ## Implementation Details
 
 ### Inference Pipeline
 
-1. **Receive observation** via ZeroMQ REP socket
-2. **Deserialize** msgpack → Python dict
-3. **Decode images** from JPEG → RGB numpy arrays
-4. **Prepare observation dict** for GR00T model
-5. **Run inference:**
-   - TensorRT engine (if enabled) or
-   - PyTorch model (fallback)
-6. **Serialize response** to msgpack
-7. **Send response** via ZeroMQ
+1. **Receive observation** on the PULL socket (live client) or REP socket
+2. **Deserialize** msgpack -> Python dict
+3. **Decode images** from JPEG -> RGB, split the 22D state into body-part
+   groups (base, back, left_arm, left_hand, right_arm, right_hand, head)
+4. **GR00T processor** prepares the model inputs; with RTC, the committed
+   prefix is normalized into the action-head seed
+5. **Run inference:** backbone + action head (TRT engines or PyTorch)
+6. **Decode** the normalized actions to physical units, reassemble a flat
+   H x 22 list
+7. **Send** the `[action, info]` reply
 
-### Thread Safety
+### Threads
 
-- Server runs in main ROS2 thread
-- ZeroMQ socket is NOT thread-safe (single-threaded access only)
-- Timer callback processes one request per cycle (~1ms loop)
+- Main thread: the REQ/REP loop (1 s receive timeout so SIGINT/SIGTERM can
+  stop it)
+- Async IO thread: PULL -> decode, processor and RTC seed (CPU) -> a single-slot
+  buffer, where a newer observation replaces one not yet started
+- Async GPU thread: inference on the buffered input -> PUSH
+- REQ/REP `get_action` and the async GPU thread share the model without a
+  lock; run the eval tools only while the live client is inactive
 
 ### Error Handling
 
-- Invalid observations return error response
-- Model failures return error response
-- Socket errors logged and connection maintained
-- IPC socket cleaned up on shutdown
+- A failed REQ/REP request returns `{"error": ...}`; the loop keeps serving
+- A failed async request is logged; no reply is pushed
+- A missing checkpoint exits at startup; the launch restarts the server after
+  15 s
+- On SIGINT/SIGTERM the server closes its sockets and exits (the launch allows
+  15 s before SIGKILL escalation)
 
 ## File Structure
 
 ```
 alfie_gr00t/
 ├── alfie_gr00t/
-│   └── nodes/
-│       ├── groot_client.py       # Client node
-│       └── groot_server.py       # Server node (this file)
+│   ├── core/
+│   │   ├── rtc_prefix.py              # Client RTC prefix (prev_actions)
+│   │   ├── zmq_async_client.py        # Client PUSH/PULL
+│   │   └── zmq_client.py              # Client REQ/REP (ping, info, sync inference)
+│   ├── nodes/
+│   │   ├── groot_client.py            # Client node
+│   │   └── groot_server.py            # Stale ROS wrapper (broken import)
+│   └── scripts/
+│       └── groot_inference_server.py  # The server
 ├── config/
-│   ├── groot_client.yaml         # Client configuration
-│   └── groot_server.yaml         # Server configuration
+│   ├── groot_client.yaml              # Client configuration
+│   └── groot_server.yaml              # Server configuration
 ├── launch/
-│   └── groot_inference.launch.py # Launches server + client
-├── GROOT_CLIENT.md               # Client documentation
-└── GROOT_SERVER.md               # This document
+│   ├── groot_inference.launch.py      # Client only
+│   └── groot_server.launch.py         # Server from the Isaac-GR00T venv
+├── GROOT_CLIENT.md                    # Client documentation
+├── GROOT_SERVER.md                    # This document
+└── ORIN_AGX_SERVER.md                 # Launching the server on the robot
 ```
 
 ## Troubleshooting
@@ -306,63 +358,62 @@ alfie_gr00t/
 ### Server won't start
 
 ```bash
-# Check if IPC socket already exists
-ls -la /tmp/groot_inference.sock
+# Follow the server log
+alfie logs groot_server
 
-# Remove stale socket
-rm /tmp/groot_inference.sock
+# Something else on the ports? The launch skips starting if 5555 is taken.
+ss -ltnp | grep -E ':555[567]'
 ```
 
 ### Model not loading
 
 ```bash
-# Check model file exists
-ls -la /home/alfie/alfiebot_ws/models/groot_alfiebot_latest.pth
-
-# Run in mock mode to test
-ros2 launch alfie_gr00t groot_inference.launch.py mock_mode:=true
+# Check the checkpoint and engines exist
+ls ~/Isaac-GR00T/checkpoints/alfie/checkpoint-v4-40000/processor_config.json
+ls ~/Isaac-GR00T/gr00t_trt_deployment/alfie_v4_40k_int8_rtc/engines/
 ```
 
-### Low FPS
+Loading takes 1-4 minutes; the server answers pings only after it.
+
+### Slow inference
 
 ```bash
-# Enable TensorRT
-ros2 launch alfie_gr00t groot_inference.launch.py use_tensorrt:=true
+# Is it on the TRT engines? The startup log says "TensorRT mode: ..."
+alfie logs groot_server
 
-# Check GPU usage
-nvidia-smi
-
-# Monitor inference timing
-ros2 topic echo /alfie/groot_server/status
+# GPU load
+tegrastats
 ```
+
+Run the Test 7 consistency check in `scripts/hybrid_image_test.py` after any
+engine rebuild (CLAUDE.md, "Quick Diagnostic Commands").
 
 ### Connection Issues
 
 ```bash
-# Test ZMQ server
-python3 -c "import zmq; ctx=zmq.Context(); s=ctx.socket(zmq.REP); s.bind('ipc:///tmp/test.sock'); print('Bound')"
-
-# Check port availability (TCP mode)
-netstat -tulpn | grep 5555
+# Is the client up and has it reached the server?
+ros2 topic echo --once /alfie/groot_client/ready
+ros2 topic echo /alfie/groot_client/status
 ```
 
 ## Integration with Client
 
-The server is designed to work with [groot_client.py](alfie_gr00t/nodes/groot_client.py). See [GROOT_CLIENT.md](GROOT_CLIENT.md) for client documentation.
+The server works with [groot_client.py](alfie_gr00t/nodes/groot_client.py). See
+[GROOT_CLIENT.md](GROOT_CLIENT.md) for client documentation.
 
-**Typical deployment:**
+**Typical deployment:** both run as bringup services (`alfie@groot_server`,
+`alfie@groot`). The client latches `/alfie/groot_client/ready` once the server
+answers a ping. To run a task by hand:
 
 ```bash
-# Single launch file starts both server and client
-ros2 launch alfie_gr00t groot_inference.launch.py
-
-# Activate inference
 ros2 topic pub --once /alfie/groot_client/activate std_msgs/Bool "data: true"
 ```
 
 ## Episode Replay Mode
 
-Replay mode serves pre-recorded actions from a LeRobot-format dataset. The client sees no difference -- it receives 16x22D normalized action arrays as usual, but they come from disk instead of model inference.
+Replay mode serves recorded actions from a LeRobot-format dataset through
+Isaac-GR00T's `ReplayPolicy`, in place of model inference. No model is loaded
+and RTC is off.
 
 ### Dataset Structure
 
@@ -380,87 +431,46 @@ Replay mode serves pre-recorded actions from a LeRobot-format dataset. The clien
     └── ...
 ```
 
-### Running Replay (Standalone)
+### Running Replay
+
+Stop the `groot_server` service first (the ports are the same):
 
 ```bash
-python3 ~/alfiebot_ws/src/alfie_gr00t/alfie_gr00t/scripts/groot_inference_server.py \
+cd ~/Isaac-GR00T
+.venv/bin/python ~/alfiebot_ws/src/alfie_gr00t/alfie_gr00t/scripts/groot_inference_server.py \
     --dataset-path /home/alfie/alfie_data/raw/2026-11-11_s01_hw2/lerobot \
     --episode-index 0 \
-    --transport tcp --port 5555
+    --host 127.0.0.1 --port 5555
 ```
-
-### Running Replay (ROS2 Launch)
-
-```bash
-ros2 launch alfie_gr00t groot_inference.launch.py \
-    dataset_path:=/home/alfie/alfie_data/raw/2026-11-11_s01_hw2/lerobot \
-    episode_index:=0
-```
-
-### Running Replay (ROS2 Node)
-
-```bash
-ros2 run alfie_gr00t groot_server --ros-args \
-    -p dataset_path:=/home/alfie/alfie_data/raw/2026-11-11_s01_hw2/lerobot \
-    -p episode_index:=0 \
-    -p transport:=tcp \
-    -p bind_port:=5555
-```
-
-### CLI Arguments (Standalone Server)
-
-| Argument | Default | Description |
-|----------|---------|-------------|
-| `--dataset-path` | `""` | Path to LeRobot-format dataset (enables replay mode) |
-| `--episode-index` | `0` | Episode index to replay |
-| `--stats-path` | `""` | Path to stats.json (auto-detected if empty) |
-
-### Mode Priority
-
-When multiple modes are configured, the server uses this priority:
-
-1. **Replay** -- if `dataset_path` is set
-2. **Mock** -- if `mock_mode` is true
-3. **Production** -- loads model from `model_checkpoint`
 
 ### Behavior
 
-- Each client request advances the replay by 1 step (matching 15 FPS)
-- When the episode ends, the last action is held indefinitely
-- If the parquet file is not found, the server falls back to mock mode
-- Stats are auto-detected from `{dataset_path}/meta/stats.json`
+- Each request returns the next 16 recorded actions in physical units and
+  advances by `--execution-horizon` steps (default 16)
+- Past the end of the episode the last action is repeated
+- Known issues in the code as of 2026-12-15: the script looks up the
+  `new_embodiment` modality config without importing `alfiebot_config.py`,
+  which registers it, and it does not pass `--episode-index` to
+  `ReplayPolicy` (which starts at episode 0)
 
 ## Development
 
-### Testing without Robot
+### Testing without the Robot
 
-Run in mock mode to test the communication pipeline:
+Use the diagnostic scripts against the running server instead of a live run:
+`scripts/groot_open_loop_eval.py` (see [ORIN_AGX_SERVER.md](ORIN_AGX_SERVER.md))
+and `scripts/hybrid_image_test.py`.
 
-```bash
-# Start server in mock mode
-ros2 launch alfie_gr00t groot_inference.launch.py mock_mode:=true
+### Changing the Inference Backend
 
-# In another terminal, activate client
-ros2 topic pub --once /alfie/groot_client/activate std_msgs/Bool "data: true"
-
-# Monitor status
-ros2 topic echo /alfie/groot_server/status
-ros2 topic echo /alfie/groot_client/status
-```
-
-### Adding Custom Inference Backend
-
-To use a different inference backend, modify `_run_inference()` in [groot_server.py](alfie_gr00t/nodes/groot_server.py):
-
-```python
-def _run_inference(self, images, state, language):
-    # Your custom inference code here
-    actions = your_model.predict(images, state, language)
-    return actions  # Must return (16, 22) numpy array
-```
+Inference goes through `JpegPolicyWrapper._gpu_infer()` (async path) and
+`_get_action()` (REQ/REP) in
+[groot_inference_server.py](alfie_gr00t/scripts/groot_inference_server.py);
+both must return the flat H x 22 action list.
 
 ## See Also
 
+- [ORIN_AGX_SERVER.md](ORIN_AGX_SERVER.md) - Launching the server on the robot
 - [GROOT_CLIENT.md](GROOT_CLIENT.md) - Client node documentation
 - [README.md](README.md) - Package overview
-- [alfiebot_config.py](alfie_gr00t/alfiebot_config.py) - GR00T modality configuration
+- [alfiebot_config.py](alfie_gr00t/alfiebot_config.py) - GR00T modality configuration (training; the server reads the checkpoint's config)

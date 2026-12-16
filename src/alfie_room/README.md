@@ -7,7 +7,9 @@ he has been shown. (With navigation running and the rooms drawn in the Map
 Editor, the agent answers from the map instead: alfie_nav README, "Rooms and
 no-go zones".) `room_node` embeds views of the left wide eye with DINOv2 ViT-S/14 (ONNX,
 CUDA) and matches them against a JSON store of learned rooms. The conversation
-agent drives it over local HTTP and owns the head motion.
+agent drives it over local HTTP and owns the head motion; alfie_nav's
+explore_node also classifies its look-rounds while it maps, and its localizer
+uses the map routes below.
 
 ## Using it
 
@@ -15,7 +17,7 @@ It starts with bringup. Talk to Alfie:
 
 | Say | Tool | What happens |
 |---|---|---|
-| "This is the kitchen" | `learn_room` | The head sweeps all the way around and every view is saved as *kitchen*. |
+| "This is the kitchen" | `learn_room` | The head sweeps all the way around and every view is saved as *kitchen*. With navigation running, the spot is also remembered on the map as a place called *kitchen*. |
 | "Learn the kitchen again from here" | `learn_room` | Another sweep is added to the room (more reliable). |
 | "Relearn the kitchen from scratch" | `learn_room(replace)` | The room's old views are dropped first. |
 | "Which room are we in?" | `identify_room` | The room drawn on the map, when he knows where he is. Otherwise a glance straight ahead; if that isn't a confident match, a sweep that stops as soon as the views agree. |
@@ -40,9 +42,9 @@ wide eye's 104 deg FOV overlaps neighbouring stops by more than half.
 `Body.sweep_head` holds each stop until the head reports it within 0.05 rad for
 0.15 s, waits 0.3 s, then the room tool calls `/capture`, which embeds the first
 frame to arrive after the request. The head returns to centre afterwards. A
-sweep takes about 15 s. It is refused while a GR00T task runs, on e-stop, or
-with the head disabled; `learn_room` then learns only the current view and says
-so.
+sweep takes about 15 s. It is refused while a task (a GR00T run or an errand)
+runs, on e-stop, with the head disabled or not reporting its position;
+`learn_room` then learns only the current view and says so.
 
 ## HTTP API (127.0.0.1:8182)
 
@@ -51,13 +53,13 @@ All bodies are JSON; all fields optional unless noted.
 | Route | Body | Returns |
 |---|---|---|
 | `POST /capture` | `fresh` (default true), `label` | `{"capture": id}`; the last 64 are kept |
-| `POST /classify` | `captures: [ids]`, or `fresh` for the current view | `room` (null when unknown), `score`, `best_guess`, `runner_up`, `scores`, `views`, `known_rooms` |
-| `POST /teach` | `name` (required), `captures` or `fresh`, `replace` | `taught`, `views_added`, `exemplars`, `known_rooms` |
+| `POST /classify` | `captures: [ids]`, or `fresh` for the current view; `interim` (no log line, no `/alfie/room`) | `room` (null when unknown), `unknown`, `score`, `best_guess`, `runner_up`, `runner_up_score`, `scores`, `views`, `known_rooms` |
+| `POST /teach` | `name` (required), `captures` or `fresh`, `replace` | `taught`, `views_added`, `exemplars`, `replaced`, `known_rooms` |
 | `POST /forget` | `name` (required) | `forgotten` (null if no such room) |
-| `GET /rooms` | | `{"rooms": {name: views}}` |
-| `POST /view` | | `view` (an id), `stamp_ns`, `brightness`: the current view from the navigation camera |
-| `POST /check` | `view`, `pose: [x, y, yaw]` of the camera | `agrees`, `here` (similarity there), `similarity`, `best` |
-| `POST /locate` | `views: [{view, from_base: [x, y, yaw]}]` | `pose` of the base, `score`, `lead` |
+| `GET /rooms` | | `{"rooms": {name: views}, "known_rooms": [names]}` |
+| `POST /view` | | `view` (an id), `stamp`, `stamp_ns`, `brightness`: the current view from the navigation camera |
+| `POST /check` | `view`, `pose: [x, y, yaw]` of the camera | `agrees`, `known` (the map has a view from there), `here` (similarity there), `similarity`, `best` |
+| `POST /locate` | `views: [{view, from_base: [x, y, yaw]}]` | `pose` of the base, `score`, `lead`, `views` |
 
 The last three need the map's views (below); while they are being read the
 answer is `{"error": ..., "building": true}`.
@@ -114,10 +116,10 @@ alfie_agent `tools/room.py`).
 |---|---|---|
 | `left_topic` | `stereo_camera/left_wide/image_raw/compressed` | |
 | `http_port` | 8182 | |
-| `model_path` | `~/alfiebot_ws/models/dinov2_vits14.onnx` | Downloaded once from `onnx-community/dinov2-small` if missing |
+| `model_path` | `~/alfiebot_ws/models/dinov2_vits14.onnx` | Downloaded once in the background from `onnx-community/dinov2-small` if missing and online; or export it with `scripts/export_dinov2_onnx.py --out <path>` (torch.hub). alfie_face's pet_node and alfie_senses' body_node load the same file |
 | `input_width` x `input_height` | 350 x 252 | Multiples of 14; the 352x256 frame is center-cropped, not squashed |
 | `store_path` | `~/alfiebot_ws/data/rooms/rooms.json` | Records the encoder and input size; a mismatch is warned at startup (re-learn) |
-| `sim_threshold`, `margin` | 0.6, 0.08 | |
+| `sim_threshold`, `margin` | 0.6, 0.08 | Can be set live (`ros2 param set /alfie/room_node sim_threshold ...`) |
 | `max_exemplars_per_room` | 45 | Last 5 sweeps; oldest dropped |
 | `vault_root` | `~/obsidian` | |
 | `map`, `map_dir` | `nav_map` of the launch, `~/alfie_maps` | The map whose views `/check` and `/locate` use |

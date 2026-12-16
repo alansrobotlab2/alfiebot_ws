@@ -1,5 +1,23 @@
 # GR00T Client-Server Refactoring Status
 
+> **Status (2026-12-15).** This tracks the Feb 2026 (GR00T N1.6) refactor. Phases 1-4 stand as described,
+> except where noted here. Since then:
+> - **Phase 5 (AH=4) was not kept.** `alfiebot_config.py` was set to `delta_indices=list(range(4))` on
+>   2026-02-15; the N1.7 move (2026-10-24) replaced it. The deployed checkpoint has a 16-step horizon,
+>   executed 8 steps per chunk (`n_action_steps` 8, `latency_skip` 3, window actions[3:11]) with native RTC.
+> - **Phase 6 (on-device) was done differently.** Server and client both run on the Jetson AGX Orin, but the
+>   client-server split stayed: localhost ZMQ (REQ/REP 5555, async PUSH/PULL 5556/5557). There is no
+>   `DirectPolicyBridge`. The server loads Isaac-GR00T's full-pipeline INT8 TensorRT engines
+>   (`--trt-engine-dir`); `TensorRTDiTWrapper` is gone. Round trip ~130-155 ms at 8 denoising steps.
+> - **The server is started from `config/groot_server.yaml`** by `launch/groot_server.launch.py` (the
+>   `alfie@groot_server` user service), which turns each key into a `groot_inference_server.py` flag and runs
+>   it from the Isaac-GR00T venv. The yaml is no longer vestigial.
+> - **Remaining Cleanup below is mostly done:** `latency_skip_base` and `max_joint_delta` are gone from the
+>   client, yaml and launch file; `_blend_from` is live again behind `chunk_blend_steps` (0 in the yaml).
+>   The `SafetyMonitor` limit methods are still uncalled.
+> - **Values in the timing and tuning tables are Feb 2026.** Current values: `config/groot_client.yaml`,
+>   `config/groot_server.yaml`; current architecture: CLIENT_SERVER.md, GROOT_CLIENT.md, GROOT_SERVER.md.
+
 ## Summary
 
 This document tracks the refactoring of the alfiebot GR00T client-server. The initial refactor (Phases 1-4) is **complete** — the server uses `PolicyServer` + `JpegPolicyWrapper`, the client supports `n_action_steps`, and `ReplayPolicy` replaces custom replay logic. Remaining cleanup is documented below.
@@ -40,7 +58,7 @@ server = PolicyServer(wrapped, host=host, port=port)
 
 **Deviation from plan:** The original plan estimated ~150 lines. Actual is 694 because TRT wrapper adds ~220 lines and the custom run loop with signal handling adds ~50 lines (needed because `PolicyServer.run()` blocks on `socket.recv()` with no timeout, preventing clean Ctrl-C shutdown).
 
-**Server is now a standalone CLI script** (not a ROS2 node). `groot_server.yaml` is vestigial — the server uses command-line arguments instead:
+**Server is now a standalone CLI script** (not a ROS2 node). At the time `groot_server.yaml` was vestigial and the server took command-line arguments only; since then `launch/groot_server.launch.py` builds these flags from `groot_server.yaml` (see the status note). The script must run from the Isaac-GR00T venv:
 ```bash
 python groot_inference_server.py --checkpoint /path/to/model --host 0.0.0.0
 python groot_inference_server.py --dataset-path /path/to/dataset --episode-index 3
@@ -103,6 +121,8 @@ The client now speaks the NVIDIA `MsgSerializer` protocol natively:
 
 ### Dead Parameters in Client
 
+Resolved since: `latency_skip_base`, `max_joint_delta` (client side) and `_blend_steps` are removed; `_blend_from` is read again when `chunk_blend_steps > 0`. `ActionPublisher.publish_action()` still takes an unused `max_joint_delta` argument. The table is the Feb 2026 finding.
+
 Several parameters are declared, read, logged on startup, and present in config/launch files, but **never actually used** in the command callback or anywhere else:
 
 | Parameter | Declared | Used? | Notes |
@@ -126,15 +146,19 @@ Several parameters are declared, read, logged on startup, and present in config/
 - `apply_limits()` — never called
 - `compute_delta_limits()` — never called
 
-The client only calls `is_safe()` (e-stop + watchdog check), `update_inference_time()`, `record_failure()`, and `reset_failures()`. The limit methods exist for potential future use but could be removed to simplify.
+The client only uses the e-stop + watchdog check (now via `unsafe_reason()` in `ActionPublisher`), `update_inference_time()`, `record_failure()`, and `reset_failures()`; still true as of 2026-12-15. The limit methods exist for potential future use but could be removed to simplify.
 
 ### Vestigial `groot_server.yaml`
 
-`config/groot_server.yaml` contains parameters (`model_checkpoint`, `use_tensorrt`, `mock_mode`, `action_horizon`, `device`, `dataset_path`, `episode_index`, `stats_path`) for the old ROS2 server node. The server is now a standalone CLI script and ignores this file entirely. The ROS2 server node (`nodes/groot_server.py`) may still reference it — check if that node is still used.
+Resolved: `config/groot_server.yaml` was rewritten for N1.7 and is now the source of truth for `launch/groot_server.launch.py` (checkpoint, TRT engine dir, denoising steps, RTC, ports, venv python). The ROS2 server node `nodes/groot_server.py` (entry point `groot_server`) is unused; it imports a `GrootInferenceServer` class that `groot_inference_server.py` no longer defines.
+
+Feb 2026 finding: `config/groot_server.yaml` contained parameters (`model_checkpoint`, `use_tensorrt`, `mock_mode`, `action_horizon`, `device`, `dataset_path`, `episode_index`, `stats_path`) for the old ROS2 server node, and the standalone CLI script ignored it.
 
 ---
 
-## n_action_steps: Current Status
+## n_action_steps: Status (Feb 2026)
+
+Superseded: since the N1.7 move the client runs `n_action_steps` 8. On 2026-11-12 robot trials, 8 steps per chunk fixed most of the reach/hold flip-flop seen at 4; RTC keeps consecutive chunks consistent (see `config/groot_client.yaml`). The findings below are for the N1.6 absolute-action model without RTC.
 
 The refactor plan's main thesis was that `n_action_steps < 16` would make the system more responsive. Testing revealed:
 
@@ -148,7 +172,9 @@ The refactor plan's main thesis was that `n_action_steps < 16` would make the sy
 
 ---
 
-## Current Architecture (Post-Refactor)
+## Architecture After the Refactor (Feb 2026)
+
+Snapshot of Feb 2026. Since then `core/` also holds `chunk_buffer.py`, `action_smoother.py`, `action_interpolator.py`, `rate_limited_interpolator.py`, `rtc_prefix.py`, `zmq_async_client.py` and `image_utils.py`; `rosbag_to_groot.py` is in the package-level `scripts/` folder, not `alfie_gr00t/scripts/`; the link is localhost on the Orin, not WiFi; the N1.7 processor replaced the 224x224 crop (see CLAUDE.md "Image Pipeline"); and joint EMA moved from `ActionPublisher` to the rate limiter. Line counts are from then.
 
 ### File Map
 
@@ -161,19 +187,20 @@ alfie_gr00t/
     normalization.py                   Stats-based normalization (offline analysis)
   nodes/
     groot_client.py         785 lines  Main ROS2 node: inference loop + 100Hz command
-    groot_server.py                    Local server node (may be vestigial)
+    groot_server.py                    Local server node (unused; broken import as of 2026-12)
     data_recorder.py                   Data collection node
   scripts/
     groot_inference_server.py  694 lines  Standalone GPU inference server
     groot_open_loop_eval.py            Open-loop eval tool
     hybrid_image_test.py               Diagnostic tool for image domain gap
-    rosbag_to_groot.py                 ROS2 bag -> LeRobot format converter
     ...
   utils/
     safety.py               241 lines  E-stop, watchdog, joint/velocity limits
+scripts/
+  rosbag_to_groot.py                   ROS2 bag -> LeRobot format converter
 config/
   groot_client.yaml                    Client ROS2 parameters
-  groot_server.yaml                    (vestigial — server uses CLI args)
+  groot_server.yaml                    (vestigial then; now read by groot_server.launch.py)
 launch/
   groot_inference.launch.py            Launches client node only
 ```
@@ -227,7 +254,7 @@ Cameras (352x256 JPEG) + Robot State
   - Publish to /alfie/robotlowcmd
 ```
 
-### Key Timing
+### Key Timing (Feb 2026)
 
 ```
 Action step period:     67ms (1/15 FPS, matches training)
@@ -239,7 +266,9 @@ Full cycle:             ~1.2s (chunk + inference)
 Effective inference Hz: ~0.83 Hz
 ```
 
-### Tuning Parameters (Active)
+### Tuning Parameters (Active in Feb 2026)
+
+Since renamed or retuned: `action_smoothing_alpha` became `base_smoothing_alpha` / `joint_smoothing_alpha` (0.3, applied in the rate limiter); `n_action_steps` is 8; `back_init_height` is 0.34; the server's denoising steps come from `groot_server.yaml` (`denoising_steps` 8).
 
 | Parameter | Default | Where | Effect |
 |-----------|---------|-------|--------|
@@ -252,7 +281,7 @@ Effective inference Hz: ~0.83 Hz
 | `--compile-backbone` | off | server CLI | torch.compile on backbone |
 | `--denoising-steps` | model default (4) | server CLI | Override denoising steps |
 
-### Tuning Parameters (Declared but Unused — Dead Code)
+### Tuning Parameters (Declared but Unused — Dead Code, Feb 2026; since removed)
 
 | Parameter | Default | Where | Was Used For |
 |-----------|---------|-------|-------------|
@@ -263,6 +292,8 @@ Effective inference Hz: ~0.83 Hz
 ---
 
 ## Phase 5: Action Horizon = 4 — Matching Inference Rate
+
+Not kept (see the status note at the top). Plan as written in Feb 2026; line references are to the client of that time.
 
 ### Why AH=4
 
@@ -275,7 +306,7 @@ With AH=4:
 - **The model LEARNS shorter plans:** Unlike using `n_action_steps<16` with an AH=16 model (which caused "praying mantis" trajectory repetition), AH=4 training teaches the model to make coherent 267ms plans. Each plan is a complete thought, not a truncated 16-step trajectory.
 - **Observation freshness:** Max observation staleness drops from ~1.2s to ~400ms.
 
-Training config is already updated (`alfiebot_config.py`): `delta_indices=list(range(4))`.
+Training config was updated at the time (`alfiebot_config.py`, 2026-02-15): `delta_indices=list(range(4))`. It is now `ACTION_HORIZON = 16`.
 
 ### Timing Analysis
 
@@ -462,6 +493,8 @@ When using `--dataset-path` for replay validation, pass `--execution-horizon 4` 
 
 ## Phase 6: On-Device Inference
 
+Done in a different form (see the status note at the top): both processes on the AGX Orin, ZMQ over localhost, full-pipeline INT8 TensorRT engines. Plan as written in Feb 2026.
+
 ### Goal
 
 Run GR00T inference directly on-device, eliminating the client-server split. This removes WiFi latency, ZMQ serialization overhead, and JPEG encode/decode cycles — and enables GPU pipeline optimizations that are impossible across a network boundary.
@@ -599,6 +632,8 @@ The Orin AGX has ~2-3x the CUDA compute of the NX (2048 vs 1024 CUDA cores on AG
 ---
 
 ## Reference Files (NVIDIA)
+
+Paths are relative to the Isaac-GR00T checkout (`~/Isaac-GR00T`); all still exist there at N1.7.
 
 | File | What it provides |
 |------|-----------------|

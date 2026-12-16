@@ -38,8 +38,8 @@ Bump `version` in `package.json` (and add a `CHANGELOG.md` entry) when you ship
 a change so Foxglove replaces the installed copy, and delete the previous
 `.foxe` from this folder (`*.foxe` is gitignored, so it is never committed).
 
-The panels that call the robot's web services through nginx (Episode Manager
-and Servo Tool from the web app) need the current `systemd/foxglove-proxy.conf`
+The panels that call the robot's web services through nginx (Episode Manager,
+Servo Tool and Gesture Editor from the web app) need the current `systemd/foxglove-proxy.conf`
 installed on the robot; see `systemd/FOXGLOVE-PROXY.md`.
 
 ## Install
@@ -58,7 +58,7 @@ recording context (task, source, correction round, operator), conversion,
 synced playback, labelling and quality review. It talks to the episode manager
 node's HTTP API; see `alfie_gr00t/DATA_COLLECTION.md` for the workflow. The
 node's own web page (`alfie_gr00t/episode_manager/web`) uses the same API but
-only plays, relabels and deletes.
+only switches datasets, converts, plays, relabels and deletes.
 
 1. The node runs as the `alfie@episode_manager` service (Alfie Services panel,
    or `alfie start episode_manager`); by hand, with that service stopped:
@@ -82,8 +82,10 @@ only plays, relabels and deletes.
    parameter (default `https://app.foxglove.dev`). It logs each origin it
    refuses once; if the panel can't connect, add the origin from that log line.
 
-Keyboard shortcuts (J/K, Space, arrows, 1-9, Del) work while the panel has
-focus, and take precedence over Foxglove's own while it does.
+Keys while the panel has focus, taking precedence over Foxglove's own: J / K
+(or Down / Up) next / previous episode, Space play / pause, Left / Right step a
+frame (Shift: a second), Home back to the start, L loop, Del delete, T or / the
+task picker.
 
 ## Servo Tool panel
 
@@ -138,7 +140,7 @@ picks it up on its next play.
 
 On the robot, after **Take control** (mux source `editor`, priority 105: above
 VR, below servotool): Play on robot (from the live pose, ending at rest), Pose
-at playhead / Pose robot (move there and hold), Limp left / right (to pose an
+at playhead / Pose robot (move there and hold), Stop, Limp left / right (to pose an
 arm by hand, then **From robot**), Release (to rest, then limp), E-STOP. The
 same deadman as Servo Tool: if the panel stops heartbeating for
 `control_timeout` (1.5 s) the node releases, which sends the arms to rest and
@@ -146,7 +148,8 @@ then lets them go limp.
 
 Keys while the panel has focus: Space play / pause, Del delete the key,
 Ctrl+Z / Ctrl+Shift+Z undo / redo, Ctrl+C / Ctrl+V copy / paste a key's
-values, Ctrl+S save, arrows step the playhead. A browser without WebGL shows
+values, Ctrl+S save, arrows step the playhead (0.05 s), Home back to the
+start. A browser without WebGL shows
 everything but the 3D view.
 
 ## Alfie Services panel

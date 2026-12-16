@@ -38,9 +38,11 @@ tracks:
     keys: [{t: 0.0, q: [6, 6], ease: step}]
 ```
 
-Eases (how a key is reached from the one before): `smooth` passes through
-keys between their neighbours and stops on peaks (monotone cubic, never
+Eases (how a key is reached from the one before): `smooth` (the default) passes
+through keys between their neighbours and stops on peaks (monotone cubic, never
 overshoots); `ease` stops on the key; `linear`; `step` jumps at the key's time.
+Arm tracks are always absolute; head and back are relative unless the track says
+`relative: false`.
 
 A played clip is: a lead-in from wherever the robot is to the first key, the
 keys, then a return: arms to their end posture, head and back to where they
@@ -156,8 +158,9 @@ a refused origin once, so add the desktop app's from that line if needed.
     enough for its timers to be throttled), the editor releases (rest, then limp).
   - E-stop is on the panel.
 
-Shortcuts, while the panel has focus: Space play/pause, Del delete key, Ctrl+Z / Ctrl+Shift+Z undo/redo,
-Ctrl+C / Ctrl+V copy/paste key values, Ctrl+S save, ←/→ step the playhead.
+Shortcuts, while the panel has focus: Space play/pause, Del or Backspace delete key, Ctrl+Z /
+Ctrl+Shift+Z (or Ctrl+Y) undo/redo, Ctrl+C / Ctrl+V copy/paste key values, Ctrl+S save, ←/→ step
+the playhead 0.05 s, Home back to the start.
 
 ## The gesture node
 
@@ -200,8 +203,11 @@ turns the torque off: no holding current, no heat.
   torqued away from rest (`catch_sources`), the arm is taken before its board's
   watchdog drops it and settled to the nearest posture. servotool and the editor
   are excluded: their release means limp.
-- **Back watch:** a hanging arm is folded when the back heads below what
-  hanging needs.
+- **Back watch:** a hanging arm is folded when the back (measured or
+  commanded) heads below what hanging needs plus `back_watch_margin` (0.03 m).
+  A fold that would collide is retried every tick and logged once. While the
+  back reports itself uncalibrated (after a board reboot it reads 0 m wherever
+  it is), the back watch, back rest and idle postures all wait.
 - **Rest clips:** idle posture changes and `rest:folded` / `rest:hanging` play
   the clips `rest_folded` / `rest_hanging`, so how Alfie settles is edited in
   the editor like any gesture (an arm the clip leaves out goes straight
@@ -222,9 +228,16 @@ turns the torque off: no holding current, no heat.
   clause. Tags are dropped in a turn that read web or relayed content, as motion
   tools are refused there.
 - **Reply style** (`style_gestures`, default `sad:sigh`): the voice style of a
-  reply's first clause, at most once per `style_cooldown_s`. A tag in the same
-  reply wins.
+  reply's first clause, at most once per `style_cooldown_s` (300 s). A tag in the
+  same reply wins.
 - **Reflexes:** waving back when Alfie answers a wave where he stands; a shrug
   after a task fails.
 - **Tasks:** before a task whose start pose is folded, a hanging arm is folded
   through the gesture node first.
+
+## Tests
+
+`python3 -m pytest test/` from the package directory, with ROS sourced (one
+test imports `gesture_node`; no running nodes needed; about a minute): the
+clip format, interpolation, planning and checks, the posture back limits, and
+every shipped clip (and its mirror) clean from `folded` and `hanging` at 0.34 m.

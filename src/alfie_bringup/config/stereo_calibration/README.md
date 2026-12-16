@@ -1,13 +1,18 @@
 # Stereo calibration (F1)
 
-Intrinsics/extrinsics for the ELP H120 `left_wide` / `right_wide` streams, as
-`left.yaml` / `right.yaml` in this directory. The GStreamer camera node ships a
-*fabricated* CameraInfo (fx = width); the depth pipeline (`alfie_depth`) uses these.
+Intrinsics/extrinsics for the ELP H120 eyes, one pair of YAMLs per stream:
+`left_full.yaml` / `right_full.yaml` for the 800x582 `left_full` / `right_full`
+streams (what the depth pipeline, `alfie_depth`, uses by default), and
+`left.yaml` / `right.yaml` for the 352x256 `left_wide` / `right_wide` streams.
+The GStreamer camera node ships a *fabricated* CameraInfo (fx = width); these
+replace it.
 
 ## Important
 
-- **Calibrate at the resolution the pipeline runs at: 352x256** (what bringup and
-  GR00T use). If the camera node's output size changes, recalibrate.
+- **Calibrate the stream the pipeline runs on.** `stereo_calibrate` takes the
+  800x582 full streams by default (`stream:=full`, writes `*_full.yaml`);
+  `-p stream:=wide` calibrates the 352x256 GR00T streams (writes `left.yaml` /
+  `right.yaml`). If the camera node's output size changes, recalibrate.
 - The eyes are swapped in the raw sensor frame; the camera node already de-swaps
   them, so calibrate the published topics, not the raw device.
 
@@ -15,24 +20,23 @@ Intrinsics/extrinsics for the ELP H120 `left_wide` / `right_wide` streams, as
 
 Bringup captures the camera's 3200x1200 mode and the camera node shrinks each
 1600x1164 eye 2x to the 800x582 `*_full` streams (`full_width`/`full_height`).
-`left_full.yaml` / `right_full.yaml` are for that: the 1600x600-mode calibration
-(kept as `*_full.1600x600.yaml`) with each eye's measured mode offset (about
-2.5 px across, 18 px down at 800x582) folded into the optical centre. D, R and
-the focal length are unchanged. Checked on live pairs: 0.0 px row error after
-rectification with these files, 1.2 px with the 1600x600 ones.
+`left_full.yaml` / `right_full.yaml` are a chessboard calibration of those
+streams in this mode (session 20261211-162458, commit 07fdb88: baseline
+59.70 mm, held-out row misalignment 0.186 px, RMS 0.312).
 
-The rectified image's centre (`P` cy, the same in both eyes) is 21.5 px lower
-than in the 1600x600 files, following the optical centre. With the old value
-the rectified images asked for rows below the bottom of the new images: a
-black crescent 19 rows high in the left eye and 6 in the right, which
-Fast-FoundationStereo turned into depth of 5 to 30 cm (black points between
-the camera and the floor, obstacles in the grid). Any cy from +19.5 to +23.75
-leaves no rectified pixel without a source; +21.5 is the middle.
+Before it, the 1600x600-mode calibration (kept as `*_full.1600x600.yaml`) was
+used with each eye's measured mode offset folded into the optical centre and
+the rectified centre (`P` cy) moved 21.5 px down. With the old cy the
+rectified images asked for rows below the bottom of the new images: a black
+crescent along the bottom, which Fast-FoundationStereo turned into depth of 5
+to 30 cm (obstacles in the grid between the camera and the floor). If depth
+shows points just below the camera again, check the rectified images for
+black edges first.
 
-`left.yaml` / `right.yaml` (the 352x256 wide streams,
-used only by `depth.launch.py stream:=wide`) are still from the 1600x600 mode,
+`left.yaml` / `right.yaml` (the 352x256 wide streams, used by
+`depth.launch.py stream:=wide` and by the camera group's `stereo_camera_info_pub`,
+which publishes them on `stereo_camera/{left,right}/camera_info`) are still from the 1600x600 mode,
 whose wide view sits about 8 px lower; recalibrate before using that stream.
-A new chessboard calibration of the full streams replaces all of this.
 
 ## Procedure (headless)
 
@@ -69,8 +73,10 @@ A new chessboard calibration of the full streams replaces all of this.
    Live view: `/alfie/depth/stereo_calibrate/preview/compressed` in Foxglove.
    `~/undo` and `~/solve` (std_srvs/Trigger) drop the last view / solve early.
 4. It solves (about a minute), prints the checks and, if all pass, writes the YAMLs here (old
-   ones kept as `.bak`). Limits: stereo RMS 0.5 px, held-out row misalignment 0.4 px,
-   held-out scale 1.5%, baseline 30-150 mm, boards reaching 60% of the image (a fit
+   ones kept with a timestamp, `<name>.<YYYYMMDD-HHMMSS>.bak`). Limits: at least 20 usable views, stereo RMS 0.5 px, held-out row
+   misalignment 0.4 px (pixel limits are 352-wide pixels, scaled up for the full
+   eyes), held-out scale 1.5%, baseline 30-150 mm, boards reaching 60% of the image
+   and the rectified focal length within 6% between halves of the views (a fit
    from boards in the middle only looks perfect and is wrong at the edges), and the
    baseline within 2.5% of the URDF's (59.2 mm from the CAD: the distance between
    `left_camera_optical_frame` and `right_camera_optical_frame`). The last one fails

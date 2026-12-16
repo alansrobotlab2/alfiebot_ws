@@ -30,6 +30,7 @@ derives the 22D action vector from those command fields.
 
 **Metadata:**
 - `/alfie/recording/metadata` - Annotations and labels (dataset name, start/stop)
+- `/alfie/groot/takeover` - the latched VR takeover event; the converter reads it to mark corrections
 
 > **Note:** The GR00T policy uses camera images + `/alfie/robotlowstate` as observations. The additional topics (`camera_info`, `tf`, `robot_description`, `rosout`) are recorded for dataset analysis and debugging.
 
@@ -67,8 +68,9 @@ mixes tasks, demos and corrections. Each session is one folder under
   training machine.
 
 The recorder, converter and episode manager derive their paths from
-`alfie_gr00t/dataset_paths.py`. `--data-root` / `ALFIE_DATA_ROOT` moves the
-tree.
+`alfie_gr00t/dataset_paths.py`. `--data-root` / `data_root:=` moves the
+tree; the converter and the episode manager also read `ALFIE_DATA_ROOT`, the
+recorder only its `data_root` parameter.
 
 No data lives in the workspace and no folder is named for a challenge. The 218
 recordings made before sessions existed (the `CleanTheRoom` dataset that
@@ -168,6 +170,8 @@ in review.
 
 ### 3. Start/Stop recording
 
+In VR, a right stick click starts and stops recording. Without the headset:
+
 **Terminal 2: Start recording**
 ```bash
 ros2 topic pub --once /alfie/recording/start std_msgs/msg/Bool '{data: true}'
@@ -183,7 +187,7 @@ ros2 topic pub --once /alfie/recording/stop std_msgs/msg/Bool '{data: true}'
 ### 4. Check recording status
 
 ```bash
-ros2 topic echo /alfie/recording/status      # RECORDING:<dataset>/demo_... or STOPPED
+ros2 topic echo /alfie/recording/status      # STARTING:<session>/demo_..., RECORDING:<session>/demo_... or STOPPED
 ```
 
 ## Recording Workflow
@@ -192,9 +196,9 @@ ros2 topic echo /alfie/recording/status      # RECORDING:<dataset>/demo_... or S
 
 1. **Setup**: Position a soda can on the floor in view of cameras
 2. **Start recorder**: Launch data_collection node
-3. **Start recording**: Publish to `/recording/start`
+3. **Start recording**: Right stick click in VR, or publish to `/alfie/recording/start`
 4. **Teleoperate**: Drive to can, align, reach, grasp, lift
-5. **Stop recording**: Publish to `/recording/stop`
+5. **Stop recording**: Right stick click again, or publish to `/alfie/recording/stop`
 6. **Repeat**: Move can to new position and record again
 
 ### Best Practices
@@ -308,8 +312,12 @@ disk. Use it from the **Episode Manager panel in Foxglove**
   Close before syncing to the training machine.
 
 The node also serves a plain web page at `http://alfiebot.local:7880/` (startup
-logs every URL that works). It plays, relabels by task index and deletes, but
-has no session, recording-context or quality controls.
+logs every URL that works). It switches sessions, converts, plays, relabels by
+task index and deletes, but cannot start or close a session and has no
+recording-context or quality controls.
+
+To run it by hand, stop the service first (`alfie stop episode_manager`), or
+the two fight over port 7880:
 
 ```bash
 ros2 run alfie_gr00t episode_manager        # opens the newest session
@@ -332,9 +340,12 @@ missing bag as a deleted demo and would drop those episodes.
 | `tasks_yaml` | installed `config/tasks.yaml` | task registry |
 | `workspace_dir` / `isaac_groot_dir` | `~/alfiebot_ws` / `~/Isaac-GR00T` | git checkouts whose commits are saved when a session is closed |
 | `port` / `host` | `7880` / `0.0.0.0` | HTTP bind (no auth: keep it on a trusted network) |
-| `python` | `~/Isaac-GR00T/.venv/bin/python` | interpreter for the converter and parquet edits; needs pyarrow, pandas, zstandard |
+| `python` | `~/Isaac-GR00T/.venv/bin/python` if present, else the node's own | interpreter for the converter and parquet edits; needs pyarrow, pandas, zstandard |
+| `converter_script` | installed `scripts/rosbag_to_groot.py` | the converter Convert runs |
 | `num_threads` / `use_gpu` | `8` / `false` | passed to `rosbag_to_groot.py` |
 | `recorder_status_topic` | `/alfie/recording/status` | data_recorder state, shown in the top bar |
+| `allowed_origins` | `["https://app.foxglove.dev"]` | web origins allowed to call the API (the Foxglove panel); `"*"` allows any |
+| `urls_topic` | `/alfie/episode_manager/urls` | latched JSON list of the node's URLs, for the Foxglove panel |
 
 The node itself runs on system python with no extra packages (React and htm are
 vendored under `alfie_gr00t/episode_manager/web/`, no build step).
@@ -349,15 +360,17 @@ Each recording creates a directory:
 ├── demo_20261120_143022/
 │   ├── metadata.yaml
 │   ├── episode.json
-│   └── demo_20261120_143022_0.mcap.zstd
+│   ├── demo_20261120_143022_0.mcap.zstd
+│   └── demo_20261120_143022_0.mcap     decompressed copy left by the converter
 └── demo_20261120_143156/
     └── ...
 ```
 
-**Storage format:** MCAP with zstd compression
-- Efficient for large camera streams
-- ~500MB-1GB per 2-minute demonstration
+**Storage format:** MCAP with zstd file compression
 - Compatible with ROS2 bag tools
+- Session `2026-11-12_s01_hw2`: 54 bags, 2.9 GB of `.mcap.zstd` for 31 minutes
+  of episodes (about 190 MB per 2 minutes); the converter's decompressed
+  `.mcap` copies add another 3.3 GB
 
 ## Playback and Verification
 
@@ -373,15 +386,17 @@ ros2 bag play ~/alfie_data/raw/<session>/demonstrations/demo_20250129_143022
 ros2 bag info ~/alfie_data/raw/<session>/demonstrations/demo_20250129_143022
 ```
 
-### Extract images for visualization
+### View one camera
 
 ```bash
 # Install tool if needed (rosbag2 metapackage: ros2 bag CLI + storage plugins)
 sudo apt install ros-jazzy-rosbag2
 
-# Extract images from a specific topic
-ros2 bag play demo_20250129_143022 --topics /oak/rgb/image_raw
+# Play back a single camera stream (watch it in Foxglove)
+ros2 bag play demo_20250129_143022 --topics /alfie/stereo_camera/left_wide/image_raw/compressed
 ```
+
+The episode manager plays the four converted camera videos of an episode in sync.
 
 ## Troubleshooting
 
@@ -391,9 +406,11 @@ ros2 bag play demo_20250129_143022 --topics /oak/rgb/image_raw
 ```bash
 ros2 topic list
 ros2 topic hz /alfie/stereo_camera/left_wide/image_raw/compressed
-ros2 topic hz /alfie/joint_states
 ros2 topic hz /alfie/robotlowstate
 ```
+
+Once rosbag2 is up the recorder logs `● RECORDING`, and lists any recorded topic
+that has no publisher (`not being recorded (no publisher)`).
 
 **Check recorder node:**
 ```bash
@@ -402,16 +419,18 @@ ros2 node info /alfie/data_recorder
 
 ### High disk usage
 
-**Enable compression** (already default):
+**Compression** (already default):
 - MCAP format with zstd compression
-- Reduces size by ~3-5x vs raw
+- The camera streams are already JPEG, so zstd saves little (2.9 GB against
+  3.3 GB decompressed in the session above)
+- The converter's decompressed `.mcap` copies can be deleted once a session
+  is converted; `sync_sessions.py` leaves them out
 
-**Reduce camera resolution** (if needed):
-- Edit camera driver config to lower resolution
-- 640x480 usually sufficient for training
+**Camera resolution:** the recorded streams are already the 352x256 frames the
+policy is trained on; there is nothing to reduce.
 
 **Shorter recordings:**
-- Keep demos <3 minutes
+- Keep demos <3 minutes (the recorder stops on its own at `max_duration`, 300 s)
 - Break long tasks into subtasks
 
 ### Timestamp synchronization issues
@@ -434,17 +453,20 @@ brand-new dataset it also creates `meta/info.json`, `meta/modality.json` and
 
 Run with `--report` to see a summary of recorded demos and any existing converted output:
 
+The converter needs pyarrow, zstandard and PyAV, which system python on the
+Orin lacks: run it with the Isaac-GR00T venv python, ROS sourced, from
+`~/alfiebot_ws`.
+
 ```bash
-python3 src/alfie_gr00t/scripts/rosbag_to_groot.py --dataset 2026-11-20_s02_hw2 --report
+~/Isaac-GR00T/.venv/bin/python src/alfie_gr00t/scripts/rosbag_to_groot.py --dataset 2026-11-20_s02_hw2 --report
 ```
 
 ### Convert all demos
 
-The episode manager's Convert button runs this for you. By hand (ROS sourced,
-Isaac-GR00T venv python):
+The episode manager's Convert button runs this for you. By hand:
 
 ```bash
-python3 src/alfie_gr00t/scripts/rosbag_to_groot.py \
+~/Isaac-GR00T/.venv/bin/python src/alfie_gr00t/scripts/rosbag_to_groot.py \
     --dataset 2026-11-20_s02_hw2 --num-threads 8
 ```
 
@@ -473,7 +495,7 @@ demonstrates that motion.
 On the Jetson, use `--use-gpu` to encode videos with NVENC instead of CPU libx264:
 
 ```bash
-python3 src/alfie_gr00t/scripts/rosbag_to_groot.py \
+~/Isaac-GR00T/.venv/bin/python src/alfie_gr00t/scripts/rosbag_to_groot.py \
     --dataset 2026-11-20_s02_hw2 --num-threads 8 --use-gpu
 ```
 
@@ -481,11 +503,12 @@ python3 src/alfie_gr00t/scripts/rosbag_to_groot.py \
 
 Training reads a **build**, never a session. A build is made from every closed
 session by `scripts/build_views.py` (rules in `alfie_gr00t/training_views.py`;
-needs pyarrow, so run it with the Isaac-GR00T venv python):
+needs pyarrow, so run it with the Isaac-GR00T venv python; paths here are from
+`~/alfiebot_ws`):
 
 ```bash
-~/Isaac-GR00T/.venv/bin/python scripts/build_views.py --dry-run   # show the split
-~/Isaac-GR00T/.venv/bin/python scripts/build_views.py
+~/Isaac-GR00T/.venv/bin/python src/alfie_gr00t/scripts/build_views.py --dry-run   # show the split
+~/Isaac-GR00T/.venv/bin/python src/alfie_gr00t/scripts/build_views.py
 ```
 
 ```
@@ -541,7 +564,7 @@ robot the same build is written again from the local sessions for engine
 calibration (train views) and evaluation (`heldout/`):
 
 ```bash
-~/Isaac-GR00T/.venv/bin/python scripts/build_views.py --from-manifest <checkpoint>/manifest.json
+~/Isaac-GR00T/.venv/bin/python src/alfie_gr00t/scripts/build_views.py --from-manifest <checkpoint>/manifest.json
 ```
 
 It refuses to write anything if an episode of the build is missing locally.
@@ -549,8 +572,8 @@ It refuses to write anything if an episode of the build is missing locally.
 ### Copy sessions to the training machine
 
 ```bash
-python3 scripts/sync_sessions.py user@workstation:alfie_data/raw            # compare only
-python3 scripts/sync_sessions.py user@workstation:alfie_data/raw --push     # copy
+python3 src/alfie_gr00t/scripts/sync_sessions.py user@workstation:alfie_data/raw            # compare only
+python3 src/alfie_gr00t/scripts/sync_sessions.py user@workstation:alfie_data/raw --push     # copy
 ```
 
 Only closed sessions go. Run it on the workstation with `--pull` and the
@@ -587,12 +610,12 @@ horizon.
 Run with no arguments for a full summary of available options and examples:
 
 ```bash
-python3 src/alfie_gr00t/scripts/rosbag_to_groot.py
+~/Isaac-GR00T/.venv/bin/python src/alfie_gr00t/scripts/rosbag_to_groot.py
 ```
 
 ### Output structure
 
-After conversion, `<dataset>/lerobot/` will contain:
+After conversion, `<session>/lerobot/` will contain:
 
 ```
 lerobot/
@@ -656,7 +679,7 @@ ros2 launch alfie_gr00t data_collection.launch.py \
 
 ### Record specific topics only
 
-Edit [data_recorder.py](alfie_gr00t/nodes/data_recorder.py:38) and modify `self.topics_to_record`.
+Edit [data_recorder.py](alfie_gr00t/nodes/data_recorder.py:115) and modify `self.topics_to_record`.
 
 ## Tips for Efficient Data Collection
 

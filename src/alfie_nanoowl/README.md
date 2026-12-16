@@ -7,7 +7,21 @@ inference only when its `nanoowl/detect` service is called — so it never compe
 with the LLM / GR00T for the GPU while nobody's asking. Each call can look for
 whatever text queries you give it (no fixed class set).
 
-The agent's `look` tool (alfie_agent → tools/see.py) is the usual caller.
+Callers:
+
+- the agent's `look` tool (alfie_agent → tools/see.py) and its ambient scan
+  (`ambient.py`, a household-object prompt run in the background);
+- alfie_face `pet_node`: "a dog" about once a second (3 Hz while learning a pet);
+- alfie_senses `body_node` ("a person", about 3 Hz) and `objects_node` (its
+  object vocabulary, every 8 s while the head is still);
+- idle_behavior, only with `face_backend: nanoowl` (the default is YuNet on the CPU).
+
+pet_node, body_node and objects_node cut crops out of the frame a detection
+ran on, matched by stamp, so they must read the same `image_topic` as this node.
+
+Bringup starts it in the perception group (alfie_bringup
+`bringup_perception.launch.py`) on `left_full`, with `image_encoder_engine`
+set to `~/nanoowl_data/owl_image_encoder_patch32.engine`.
 
 ## Interface
 
@@ -32,12 +46,14 @@ reply `bool ok`, `string message`, `Detections detections`. An empty request
 |-------|---------|-------|
 | `image_topic` | `stereo_camera/left_center/image_raw/compressed` | compressed input stream (the launch files set `left_full`, the whole left eye at 800x582; OWL-ViT resizes to 768 either way) |
 | `detect_service` | `nanoowl/detect` | service name |
-| `prompt` | broad default list | comma-separated queries used when a request omits its own (`[a, b]` also accepted) |
+| `detections_topic` | `nanoowl/detections` | where each result is republished |
+| `annotated_topic` | `nanoowl/annotated/compressed` | debug image topic |
+| `prompt` | `a person, a face, a hand` | comma-separated queries used when a request omits its own (`[a, b]` also accepted). `nanoowl.launch.py` passes a broader list (people, cup, bottle, phone, laptop, book, chair, dog, cat); bringup leaves the node default. The last 8 prompts' text encodings are cached |
 | `threshold` | `0.1` | sigmoid confidence cutoff |
 | `model_name` | `google/owlvit-base-patch32` | HF OWL-ViT model |
-| `image_encoder_engine` | `~/nanoowl_data/...engine` if present | TensorRT engine path; empty = pure PyTorch |
+| `image_encoder_engine` | `''` (pure PyTorch) | TensorRT engine path. `nanoowl.launch.py` passes `~/nanoowl_data/owl_image_encoder_patch32.engine` when it exists; bringup always passes it |
 | `publish_annotated` | `false` | also publish a debug image with boxes on each detect |
-| `verbose` | `false` | log every detect call (pet_node polls ~1 Hz, so off by default) |
+| `verbose` | `false` | log every detect call (pet_node and body_node poll it, so off by default) |
 | `jpeg_quality` | `70` | annotated image JPEG quality |
 
 ## Install NanoOWL
@@ -60,6 +76,11 @@ $PIP --no-deps git+https://github.com/NVIDIA-AI-IOT/nanoowl
 
 `--no-deps` on nanoowl is deliberate: its setup.py declares nothing, but pip
 still resolves fine — the flag just guarantees it can never touch torch.
+
+The OWL-ViT weights (`google/owlvit-base-patch32`) load from
+`~/.cache/huggingface`. The node sets `HF_HUB_OFFLINE=1`, so it never reaches
+for the network; on a fresh machine, run it once with `HF_HUB_OFFLINE=0`
+exported, while online, to fetch them.
 
 ### TensorRT image-encoder engine
 
@@ -113,7 +134,8 @@ cd ~/alfiebot_ws
 colcon build --packages-select alfie_msgs alfie_nanoowl
 source install/setup.bash
 
-# Engine is used automatically if it's been built (see below).
+# Engine is used automatically if it's been built (see above).
+# Bringup's perception group already runs it: launch by hand only with that stopped.
 ros2 launch alfie_nanoowl nanoowl.launch.py
 ```
 

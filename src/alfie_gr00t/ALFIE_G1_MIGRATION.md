@@ -4,11 +4,32 @@ Gameplan for incorporating NVIDIA's 3-layer smoothing pipeline into Alfie's
 GR00T N1.6 client and server, based on analysis of all three reference
 deployments (G1_CONTROL.md, SMOOTH_GROOT.md).
 
+> **Status (2026-12-15).** This is the Feb 2026 plan. What happened to it:
+> - **Phase A-1, A-2, A-3: implemented.** `core/rate_limited_interpolator.py` (flat
+>   `rate_limit_<group>` params instead of a `max_joint_speeds` dict, plus `deadband_*`), base
+>   magnitude and acceleration limits in `core/action_publisher.py` (`max_base_*`; `base_velocity_decay`
+>   is gone), per-group servo config (`servo_speed_*`, `servo_accel_*`, `servo_torque_*`).
+> - **Values retuned since.** Rate limits are 4 rad/s on arms, grippers and head, servo speed and accel
+>   are 0 (unlimited) and there is no deadband, matching VR teleop (2026-11-12). Base limits are
+>   0.30 / 0.30 m/s, 1.6 rad/s, accel 0.6 m/s^2 and 3.0 rad/s^2, in real units since the 2026-12-06 drive
+>   firmware fix. Torque: arms 1.0, grippers 0.2, head 0.5.
+> - **Phase B (20 Hz, 50-step horizon): not done.** GR00T N1.7 (Oct-Nov 2026) kept 15 FPS. The deployed
+>   checkpoint has a 16-step horizon; the client executes 8 steps per chunk (`n_action_steps` 8,
+>   `latency_skip` 3, window actions[3:11], 0.53 s) and uses native RTC for chunk consistency. The horizon
+>   comes from the checkpoint's `processor_config.json`; `groot_server.yaml` has no `action_horizon` key.
+> - **Section 6 was not followed to the letter.** Temporal ensembling (`ChunkBuffer`, continuous mode) and
+>   EMA were built; the live client uses an EMA on the rate limiter's targets (`joint_smoothing_alpha` 0.3)
+>   and classic execution, not ensembling.
+> - **Topology.** Server and client both run on the Jetson AGX Orin now (localhost ZMQ, INT8 TensorRT
+>   server); the "Server (GPU) / Client (Jetson)" split and ~280 ms RTT below are from the remote-GPU era.
+>
+> Current values: `config/groot_client.yaml`, `config/groot_server.yaml`.
+
 ---
 
 ## 1. Gap Analysis: NVIDIA Reference vs Alfie Current
 
-| Parameter | G1 WBC | BEHAVIOR R1Pro | RoboCasa GR1 | **Alfie (Current)** | **Alfie (Target)** |
+| Parameter | G1 WBC | BEHAVIOR R1Pro | RoboCasa GR1 | **Alfie (Feb 2026)** | **Alfie (Target)** |
 |-----------|--------|----------------|--------------|---------------------|---------------------|
 | Dataset FPS | 50 Hz | ~20 Hz | 20 Hz | **15 Hz** | **20 Hz** |
 | Action horizon | 30 | 32 | 16 | **16** | **50** |
@@ -30,7 +51,7 @@ G1 sense. The model re-plans from scratch each cycle.
 
 All three NVIDIA examples converge on the same execution window (0.4s) and re-plan
 rate (~2.5 Hz), despite very different FPS and horizons. This is a deliberate design
-choice. Alfie's current 0.8s window and ~1.0 Hz re-plan rate is 2x too slow.
+choice. Alfie's 0.8s window and ~1.0 Hz re-plan rate (Feb 2026) was 2x too slow.
 
 ### Closest Analog: BEHAVIOR R1Pro
 
@@ -104,7 +125,7 @@ primary smoothing mechanism. 2.5 Hz re-planning matches the NVIDIA sweet spot.
 
 ## 3. Layer 1: Chunk Overlap
 
-### Current State (Phase A)
+### State at the Time (Phase A, Feb 2026)
 
 - action_horizon=16, n_action_steps=12, latency_skip=4
 - Execution window: actions[4:16] = 12 steps over 804ms
@@ -440,6 +461,11 @@ No additional filtering layers unless empirically proven necessary.
 ---
 
 ## 8. Config Parameter Reference (Target State)
+
+Planned values. As built, the rate limits are flat `rate_limit_back`, `rate_limit_left_arm`, ...
+parameters (no `max_joint_speeds` map), and the timing block is `action_chunk_size` 16,
+`n_action_steps` 8, `latency_skip` 3, `inference_trigger_step` 8 (see the status note). `base_velocity_decay` was removed; `base_smoothing_alpha`,
+`joint_smoothing_alpha` and `interpolate_actions` still exist. Current values: `config/groot_client.yaml`.
 
 ```yaml
 /alfie/groot_client:

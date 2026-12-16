@@ -46,7 +46,7 @@ Bundled in [`models/`](models/) and loaded **by path** (never downloaded at runt
 
 | File | Role | Default threshold |
 |---|---|---|
-| `hey_alfie.onnx` | wake word ("hey alfie", "hey, alfie", "hey alfy"…) | 0.6 |
+| `hey_alfie.onnx` | wake word ("hey alfie", "hey, alfie", "hey alfy", "hi alfie"…) | 0.6 |
 | `alfie.onnx` | wake word ("alfie", "alfy", "al fee"; short → noisier) | 0.5 |
 | `stop.onnx` | cancel phrase **"alfie stop"** (not bare "stop") | 0.6 |
 | `melspectrogram.onnx`, `embedding_model.onnx` | oww base models | — |
@@ -57,6 +57,10 @@ sound-alike negatives. On held-out voices: hey_alfie 93% recall @0.6 (v1: 58% @0
 alfie 59% @0.5 / 75% @0.3 (v1: 48% @0.20), "alfie stop" 97% @0.5 (v1: 0%). Known false
 fires: alfie on short "yeah"/"well"; hey_alfie on "hey elsie"/"hey albie". v1 models are
 kept in `~/wakeword_v1/`. Next round (v3) adds real Alfie-mic clips from `wakeword_recorder`.
+
+hey_alfie v2.1 (2026-12-14; alfie and stop unchanged) also wakes on "hi alfie": held-out
+recall at 0.6 "hi alfie" 25% -> 92%, "hey alfie" 92.5% -> 92.0%; no false fires on
+LibriSpeech or room audio at >= 0.3. "hi elfie"/"hi elsie"/"hi ralphie" do fire.
 
 Custom models are the openWakeWord classifier format: input `x [1,16,96]` → `sigmoid [1,1]`.
 Single-file `.onnx` preferred; if a model ships as `.onnx` + external `.onnx.data`, both
@@ -75,7 +79,10 @@ The whole voice stack boots with no network:
   `~/.alfie_asr/models` on first run (run through onnxruntime directly; no torch).
 - **End of turn (turn-1-mini)** — `~/.alfie_asr/models/turn-1-mini/`, downloaded once if
   missing; without it the ASR node falls back to VAD silence alone.
-- **TTS (Piper)** — bundled voice in `alfie_tts`.
+- **TTS (Libra TTS)** — venv and weights under `~/.alfie_tts` (`~/.alfie_tts/venv`,
+  `~/.alfie_tts/models/libra-tts`), set up once with `ros2 run alfie_tts setup_venv`; the
+  node downloads missing weights at start and fails to start without them and no network
+  (`alfie_tts/README.md`, "Setup").
 
 ## Wake-gated conversation (in `alfie_agent/agent_node.py`)
 
@@ -198,6 +205,14 @@ ros2 param set /alfie/respeaker_control_node pp_min_ns 0.5    # noise-suppressio
 
 `debug_scores` (default true, tuning aid): logs wake near-miss scores ≥ 0.10 and barge
 mic-RMS readings ≥ 250, throttled. Set false to quiet the logs in production.
+
+Read at start only (restart the node to change): `model_dir` (default the installed
+`models/`), `wake_models` (`hey_alfie.onnx`, `alfie.onnx`, `stop.onnx`), `cancel_keys`
+(`stop`), `default_threshold` (0.5, for a model with no built-in threshold) and
+`debounce_sec` (1.5 s between fires of one model, and between energy barge-ins).
+
+Bringup runs the node in the `agent` group (`bringup_agent.launch.py`, `alfie restart agent`)
+with no parameter overrides; `alfie_chat.py` starts it too.
 
 ---
 

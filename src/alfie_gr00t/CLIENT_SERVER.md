@@ -2,15 +2,23 @@
 
 How to achieve smooth, natural robot motion despite ~270ms round-trip inference latency.
 
+> **Status, 2026-12-15:** this is the February 2026 plan (GR00T N1.6, server on a remote PC, ~280 ms round trip). The dated results below are records of that time; "current" in them means February 2026. What runs now:
+> - GR00T N1.7, server and client both on the AGX Orin, talking over localhost (async PUSH/PULL on 5556/5557, REQ/REP on 5555). There is no remote PC and no direct in-process policy.
+> - Server (`config/groot_server.yaml`): checkpoint-v4-40000 (16-step horizon), INT8 TensorRT full pipeline with per-step action-head engines, 8 denoising steps, native RTC. Round trip on the robot about 155 ms with per-step engines at 8 steps (2026-11 trials, `groot_server.yaml`).
+> - Client (`config/groot_client.yaml`): the overlapped design of Phase A in exhaust form: `n_action_steps` 8, `latency_skip` 3 (window actions[3:11]), `inference_trigger_step` 8 (fire when the window is done; overflow actions[11:16] bridge the round trip), RTC on (`rtc_overlap_steps` 6, frozen = latency_skip), `chunk_blend_steps` 0, rate limiter at 4 rad/s with joint EMA 0.3.
+> - The AH=4 retrain (Phases B and C) is not what runs: `alfiebot_config.ACTION_HORIZON` is 16.
+>
+> See GROOT_CLIENT.md for the client as it is.
+
 ---
 
 ## The Latency Problem
 
-**The numbers:**
+**The numbers (February 2026):**
 - Round-trip inference: ~280ms (3.6 Hz) — observation capture through ZMQ through model through response
 - Training data rate: 15 FPS → 67ms per action step
 - Actions per inference cycle: 280ms / 67ms ≈ **4 actions** stale by the time chunk starts executing
-- Current model: AH=16 → 16 actions × 67ms = **1.07s per chunk**
+- Model then: AH=16 → 16 actions × 67ms = **1.07s per chunk**
 
 **The core challenge:** Every action the robot executes is based on an observation captured ~270ms ago. By the time the last action in a 16-step chunk executes, the observation is **1.34s stale** (1.07s chunk + 0.27s inference). The robot is running blind on a prediction of what should happen based on what it saw over a second ago.
 
@@ -91,7 +99,7 @@ python action_horizon_analysis.py \
 
 ---
 
-## Current System: AH=16 Sequential
+## February 2026 System: AH=16 Sequential (replaced)
 
 ```
 Timeline for one inference cycle (1.34s total):
@@ -112,7 +120,7 @@ t=1.34   install chunk, start executing
 - **0.75 Hz effective re-planning rate** — model only gets fresh observations every 1.34s
 - **Observation staleness:** 270ms at chunk start, 1.34s by chunk end
 
-**Dead parameters** (declared, read, logged, but never used in `_command_callback`):
+**Dead parameters** (February 2026; since then `latency_skip` applies to every body part, `_blend_from` is used when `chunk_blend_steps` > 0, and `latency_skip_base`, `max_joint_delta` and `_blend_steps` are gone as parameters):
 
 | Parameter | Value | Was Tuned For | Status |
 |-----------|-------|---------------|--------|
@@ -162,10 +170,13 @@ effective_skip to inflate from 4 to 7-9. This created a death spiral: smaller
 execution window → more hold-and-wait → more overshoot → even smaller window.
 CSV evidence (2026-02-17): 94% of steps in hold-and-wait, 54% stuck at action_idx=15.
 
-**Current behavior:** `effective_skip = latency_skip` (constant 4) on every chunk
-promotion. No dynamic adjustment.
+**Behavior since:** `effective_skip = latency_skip` on every chunk promotion (4
+then, 3 in the current yaml), plus 1 when `chunk_blend_steps` > 0. The first
+chunk of a run starts at action[0]. No dynamic adjustment.
 
 ### 4. Re-enable chunk transition blending
+
+*Since implemented as `chunk_blend_steps` (a one-step lerp from the old chunk's action at promotion, which adds 1 to the effective skip); `groot_client.yaml` has it at 0 (off).*
 
 **What:** When a new chunk installs, blend its first few actions with the old chunk's last action to avoid joint position jumps.
 
@@ -183,6 +194,8 @@ if self._blend_from is not None and idx < self._blend_steps:
 **Parameter:** `_blend_steps: 2` (~134ms blend). Test 0, 1, 2, 3 via CSV comparison.
 
 ### 5. Servo profile tuning
+
+*Since replaced by per-group parameters (`servo_speed_*`, `servo_accel_*`, `servo_torque_*`). Since 2026-11-12 speed and acceleration are 0 (unlimited, as in VR teleop) and the client's rate-limited interpolator (`rate_limit_*`, 4 rad/s) is the active limit.*
 
 The servos' internal speed/acceleration/torque parameters in `ActionPublisher` are the physical smoothing layer:
 
@@ -241,7 +254,7 @@ The new approach fixes both:
 1. Observation captured **mid-chunk** (at action[3]) — robot has visibly moved, model gets fresh visual input
 2. **Skip=5** — execution starts from the point in the trajectory matching "now", not from the beginning
 
-**Comparison to current system:**
+**Comparison to the sequential system:**
 
 | Metric | Current (sequential) | Overlapped n=8 |
 |--------|---------------------|----------------|
@@ -480,9 +493,11 @@ The AH=4 DiT reduction matters: `sa_embs` shrinks from ~17 tokens to ~5 tokens. 
 
 Eliminates the client-server split entirely. Direct policy calls on the Jetson Orin AGX.
 
+*Outcome: inference moved onto the AGX Orin, but the client-server split stayed (ZMQ over localhost). The latency win came from Isaac-GR00T's INT8 TensorRT full pipeline rather than the steps below; see the status note.*
+
 **Latency savings:**
 
-| Overhead | Remote (current) | On-device |
+| Overhead | Remote (Feb 2026) | On-device |
 |----------|------------------|-----------|
 | WiFi round-trip | 2-10ms (jitter) | 0ms |
 | JPEG encode (4 cameras) | ~2ms | 0ms |
@@ -544,19 +559,20 @@ Eliminates the client-server split entirely. Direct policy calls on the Jetson O
 
 ### CSV-Based Validation
 
-Enable `csv_log_path` in `groot_client.yaml`. The CSV logs at 100 Hz:
-- `raw_*`: action before smoothing
-- `smoothed_*`: action after EMA
-- `final_*`: action as published
+Enable `csv_log_path` in `groot_client.yaml` (on by default: `/tmp/groot_client_debug.csv`). The CSV logs at 100 Hz:
+- `action_*`: action after the rate limiter and joint EMA
+- `smoothed_*`: action as published (base velocity capped and acceleration-limited)
 - `state_*`: robot state at publish time
+
+Two more files sit beside it: `<stem>_actions.csv` (one row per action step, the raw chunk action and `effective_skip`) and `<stem>_chunks.jsonl` (every chunk from the server with its round trip).
 
 ### What to Look For
 
-1. **Chunk boundary discontinuities:** Plot `final_right_shoulder_pitch` over time. Look for jumps > 0.1 rad at chunk boundaries (every 1.07s for AH=16, every 0.267s for AH=4).
+1. **Chunk boundary discontinuities:** Plot `smoothed_right_shoulder_pitch` over time. Look for jumps > 0.1 rad at chunk boundaries (every 1.07s for AH=16 sequential, every 0.533s with the current 8 steps per chunk, every 0.267s for AH=4).
 
-2. **Base velocity staleness:** Plot `final_cmd_vel_lx` vs `state_cmd_vel_lx`. With latency skip disabled, the state should lag the command by ~270ms. With skip enabled, they should track more closely.
+2. **Base velocity staleness:** Plot `smoothed_cmd_vel_lx` vs `state_cmd_vel_lx`. With latency skip disabled, the state should lag the command by ~270ms. With skip enabled, they should track more closely.
 
-3. **Base overshoot:** Plot integrated base position (cumulative sum of `final_cmd_vel_lx` × dt). Compare to target approach distance. Overshoot = decay too low. Undershoot = decay too high.
+3. **Base overshoot:** Plot integrated base position (cumulative sum of `smoothed_cmd_vel_lx` × dt). Compare to target approach distance. Overshoot = decay too low. Undershoot = decay too high.
 
 4. **Arm trajectory coherence:** Plot shoulder/elbow trajectories across multiple chunks. Smooth curves = good. Sawtooth or oscillation = bad (possible trajectory repetition or blending fighting).
 
@@ -603,7 +619,7 @@ Phase 0.5: Overlapped Execution Simulation ✅ COMPLETE (2026-02-16)
 ├── Active-frame model quality also better (not just dead-time win)
 └── Robust: overlapped wins 5 of 6 episodes.
 
-Phase A: AH=16 Overlapped Implementation (no retraining) ← CURRENT
+Phase A: AH=16 Overlapped Implementation (no retraining) DONE (now n_exec=8, trigger@8, skip=3 + RTC)
 ├── Implement overlapped inference in groot_client.py:
 │   n_exec=8, trigger@step4, skip=4 (universal, all chunks)
 ├── Re-enable universal latency_skip (Phase 0 confirmed r>0.91+)
@@ -615,7 +631,7 @@ Phase B: AH=4 Training (less urgent — retraining, ~1 week)
 ├── Phase 0 showed AH=16 predictions are reliable long-horizon,
 │   so AH=4 is for faster course correction (3.7 Hz vs 0.75 Hz),
 │   NOT for prediction accuracy
-├── Training config already updated (alfiebot_config.py, delta_indices=range(4))
+├── Training config already updated (alfiebot_config.py, delta_indices=range(4); 32 from 2026-10-24, 16 since 2026-11-12)
 ├── Train AH=4 checkpoint on H200/3090
 ├── Open-loop eval with groot_open_loop_eval.py
 ├── Re-run horizon analysis with AH=4 model to confirm
@@ -629,7 +645,7 @@ Phase C: AH=4 Client (code changes, days)
 ├── CSV validation: chunk boundary smoothness
 └── Live robot testing
 
-Phase D: On-Device (Phase 6, weeks)
+Phase D: On-Device (Phase 6, weeks): server moved to the Orin, ZMQ kept; no DirectPolicyBridge
 ├── Benchmark on Orin AGX
 ├── DirectPolicyBridge (replaces ZMQ)
 ├── Pipeline parallelism

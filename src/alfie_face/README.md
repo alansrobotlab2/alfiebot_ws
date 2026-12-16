@@ -10,7 +10,9 @@ and learns faces when asked or from a recognized voice.
 `face_node` processes the latest left-eye frame 4 times a second
 (`process_hz`):
 
-- **Full** (`left_full`, the whole eye, about 104°, at its native 800x582):
+- **Full** (`left_full`, the whole eye, about 104°, at 800x582; since the
+  1600x1200-per-eye camera mode of 2026-12-11 that is the eye's 1600x1164
+  crop scaled by half, bringup's `full_width`/`full_height`):
   YuNet finds every face on the frame scaled to `detect_width` (640). Every
   face at least `min_face_px` (36, full pixels) wide and `recog_score` (0.8)
   confident is aligned on its 5 landmarks and embedded by SFace from the
@@ -21,8 +23,8 @@ and learns faces when asked or from a recognized voice.
 - **Fallback**: when no full frame has arrived for 1 s (the camera's
   `publish_full:=false`), it uses the 352x256 streams as before: `left_wide`
   (same view) to find faces, where a face 1 m away is only about 20 px, and
-  `left_center` (a 1:1 crop of the eye's middle, about 59°, the same pixels as
-  full) to recognize them. The log says which it uses (`faces from ...`).
+  `left_center` (the eye's middle, about 59°, at the same scale as full) to
+  recognize them. The log says which it uses (`faces from ...`).
 - Published boxes are normalized over the whole eye, the same for full and
   wide, and the frame idle_behavior tracks faces in.
 - Cost (CPU, 2 threads, measured 2026-12-06): YuNet 28 ms at 640 wide (51 ms
@@ -37,7 +39,8 @@ and learns faces when asked or from a recognized voice.
 - **Facing** (`tracker.facing_from_landmarks`): how far the nose sits from
   the midpoint of the eyes, along the eye line. 1.0 means looking straight at
   Alfie; 0.0 means the nose is 0.35 eye-distances off, i.e. side-on. It is
-  taken from the center view when the face is there, and smoothed per track.
+  taken from the frame the face was found in (in the fallback, from the center
+  view when the face is there), and smoothed per track.
   The agent uses it to tell whether someone talking is talking *to* Alfie.
 - **Matching** (`face_store.py`): each person keeps up to 40 samples. A face
   matches the person with the nearest sample if the similarity is at least
@@ -48,10 +51,12 @@ and learns faces when asked or from a recognized voice.
 
 - **By voice:** "Alfie, remember my face, I'm Sam" → the agent's
   `learn_person` tool → `face/enroll` (`alfie_msgs/EnrollFace`). The agent
-  names the face the asking voice came from (`track_id`, by microphone
-  direction, as in "face: Sam by doa"); when the direction matches no face it
-  refuses instead, since the face in view is someone else's. With no direction
-  it sends -1 and the face node takes the face nearest the middle of the view.
+  names the face the asking voice came from (`track_id`: by microphone
+  direction, as in "face: Sam by doa", or the only face in view when no
+  direction was heard); when the direction matches no face it refuses instead,
+  since the face in view is someone else's. When it can't tell which face it
+  was, it sends -1 and the face node takes the face nearest the middle of the
+  view.
   Either way it learns from that face's views over the last 10 s, at least 3 of
   them, waiting up to 4 s.
   - A face it already recognizes as someone else is refused, so forget that
@@ -95,8 +100,9 @@ and learns faces when asked or from a recognized voice.
 - **alfie_agent:**
   - Each turn gets `(Seeing: Alan, and 1 face you haven't recognized.)` for
     faces in view in the last 3 s (`face_seen_window_s`).
-  - When the voice isn't recognized and exactly one known face is in view,
-    with no others, that person's facts are prefetched.
+  - When the voice isn't recognized, the known face the speech is matched to
+    (by microphone direction, or the only face in view) decides whose facts
+    are prefetched.
   - `faces/arrived` makes Alfie say a short time-of-day greeting, but only
     when it is idle: no turn or speech, nobody talking, no task or GR00T run,
     no e-stop. A greeting it can't say within 15 s is dropped
@@ -125,10 +131,11 @@ code above with its own thresholds:
   detections: lost after 3.5 s, embeddings kept 20 s. Gallery:
   `~/.alfie_face/petprints.json`, up to 60 samples per pet. A dog matches at
   `match_threshold` 0.6, `match_margin` 0.05 ahead of the next.
-- **Learn:** `pet/enroll` (`EnrollFace`) learns the dog nearest the middle of
-  the view, needing 3 views within 8 s. A dog already recognized as another is
-  refused. Also `pet/rename`, `pet/list`, `pets` (`alfie_msgs/Pets`) and
-  `pets/arrived`.
+- **Learn:** `pet/enroll` (`EnrollFace`, the agent's `learn_pet` tool) learns
+  the dog nearest the middle of the view, needing 3 views from the last 20 s
+  and waiting up to 8 s (detecting at 3 Hz meanwhile, even while the agent
+  generates). A dog already recognized as another is refused. Also
+  `pet/rename`, `pet/list`, `pets` (`alfie_msgs/Pets`) and `pets/arrived`.
 
 **Tuning:** 0.6 is a starting guess for DINOv2 features of small, often dim
 crops. Run with `verbose:=true` and watch the `best <score> <name>` lines:
@@ -147,6 +154,8 @@ now: if a known dog stops being named, teach it again.
   vault: they are biometric data, and the vault may be shared.
 - `~/.alfie_face/presence.json` holds when each person was last seen, so a
   restart doesn't greet everyone again.
+- `~/.alfie_face/petprints.json` and `pet_presence.json` are the same for
+  pets (pet_node).
 
 ## Models (offline)
 

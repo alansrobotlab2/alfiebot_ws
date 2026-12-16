@@ -6,18 +6,19 @@ This package contains the launch files and configuration for bringing up the Alf
 
 The `alfie_bringup` package orchestrates all the necessary nodes and components to run the Alfie robot, including:
 
-- Micro-ROS agents for firmware communication
-- Master status and command nodes
+- Micro-ROS agents for the five Pico boards
+- Board status, the command mux and its e-stop, the USB link monitor
 - Text-to-Speech (TTS) system
 - Audio capture and publishing
 - Automatic Speech Recognition (ASR)
 - Large Language Model (LLM) integration
-- Camera and sensor drivers
-- Foxglove bridge for visualization
+- Camera and sensor drivers, odometry
+- GR00T, perception, stereo depth and navigation (from their own packages)
+- Foxglove bridge for visualization, and the backends of the Foxglove panels
 
 ## Running Alfie
 
-Alfie's bringup runs as twelve user services, one per group of nodes, all
+Alfie's bringup runs as fifteen user services, one per group of nodes, all
 under `alfie.target` and started at boot (no login, no sudo). Control them
 with `alfie`:
 
@@ -32,18 +33,21 @@ alfie disable agent             # not started at boot or by `alfie start`
 
 | Group | Launch file | What runs |
 |---|---|---|
-| `hw` | `bringup_hw.launch.py` | 5 micro-ROS agents, robot_state_publisher, master_low_status, pico_link_monitor, command_mux, idle_behavior, jetson_stats |
+| `hw` | `bringup_hw.launch.py` | 5 micro-ROS agents, robot_state_publisher, master_low_status, pico_link_monitor, command_mux, idle_behavior, gesture_node (alfie_gestures), jetson_stats |
 | `init` | `bringup_init.launch.py` | robot_init, once (head zero, arm tuck, back calibration) |
-| `camera` | `bringup_camera.launch.py` | stereo camera, calibrated CameraInfo |
-| `odom` | `bringup_odom.launch.py` | imu_bridge, EKF (or the plain odom TF) |
+| `camera` | `bringup_camera.launch.py` | stereo camera (gstreamer_camera_node), calibrated CameraInfo (stereo_camera_info_pub) |
+| `odom` | `bringup_odom.launch.py` | imu_bridge, odom_covariance_relay + EKF (or, `use_ekf:=false`, the plain odom_tf_broadcaster) |
 | `audio` | `bringup_audio.launch.py` | TTS, audio publisher, reSpeaker control, LED ring |
-| `foxglove` | `bringup_foxglove.launch.py` | foxglove_bridge |
+| `foxglove` | `bringup_foxglove.launch.py` | foxglove_bridge, service_manager (backend of the Alfie Services panel) |
 | `groot_server` | `bringup_groot_server.launch.py` | GR00T inference server (1-4 min to load) |
-| `groot` | `bringup_groot.launch.py` | GR00T client, episode recorder, episode manager, VR teleop |
-| `agent` | `bringup_agent.launch.py` | MLC LLM, agent, ASR, wakeword (restarted together: see the MLC note in alfie_agent) |
+| `groot` | `bringup_groot.launch.py` | GR00T client, episode recorder, VR teleop |
+| `agent` | `bringup_agent.launch.py` | MLC LLM, agent, ASR, wakeword (restarted together: see the MLC note in alfie_llm) |
 | `perception` | `bringup_perception.launch.py` | room, face, pet, NanoOWL, senses |
 | `depth` | `bringup_depth.launch.py` | stereo depth + nvblox, via its supervisor |
 | `nav` | `bringup_nav.launch.py` | RTAB-Map localization + Nav2 |
+| `episode_manager` | `bringup_episode_manager.launch.py` | GR00T episode manager, backend of the Foxglove Episode Manager panel |
+| `servotool` | `bringup_servotool.launch.py` | servotool (alfie_tools), backend of the Foxglove Servo Tool panel |
+| `gesture_editor` | `bringup_gesture_editor.launch.py` | gesture editor (alfie_gestures), backend of the Foxglove Gesture Editor panel |
 
 `alfie restart` (everything), `alfie restart init` and `alfie start` after
 `alfie stop` run robot_init, which moves the arms and the back; `alfie start`
@@ -64,7 +68,11 @@ or parts off: `launch_agent`, `launch_init`, `launch_groot_server`,
 `launch_groot`, `launch_recorder`, `launch_episode_manager`,
 `launch_servotool`, `launch_gesture_editor`, `launch_depth`,
 `launch_senses`, `launch_nav`, plus `use_ekf`, `nav_map`, `tts_voice` and
-`dataset`. `alfie_bringup_noagent.py` is `launch_agent:=false`. A single group
+`dataset`. Every `launch_*` and `use_ekf` default to true, `nav_map` to `home`
+(`~/alfie_maps/<nav_map>.db`), `tts_voice` to `sam`, and `dataset` to empty
+(the recorder's session for today, under `~/alfie_data/raw`). The startup
+sound waits for the GR00T client only when `launch_groot` is true.
+`alfie_bringup_noagent.py` is `launch_agent:=false`. A single group
 by hand: `ros2 launch alfie_bringup bringup_<group>.launch.py`.
 
 ## Odometry
@@ -142,7 +150,43 @@ EKF got no gyro at all.
 - `launch/bringup_<group>.launch.py` - one per bringup group (the table above); each is also a service
 - `launch/alfie_bringup.py` - all groups in one launch (manual fallback)
 - `launch/alfie_bringup_noagent.py` - the same without the agent group
+- `launch/alfie_chat.py` - the conversation stack only (LLM, agent, ASR,
+  wakeword, TTS, mic, reSpeaker control, LED ring), no boards or cameras; run
+  it with the `audio` and `agent` groups stopped
+- `launch/foundations.launch.py` - older nav-foundations launch: imu_bridge,
+  odometry (`use_ekf` defaults to false here) and the calibrated CameraInfo,
+  the same nodes the `odom` and `camera` groups run; not used by bringup, and
+  not to be run next to those groups
+- `config/command_mux.yaml` (mux sources, priorities, limits, e-stop),
+  `config/ekf.yaml`, `config/robot_init.yaml`, `config/stereo_calibration/`
+  ([README](config/stereo_calibration/README.md))
+- `resource/*.mp3` - robot_init's startup and error sounds
 - Services: `systemd/` at the workspace root (`alfie@.service`, `alfie.target`, `alfie`, `install.sh`)
+
+Nodes (`ros2 run alfie_bringup <name>`):
+
+| Node | Group | Does |
+|---|---|---|
+| `master_low_status` | hw | merges the boards' state into `robotlowstate` and `joint_states`, republishes the drive board's state as `low/odom`, runs the health checks ([watchdog_checks.md](alfie_bringup/watchdog_checks.md)) and the servo-fault and tilt auto e-stops, and announces e-stop changes |
+| `command_mux` | hw | per-subsystem priority mux from `cmd/<subsystem>/<source>` to the boards, latched e-stop (`estop`, `estop_reset`, `estop_state`), base speed limits |
+| `pico_link_monitor` | hw | USB-resets a silent Pico or a stuck hub (Troubleshooting) |
+| `idle_behavior` | hw | lowest-priority eye glow, head "attend" (turn to voices, centre faces) and base turn toward who the head found |
+| `jetson_stats` | hw | Jetson temperatures, load, memory, disk and WiFi on `low/jetsonstate`, 1 Hz |
+| `robot_init` | init | startup sequence: head zero, arm tuck, back calibration, startup sound |
+| `gstreamer_camera_node` | camera | the stereo USB camera: `left/right_wide`, `left/right_center` (352x256) and `left/right_full` (800x582) JPEG streams |
+| `stereo_camera_info_pub` | camera | calibrated CameraInfo from `config/stereo_calibration/left.yaml` / `right.yaml` on `stereo_camera/{left,right}/camera_info` |
+| `imu_bridge` | odom | the back board's BNO085 block -> `/alfie/imu`, yaw rate scaled by `yaw_rate_scale` |
+| `odom_covariance_relay` | odom | `low/odom` with covariances -> `low/odom_cov` for the EKF |
+| `odom_tf_broadcaster` | odom | `low/odom` as the `odom -> base_footprint` TF and `/alfie/odom` (`use_ekf:=false`) |
+| `service_manager` | foxglove | the Alfie Services panel's backend (systemd/README.md) |
+| `odom_check` | - | odometry calibration checks (Odometry, above) |
+| `doa_calibrate` | - | measures the reSpeaker DOA sign and offset for idle_behavior and sets them live |
+
+Modules without an entry point: `camera_turn.py` (odom_check's camera
+measurement), `gpu_priority.py` (GPU timeslices for groot, tts, llm and depth,
+used by the group launch files), `spin.py` (rclpy events executor),
+`watchdog_checks.py`. `test_gstreamer_hw.sh` and `test_nvjpegenc.sh` are
+by-hand GStreamer checks of the camera pipeline.
 
 ## Troubleshooting
 
@@ -177,7 +221,8 @@ call `ros2 service call /alfie/estop_reset std_srvs/srv/Trigger`, then
 The services run as alfie with alfie's groups:
 ```bash
 sudo usermod -a -G video,dialout,i2c,gpio $USER
-# Log out and back in, then: systemctl --user daemon-reexec
+# The services run under the user manager, which keeps the groups it started
+# with (a daemon-reexec does not change them): reboot.
 ```
 
 ### A Pico goes silent (link wedge)

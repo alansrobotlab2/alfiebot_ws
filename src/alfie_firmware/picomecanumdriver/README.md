@@ -1,4 +1,4 @@
-# picomeccanumdriver
+# picomecanumdriver
 
 micro-ROS firmware for the Alfiebot mecanum drive base.
 
@@ -6,7 +6,7 @@ micro-ROS firmware for the Alfiebot mecanum drive base.
 
 - **MCU board:** Waveshare RP2040-Zero (`board = waveshare_rp2040_zero`)
 - **Motor driver:** Hiwonder 4-channel encoder motor driver over I2C
-  - I2C0: **GP12 = SDA**, **GP13 = SCL**, 400 kHz, address `0x34`
+  - I2C1 (`Wire1`): **GP10 = SDA**, **GP11 = SCL**, 400 kHz, address `0x34`
   - The controller runs its own per-channel closed-loop velocity PID; the RP2040
     writes target speeds (pulses/10 ms, reg `51`) and reads accumulated encoder
     counts (reg `60`).
@@ -29,12 +29,14 @@ only exchanges data through the shared (`volatile`) velocity command / odometry.
 ## ROS 2 interface
 
 - **Node:** `mecanum_drive_controller`
-- **Subscribes:** `/mecanumdrive` (`geometry_msgs/msg/Twist`) — body velocity
-  command (`linear.x`, `linear.y` in m/s; `angular.z` in rad/s)
-- **Publishes:** `/alfie/low/mecanumstate` (`alfie_msgs/msg/MecanumState`):
-  pose, body velocity (both real distances) and board temperature at 50 Hz
-- **Transport:** micro-ROS serial. The agent runs on `/dev/ttyAlfieD` at
-  `1500000` baud (see `alfie_bringup`).
+- **Subscribes:** `/alfie/low/mecanumdrive` (`geometry_msgs/msg/Twist`, best
+  effort) — body velocity command (`linear.x`, `linear.y` in m/s; `angular.z`
+  in rad/s). command_mux publishes it.
+- **Publishes:** `/alfie/low/mecanumstate` (`alfie_msgs/msg/MecanumState`, best
+  effort): pose, body velocity (both real distances) and board temperature at
+  50 Hz
+- **Transport:** micro-ROS serial over USB. The agent runs on `/dev/ttyAlfieD`
+  at `1000000` baud (`alfie_bringup/launch/bringup_hw.launch.py`).
 - Wheel order everywhere is **[FL, FR, RL, RR]**.
 - **Watchdog:** if no command arrives for `WATCHDOG_TIMEOUT_MS` (500 ms) the
   velocity command is zeroed and the wheels stop.
@@ -68,8 +70,8 @@ Until 2026-12-06 this firmware assumed 169:1 gearing and 80 mm wheels: the
 base moved 1.98x what it was told and reported 60 % of it.
 
 The speed target is a whole number of counts per 10 ms, so a wheel's speed
-comes in steps of 6.6 mm/s (a turn in place: 0.039 rad/s). A command past the
-register's +/-100 slows all four wheels together, keeping the direction; the
+comes in steps of 6.4 mm/s (a turn in place: 0.037 rad/s). A command past the
+register's +/-100 (0.64 m/s of wheel speed) slows all four wheels together, keeping the direction; the
 motors top out below that (about 0.45 m/s unloaded).
 
 - **Channel map & direction** (`src/hiwonder_driver.cpp`): `MOTOR_CHANNEL_MAP`
@@ -107,6 +109,12 @@ g++ -std=c++17 -O1 -Wall -I include test/native/test_wheel_odometry.cpp -o /tmp/
 The first version divided each 2-3 ms count difference by a millis() step; its
 velocity read 8-26 % fast on the robot, differently on every run (the test
 reproduces 10-16 %).
+
+Like the other driver boards it builds against `../shared_lib`
+(`lib_extra_dirs`): `uros_clock` (the micro-ROS clock fix, enabled by
+`-DALFIE_UROS_CLOCK_WRAP -Wl,--wrap=clock_gettime` in `platformio.ini`),
+`usb_guard` (recovers or reboots the board when its USB link is gone) and
+`heartbeat_sync` (the status LED blinks in step with the other boards).
 
 `fix_atomic.py` (pre-build) strips micro-ROS's conflicting 64-bit atomic object;
 `reboot_after_upload.py` (post-upload) jumps the board out of BOOTSEL into the app.

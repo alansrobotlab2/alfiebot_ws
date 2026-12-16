@@ -4,18 +4,28 @@ Cross-example comparison of how GR00T N1.6 achieves smooth, accurate robot behav
 across three official deployment examples: **G1 WholeBodyControl**, **BEHAVIOR R1Pro**,
 and **RoboCasa GR1 Tabletop Tasks**.
 
-References:
-- [examples/GR00T-WholeBodyControl/README.md](../../examples/GR00T-WholeBodyControl/README.md)
-- [examples/BEHAVIOR/README.md](../../examples/BEHAVIOR/README.md)
-- [examples/robocasa-gr1-tabletop-tasks/README.md](../../examples/robocasa-gr1-tabletop-tasks/README.md)
+References (Isaac-GR00T repository, N1.6):
+- `examples/GR00T-WholeBodyControl/README.md`
+- `examples/BEHAVIOR/README.md`
+- `examples/robocasa-gr1-tabletop-tasks/README.md`
 - [GR00T N1 Paper (arXiv:2503.14734)](https://arxiv.org/abs/2503.14734)
+
+> **Paths (checked 2026-12-15).** File paths and line numbers in this doc are relative to the
+> Isaac-GR00T repository root at the N1.6 release (tags `n1.6-release` / `n1.6.1-release`), not to this
+> package; read them with `git -C ~/Isaac-GR00T show n1.6.1-release:<path>`. The local checkout
+> `~/Isaac-GR00T` is at N1.7, where `examples/BEHAVIOR`, `gr00t/eval/sim/BEHAVIOR`,
+> `gr00t/eval/sim/GR00T-WholeBodyControl` and `external_dependencies/GR00T-WholeBodyControl` are gone
+> (the G1 example is now the real-robot `examples/GR00TWholeBodyControl`), and the model code moved from
+> `gr00t/model/gr00t_n1d6/` to `gr00t/model/gr00t_n1d7/` (config `gr00t/configs/model/gr00t_n1d7.py`:
+> `action_horizon` default 40, `num_inference_timesteps` 4). The G1 and BEHAVIOR evaluation commands in
+> section 7 need the N1.6 checkout.
 
 ---
 
 ## 1. How the Model Generates Actions (Shared Across All Examples)
 
 The action head is a **Diffusion Transformer (DiT)** using **Flow Matching** with
-**Euler integration** over **4 denoising steps**:` 
+**Euler integration** over **4 denoising steps**:
 
 ```python
 # gr00t/model/gr00t_n1d6/gr00t_n1d6.py:310-357
@@ -36,7 +46,7 @@ There is no step-by-step autoregressive generation.
 - **System 1** (DiT action head): generates at **120 Hz** effective throughput
 - Inference time: **63.9 ms** on L40 GPU (bf16), **31–58 ms** on RTX 5090 (TRT → PyTorch)
 
-**Config defaults** (`gr00t/configs/model/gr00t_n1d6.py:57`):
+**Config defaults** (`gr00t/configs/model/gr00t_n1d6.py:59-92`):
 ```
 action_horizon = 16
 num_inference_timesteps = 4
@@ -208,9 +218,9 @@ GR00T relies instead on:
 
 ## 6. Implications for Alfie Deployment
 
-Alfie's current config uses `action_horizon=50` at 20 Hz data collection.
+When this was written (Feb 2026) the plan was `action_horizon=50` at 20 Hz data collection (ALFIE_G1_MIGRATION.md Phase B), and the table below assumes it. That plan was not adopted: Alfie runs GR00T N1.7 at 15 FPS with a 16-step horizon, executes 8 steps per chunk (0.53 s window) and uses native RTC plus a rate-limited interpolator. Current values: `config/groot_client.yaml`, `config/groot_server.yaml`.
 
-**Chunk overlap scenarios at 20 Hz:**
+**Chunk overlap scenarios at 20 Hz (50-step plan):**
 
 | n_action_steps | Window | Re-plan Hz | Overlap | Latency budget |
 |----------------|--------|------------|---------|----------------|

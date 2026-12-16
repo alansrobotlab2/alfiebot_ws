@@ -1,8 +1,20 @@
 # Action Smoothing Benchmark & Analysis Framework
 
+> **Status (2026-12-15).** This is the record of the Feb 2026 GR00T N1.6 smoothing work. Everything
+> it describes was built: `core/chunk_buffer.py`, `core/action_smoother.py`, `core/action_interpolator.py`
+> and the client's `continuous_inference` mode. A follow-up replay sweep (Jul 2026, alpha 0.3 +
+> Butterworth 3 Hz) is in `SMOOTHIT.md` at the workspace root (`~/alfiebot_ws/SMOOTHIT.md`, not in
+> this package). The "Live Config" blocks below are the recommendations of the time, not the current
+> config. Since 2026-11-12 (N1.7) the live client runs classic execution (`continuous_inference: false`)
+> with native RTC: actions `[latency_skip : latency_skip + 8]` of each 16-step chunk go through the
+> `RateLimitedInterpolator` (4 rad/s, `joint_smoothing_alpha` 0.3 as its target EMA, no deadband) and
+> the `ActionPublisher` base velocity limits. ChunkBuffer, `smoothing_method`/`savgol_*`/`butterworth_*`
+> and `interpolation_method` are only used in continuous mode. Current values: `config/groot_client.yaml`
+> and `config/groot_server.yaml`.
+
 ## Context
 
-The GR00T N1.6 model outputs 16-action chunks at ~3.3Hz (target 5Hz). Current execution uses a single-chunk pipeline: skip first 4 actions for latency compensation, execute 8 actions, discard the remaining 4, then promote the next chunk. This creates discontinuities at chunk boundaries ("pogoing") — especially visible in right arm joints during manipulation.
+The GR00T N1.6 model outputs 16-action chunks at ~3.3Hz (target 5Hz). Execution at the time used a single-chunk pipeline: skip first 4 actions for latency compensation, execute 8 actions, discard the remaining 4, then promote the next chunk. This creates discontinuities at chunk boundaries ("pogoing") — especially visible in right arm joints during manipulation.
 
 The core opportunity: with continuous inference, we receive overlapping 16-action chunks that cover the same timesteps. Instead of discarding overlap, we can **average predictions from multiple chunks** for each timestep (temporal ensembling), dramatically smoothing chunk boundaries. This is the approach used by the ACT paper (Zhao et al.) and is well-suited to our setup since we already have cached per-frame horizons from `overlapped_execution_test.py`.
 
@@ -26,7 +38,7 @@ Central data structure shared between offline simulation and live client.
 | `uniform` | Equal weight to all overlapping chunks | Simplest temporal ensembling |
 | `recency` | Linear decay: `w = 1 - age/max_age` | Moderate recency bias |
 | `exp_decay` | ACT-style: `w = exp(-m * k)` | Configurable decay rate |
-| `triangle` | Peak at chunk center, taper at edges | Downweight early/late predictions |
+| `triangle` | Peak at the first valid action, linear taper: `w = 1 - k/max_k` | Same formula as `recency` in `chunk_buffer.py` |
 
 Optional per-body-part EMA as a second smoothing stage.
 
@@ -34,17 +46,19 @@ Optional per-body-part EMA as a second smoothing stage.
 
 Offline benchmarking tool. Takes cached horizons + GT episodes, simulates continuous inference at configurable rates, applies strategies, outputs comparison CSVs and plots.
 
+The horizons (`horizons_ep<N>.npz`) come from `alfie_gr00t/scripts/overlapped_execution_test.py` run against the inference server (`--save-dir`, default `/tmp/overlapped_test/`). The scripts live in `alfie_gr00t/scripts/`; `smoothing_simulator` and `smoothing_analysis` are also `ros2 run alfie_gr00t` entry points. The episode numbers in the results below (311-321) were indices in the Feb 2026 CanDoChallenge dataset, which is no longer on disk; the current datasets are recording sessions under `~/alfie_data/raw/<session>/lerobot`, numbered from 0, so the commands use episodes that exist there.
+
 ```bash
 python smoothing_simulator.py \
-    --horizons /tmp/overlapped_test/horizons_ep320.npz \
+    --horizons /tmp/overlapped_test/horizons_ep0.npz \
     --dataset-path /home/alfie/alfie_data/raw/2026-11-11_s01_hw2/lerobot \
-    --episode-index 320 \
+    --episode-index 0 \
     --inference-rates 3.3,5.0 \
     --strategies latest,uniform,exp_m1,exp_m5,triangle \
     --output-dir /tmp/smoothing_results/
 ```
 
-Batch mode: `--episode-indices 317,318,319,320,321` aggregates across episodes.
+Batch mode: `--episode-indices 0,1,2,3,4` aggregates across episodes (reads `horizons_ep<N>.npz` from `--horizons-dir`).
 
 ### Smoothing Analysis (`scripts/smoothing_analysis.py`)
 
@@ -74,7 +88,7 @@ All tested at inference rates 3.3Hz, 5Hz, 7.5Hz:
 | `exp_m01` | exp(-0.01 * k) | ACT paper gentle decay |
 | `exp_m1` | exp(-0.1 * k) | Moderate recency bias |
 | `exp_m5` | exp(-0.5 * k) | Strong recency bias |
-| `triangle` | Peak at chunk center | Downweight early/late predictions |
+| `triangle` | Peak at first valid action | Same weights as `recency` (see Key Findings 4) |
 | `exp_m1_ema90` | exp_decay + EMA alpha=0.9 | Overlap + output smoothing |
 
 ## Metrics
@@ -150,7 +164,7 @@ Benchmarked 8 strategies across 3 inference rates on 6 GT episodes (311, 313, 31
 
 3. **Stronger decay hurts.** `exp_m5` (aggressive recency bias, m=0.5) is the worst overlap strategy — it barely beats baseline because it discards older chunks too fast, approaching single-chunk behavior. The sweet spot is gentle or no decay (m=0.01 or uniform).
 
-4. **`recency` and `triangle` are identical.** Both produce exactly the same results because at our overlap counts (~3-4 chunks at 3.3Hz), linear decay and triangle weighting collapse to the same relative weights.
+4. **`recency` and `triangle` are identical.** Both produce exactly the same results. `triangle` in `chunk_buffer.py` peaks at the first valid action (`center = 0`), so its weight `1 - |k|/max_k` is the same formula as `recency`'s `1 - k/max_k` for every overlap count.
 
 5. **Higher inference rates help modestly.** Going from 3.3→5.0Hz improves jerk by ~11% and boundary jumps by ~12%, but MAE barely changes. The biggest gains come from temporal ensembling itself, not raw speed.
 
@@ -177,6 +191,8 @@ Benchmarked 8 strategies across 3 inference rates on 6 GT episodes (311, 313, 31
 5. ~~`nodes/groot_client.py` — integrate winner into live client~~
 
 ## Recommended Live Config
+
+Phase 1 recommendation (2026-02-16); not the current config (see the status note at the top).
 
 ```yaml
 continuous_inference: true
@@ -245,7 +261,7 @@ All build on top of `exp_m01` (the Phase 1 winner):
 python smoothing_simulator.py \
     --horizons-dir /tmp/overlapped_test/ \
     --dataset-path /home/alfie/alfie_data/raw/2026-11-11_s01_hw2/lerobot \
-    --episode-indices 311,313,315,317,319,321 \
+    --episode-indices 0,1,2,3,4,5 \
     --inference-rates 3.3 \
     --strategies exp_m01,exp_m01_savgol5_p2,exp_m01_savgol7_p3,exp_m01_butter_c3,exp_m01_butter_c5,exp_m01_butter_c7 \
     --output-dir /tmp/smoothing_results_v2/
@@ -254,7 +270,7 @@ python smoothing_simulator.py \
 python smoothing_simulator.py \
     --horizons-dir /tmp/overlapped_test/ \
     --dataset-path /home/alfie/alfie_data/raw/2026-11-11_s01_hw2/lerobot \
-    --episode-indices 311,313,315,317,319,321 \
+    --episode-indices 0,1,2,3,4,5 \
     --inference-rates 3.3 \
     --strategies exp_m01,exp_m01_spline,exp_m01_spline_savgol5,exp_m01_spline_butter5 \
     --output-rate 100 \
@@ -312,6 +328,8 @@ Comparing `latest` (no ensembling, linear interp) vs `exp_m01_spline_savgol5` (e
 
 ### Live Config
 
+Phase 2 recommendation (2026-02-17); not the current config.
+
 ```yaml
 # Temporal ensembling (Phase 1)
 continuous_inference: true
@@ -352,7 +370,7 @@ Used `groot_replay_eval.py` to replay episodes through the full pipeline with li
 - Full pipeline interactions (ensembling → EMA → filter → interpolation → base limiter)
 - Actual inference latency (~172ms RTT over WiFi TCP)
 
-To account for model stochasticity, each config was tested across **5 episodes** (0, 1, 2, 3, 4) and results averaged. The A/B test script (`scripts/smoothing_ab_test.py`) automated serial execution of all configs.
+To account for model stochasticity, each config was tested across **5 episodes** (0, 1, 2, 3, 4) and results averaged. The A/B test script (`scripts/smoothing_ab_test.py` at the workspace root, `~/alfiebot_ws/scripts/`, not in this package) automated serial execution of all configs. It hardcodes `--dataset-path data/alfiebot.CanDoChallenge`, which no longer exists; the later Jul 2026 sweep uses `alfie_gr00t/scripts/smoothing_sweep.py` (see `SMOOTHIT.md`).
 
 At 172ms RTT with 16-action chunks (latency_skip=4, usable window=12 frames=800ms), approximately **4-5 chunks overlap** at each action frame, providing meaningful temporal ensembling.
 
@@ -406,6 +424,8 @@ All configs use `exp_decay` (m=0.01) temporal ensembling with `max_buffer_chunks
 
 ### Updated Live Config
 
+Phase 3 recommendation (2026-02-19). Superseded by `SMOOTHIT.md` (Jul 2026: `joint_smoothing_alpha` 0.3, Butterworth 3 Hz) and then by the N1.7 switch to classic execution with RTC; see the status note at the top.
+
 ```yaml
 # Temporal ensembling (Phase 1)
 continuous_inference: true
@@ -435,6 +455,8 @@ spline_window: 6
 3. ~~Full-pipeline A/B test with EMA alpha sweep~~ ✓ (2026-02-19)
 4. Test on live robot with CSV logging
 5. Compare live results to offline benchmarks
+
+Status 2026-12-15: the live robot now runs classic execution with RTC, not this continuous pipeline (see the note at the top); items 4-9 were not pursued in this form.
 
 ### Future
 6. **Alpha sweep on base velocity**: Currently `base_smoothing_alpha=1.0` (no EMA on base). May benefit from separate tuning.

@@ -29,7 +29,7 @@ Plain systemd works too: `systemctl --user restart alfie@depth`,
 
 | Group | What runs |
 |---|---|
-| `hw` | 5 micro-ROS agents, robot_state_publisher, master_low_status, pico_link_monitor, command_mux (e-stop), idle_behavior, jetson_stats |
+| `hw` | 5 micro-ROS agents, robot_state_publisher, master_low_status, pico_link_monitor, command_mux (e-stop), idle_behavior, gesture_node, jetson_stats |
 | `init` | robot_init, once: head zero, arm tuck, back calibration |
 | `camera` | stereo camera, calibrated CameraInfo |
 | `odom` | imu_bridge, EKF |
@@ -50,7 +50,9 @@ things share a group: the LLM and the agent are restarted together (a lone
 agent restart can wedge the LLM engine); the GR00T server is apart from the
 client because it takes minutes to load. Order between groups doesn't matter:
 nodes wait for each other over ROS (robot_init waits for the boards, the
-startup sound for the GR00T client).
+startup sound for the GR00T client). The one ordering in the units: init
+starts after hw (`After=alfie@hw.service`), and its startup sound waits for
+the GR00T client only while `alfie@groot` is enabled.
 
 The three tool groups at the end are Foxglove panels' backends. They're
 separate groups so a tool can be restarted (or disabled) without touching the
