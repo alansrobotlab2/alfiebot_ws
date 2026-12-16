@@ -12,6 +12,7 @@ includes it unless launch_agent:=false.
 from launch import LaunchDescription
 from launch_ros.actions import Node
 
+from alfie_bringup import agent_settings
 from alfie_bringup.gpu_priority import gpu_priority_env
 
 
@@ -81,7 +82,10 @@ def generate_launch_description():
                          'faithful_history': True,
                          'warm_episode': True,
                          # Pairs with the LLM's max_history_size above.
-                         'pin_prefix_only': True}],
+                         'pin_prefix_only': True,
+                         # ~/.alfie_agent/settings.yaml: weather location, where
+                         # messages go, lloyd (private, so not in git).
+                         **agent_settings.load()}],
             output='screen',
             emulate_tty=True,
             sigterm_timeout='5',  # Wait 5 seconds for graceful shutdown
