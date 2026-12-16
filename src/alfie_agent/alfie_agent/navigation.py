@@ -5,7 +5,9 @@ navigation — the agent's ROS-side handles for errands (errand.py).
     whether RTAB-Map has recognized where he is (a loop closure in ``nav/info``),
     and driving there through Nav2's ``nav/navigate_to_pose`` action
     (alfie_nav, run with ``launch_nav:=true`` on the house map). Also owns the
-    named places (alfie_nav.places) of that map.
+    named places of that map and its rooms (alfie_nav.rooms), and follows
+    alfie_nav's localizer, which checks where he is after a start and after he
+    has been carried.
   * ``Eyes`` — the people and dogs face_node / pet_node see (``faces``,
     ``pets``), recorded as last-seen positions on the map whenever Alfie knows
     where he is, and placed on the map from the depth image while an errand is
@@ -15,6 +17,7 @@ Callbacks run on the node's executor; the errand thread only reads what they
 stored (under a lock) and polls action futures, never spins.
 """
 from collections import deque
+import json
 import math
 import os
 import threading
@@ -24,13 +27,16 @@ import numpy as np
 import rclpy
 from action_msgs.msg import GoalStatus
 from nav2_msgs.action import NavigateToPose
+from nav_msgs.msg import OccupancyGrid
 from rtabmap_msgs.msg import Info
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
-from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from rclpy.qos import (DurabilityPolicy, QoSProfile, ReliabilityPolicy,
+                       qos_profile_sensor_data)
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, String
+from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from alfie_msgs.msg import Bodies, Faces, Pets
@@ -44,6 +50,11 @@ DEPTH_MATCH_S = 0.25       # a depth frame this close to a sighting's stamp
 # Real widths (m) a box can have, measured with depth: anything else is a
 # false detection (a lamp, a picture of a face, a doorway).
 PLAUSIBLE_WIDTH_M = {'person': (0.07, 0.45), 'pet': (0.12, 1.3)}
+# The localizer's states (alfie_nav localizer_node.py) in which he does not know
+# where he is; in the first three it is finding out.
+LOOKING = ('moved', 'checking', 'looking')
+ASKED_S = 3.0              # ... and this long after asking it to
+DOUBT = LOOKING + ('lost',)
 FRESH_MAP_IDS = 3          # RTAB-Map's first node ids: a map started from scratch
 # Following someone: Nav2's stock tree that replans at 1 Hz with no recoveries.
 # The default tree spins 90 deg and backs up when a goal can't be planned,
@@ -104,7 +115,15 @@ class Navigation:
         self._yield = node.create_publisher(Bool, 'nav/head_yield', 1)
         self._localized = False
         self._info_t, self._ref_id = None, None
+        self._where = None                    # the localizer's latest state
+        self._asked_t = -math.inf             # when we last asked it to look
+        self._grid = None                     # the planning map, for where to stand in a room
         node.create_subscription(Info, 'nav/info', self._on_info, 10)
+        latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                             durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        node.create_subscription(String, 'nav/localization', self._on_localization, latched)
+        node.create_subscription(OccupancyGrid, 'nav/map_planning', self._on_grid, latched)
+        self._localize = node.create_client(Trigger, 'nav/localize')
 
     def _on_info(self, msg):
         """RTAB-Map's per-update info. A restart (a gap, or node ids going
@@ -121,14 +140,63 @@ class Navigation:
                          or (self._ref_id is not None and msg.ref_id < self._ref_id))
             if restarted:
                 self._localized = 0 < msg.ref_id <= FRESH_MAP_IDS
+                self._where = None            # its localizer started over too
             if msg.loop_closure_id > 0:
                 self._localized = True
             self._info_t, self._ref_id = now, msg.ref_id
 
-    def localized(self):
-        """RTAB-Map has matched what Alfie sees to the map since it started."""
+    def _on_localization(self, msg):
+        try:
+            state = json.loads(msg.data).get('state')
+        except (ValueError, AttributeError):
+            return
         with self._lock:
-            return self._localized
+            self._where = state
+
+    def _on_grid(self, msg):
+        info = msg.info
+        data = np.array(msg.data, np.int8)
+        if data.size == info.width * info.height:
+            self._grid = (data.reshape(info.height, info.width),
+                          (info.origin.position.x, info.origin.position.y), info.resolution)
+
+    def grid(self):
+        """The planning map as (cells, origin, resolution), or None."""
+        return self._grid
+
+    def localized(self):
+        """He knows where he is on the map: the localizer says so, or, when
+        there is none (mapping mode, or it can't tell yet), RTAB-Map has
+        matched what he sees to the map since it started."""
+        with self._lock:
+            if self._where == 'ok':
+                return True
+            return self._localized and self._where not in DOUBT
+
+    def localizing(self):
+        """The localizer is finding out where he is (it has the head), or was
+        asked to a moment ago."""
+        with self._lock:
+            return self._where in LOOKING or time.monotonic() - self._asked_t < ASKED_S
+
+    def localize(self):
+        """Have the localizer find out where he is. False when there is none,
+        or it can't start (no camera, no alfie_room): then looking round is up
+        to us."""
+        with self._lock:
+            if self._where in LOOKING:
+                return True
+            if self._where not in ('ok', 'lost') or not self._localize.service_is_ready():
+                return False
+            self._asked_t = time.monotonic()
+        self._localize.call_async(Trigger.Request())
+        return True
+
+    def room_here(self):
+        """The drawn room he is in, or None (not in one, or not sure where)."""
+        pose = self.pose() if self.localized() else None
+        here = getattr(self.places, 'room_here', None)
+        return here(pose[0], pose[1]) if pose is not None and here is not None else None
 
     def ready(self):
         if not self.client.server_is_ready():

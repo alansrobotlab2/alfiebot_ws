@@ -1430,13 +1430,20 @@ class AgentNode(Node):
         try:
             from alfie_agent.navigation import Eyes, Navigation
             from alfie_nav import keepout
-            from alfie_nav.places import PlaceStore, map_path
+            from alfie_nav import rooms
+            from alfie_nav.places import map_path
         except ImportError as e:
             self.get_logger().warn(f'errands disabled: {e}')
             return
         from alfie_nav import objects
-        places = PlaceStore(map_path(nav_map))
-        nav = Navigation(self, places, zones=keepout.ZoneStore(keepout.map_path(nav_map)),
+        zones = keepout.ZoneStore(keepout.map_path(nav_map))
+        # The named places and the rooms drawn on the map, as one. Where to
+        # stand in a room depends on the planning map and where he comes from.
+        places = rooms.MappedPlaces(
+            map_path(nav_map), rooms.RoomStore(rooms.map_path(nav_map)), zones=zones,
+            grid=lambda: nav.grid(), robot=lambda: nav.pose(),
+            log=self.get_logger().warn)
+        nav = Navigation(self, places, zones=zones,
                          objects=objects.ObjectStore(objects.map_path(nav_map)))
         backend = self._people_backend()
         eyes = Eyes(self, nav, backend['list_faces'], backend['list_pets'],
@@ -1504,7 +1511,8 @@ class AgentNode(Node):
                         'note': "not seen yet; the find_object skill searches the house"}
             now = time.time()
             return {'seen': True, 'what': canonical(what), 'spots': [
-                {'place': sp.get('place') or 'no named place nearby',
+                {'place': nav.places.nearest(sp['x'], sp['y'])[0] or sp.get('place')
+                 or 'no named place nearby',
                  'height_m': round(sp.get('z', 0.0), 1),
                  'ago_min': round((now - sp.get('t', now)) / 60)} for sp in spots]}
 

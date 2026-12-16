@@ -1211,6 +1211,10 @@ class Body:
             self._event(f'saw {w["who"]}, as you were watching for, and said "{said}"')
             self._announce(said)
 
+    def room_here(self):
+        """The room drawn on the map that he is in, or None."""
+        return self.nav.room_here() if self.nav is not None else None
+
     def remember_place(self, name, src="taught"):
         """Remember the robot's current map spot as ``name`` (rooms learned or
         recognized while navigation runs). The stored name, or None."""

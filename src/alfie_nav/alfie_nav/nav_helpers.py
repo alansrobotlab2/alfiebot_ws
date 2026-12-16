@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-nav_helpers: guard, nav_head, view_frame and map_filter in one process.
+nav_helpers: guard, nav_head, view_frame, map_filter and localizer in one process.
 
 They're small Python nodes, but each ran its own TF listener (~10 % of a core
 apiece just deserializing /alfie/tf) and its own DDS participant. Here they
@@ -8,12 +8,14 @@ share one TF buffer (guard's, with its 10 s cache) and one single-threaded
 executor. Node names, topics and parameters are unchanged; nav.launch.py
 starts this instead of the three (no ``name=``, which would rename all three).
 map_filter (the planning map, map_filter_node.py) shares the buffer for the
-Map Editor panel's robot marker.
+Map Editor panel's robot marker, and asks the localizer (localizer_node.py)
+whether Alfie knows where he is before it sends him to a room.
 """
 import rclpy
 from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 
 from alfie_nav.guard_node import Guard
+from alfie_nav.localizer_node import Localizer
 from alfie_nav.map_filter_node import MapFilter
 from alfie_nav.nav_head_node import NavHead
 from alfie_nav.view_frame_node import ViewFrame
@@ -22,8 +24,10 @@ from alfie_nav.view_frame_node import ViewFrame
 def main(args=None):
     rclpy.init(args=args)
     guard = Guard()
+    map_filter, localizer = MapFilter(buffer=guard.buffer), Localizer(guard)
+    map_filter.why_not_go, map_filter.localize = localizer.why_not_go, localizer.check_now
     nodes = [guard, NavHead(buffer=guard.buffer), ViewFrame(buffer=guard.buffer),
-             MapFilter(buffer=guard.buffer)]
+             map_filter, localizer]
     ex = SingleThreadedExecutor()
     for n in nodes:
         ex.add_node(n)

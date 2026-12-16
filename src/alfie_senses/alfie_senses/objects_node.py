@@ -34,7 +34,8 @@ from std_srvs.srv import Trigger
 from alfie_msgs.msg import HeadState
 from alfie_msgs.srv import Detect
 from alfie_nav.objects import ObjectStore, map_path
-from alfie_nav.places import PlaceStore, map_path as places_path
+from alfie_nav.places import map_path as places_path
+from alfie_nav.rooms import MappedPlaces, RoomStore, map_path as rooms_path
 from alfie_senses.common import DepthLocator, stamp_s
 
 # What OWL-ViT is asked for -> the name stored (alfie_nav.objects.SYNONYMS
@@ -67,7 +68,7 @@ class ObjectsNode(Node):
         self.threshold = float(p('threshold', 0.18).value)
         self.verbose = bool(p('verbose', False).value)
         self.store = ObjectStore(map_path(m))
-        self.places = PlaceStore(places_path(m))
+        self.places = MappedPlaces(places_path(m), RoomStore(rooms_path(m)))
         self.prompt = ', '.join(VOCAB)
         self.depth = depth or DepthLocator(self)
         self._head = []              # (t, [3 positions])

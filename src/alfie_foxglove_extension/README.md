@@ -193,15 +193,37 @@ Services (`clientPublish` must be on; it is).
   writes `~/alfie_maps/<map>.mapedits.json` and republishes the planning map at
   once. If the file changed on the robot meanwhile, the panel says so and the
   save is refused; Revert loads it.
-- The robot is the green arrow (`/alfie/nav/map_editor/pose`, grey when
-  stale); no-go zones (`/alfie/nav/keepout_mask`) are purple, read-only
-  (**Keepout**). A red banner means the published planning map differs from
-  the preview, or the node suspended the edits because the map was rebuilt.
+- The robot is the green arrow (`/alfie/nav/map_editor/pose`, grey when stale).
+  A red banner means the published planning map differs from the preview, or
+  the node suspended the edits because the map was rebuilt.
+
+It also draws the **rooms** and **no-go zones** (alfie_nav README, "Rooms and
+no-go zones"):
+
+- Pick **Room** or **No-go**, then **Outline** (click the corners; click the
+  first again, double-click or press Enter to finish; Shift keeps a side
+  straight; Backspace takes one back) or **Box** (drag). Corners snap to those
+  of a neighbour. Type the room's name straight away: it is what you call it
+  when you talk to Alfie, so use the names alfie_room was taught.
+- **Select**: drag an outline to move it, a corner to reshape it, the dot in
+  the middle of a side to add a corner. Delete removes the picked corner, or
+  the whole area. Rooms may overlap; the smallest one at a point counts.
+- In the list: **Go** sends him to the saved room (he starts driving once you
+  confirm), **Stop** cancels where he is going, **Set spot** chooses where he
+  stands and which way he faces. Without a spot he picks open floor near the
+  middle, clear of furniture and zones.
+- **Save** writes `<map>.rooms.json` and `<map>.keepout.json` beside the map;
+  zones are in force within a second or two. A banner says so if Nav2's mask
+  does not have a saved zone. Unsaved zones stop nobody.
+- The line above the list is the localizer's: whether he knows where he is.
+  **Check position** has him compare what he sees with the map; he may look all
+  the way round. Go is off while he is lost, carried or looking.
 
 Mouse: wheel zooms about the cursor, middle/right drag (or Space + drag, or the
 Pan tool) pans. Keys while the panel has focus: B brush, R rect, H pan, 1-4
-free / wall / soft / raw, [ ] brush size, V cycle views, F fit, K keepout,
-Ctrl+Z / Ctrl+Shift+Z undo / redo, Ctrl+S save, Esc cancel a stroke.
+free / wall / soft / raw, [ ] brush size, S select, O outline, X box, N room /
+no-go, Del delete, V cycle views, F fit, K show rooms, Ctrl+Z / Ctrl+Shift+Z
+undo / redo, Ctrl+S save, Esc cancel.
 
 The planner only uses the cleaned map once the global costmap's static layer
 reads `/alfie/nav/map_planning` with `trinary_costmap: false` (alfie_nav

@@ -104,6 +104,7 @@ MAX_CANDIDATES = 4        # unrecognized people/dogs to walk up to per spot
 GO_TIMEOUT_S = 150.0
 HEAD_TIMEOUT_S = 5.0
 LOCALIZE_DWELL_S = 1.5    # per head stop while waiting for RTAB-Map to recognize the place
+LOCALIZE_MAX_S = 120.0    # the localizer looks round up to three times
 COME_M = 0.9              # "come here": stop this far from them
 COME_STANDOFFS_M = (COME_M, COME_M + 0.5, COME_M + 1.0)  # when nearer is blocked
 FOLLOW_GAP_M = 1.2        # follow this far behind
@@ -224,9 +225,12 @@ def prepare(plan, nav, eyes):
         objects = getattr(nav, 'objects', None)
         spots = objects.where(what) if objects is not None else []
         ctx['what'] = what
-        ctx['object_spots'] = [(s['x'], s['y'], s.get('z', 0.5), s.get('place')) for s in spots]
+        # The room by today's outlines; the stored name is from when it was seen.
+        ctx['object_spots'] = [(s['x'], s['y'], s.get('z', 0.5),
+                                nav.places.nearest(s['x'], s['y'])[0] or s.get('place'))
+                               for s in spots]
         if spots:
-            ctx['place'] = spots[0].get('place') or 'spot where I last saw it'
+            ctx['place'] = ctx['object_spots'][0][3] or 'spot where I last saw it'
             ctx['last_seen_ago_min'] = round((time.time() - spots[0].get('t', 0)) / 60)
         names = nav.places.names()
         if not spots and not names:
@@ -413,11 +417,24 @@ class ErrandRunner:
         return 'ok'
 
     def _localize(self):
-        """Make sure RTAB-Map knows where Alfie is on the map: if it hasn't
-        matched him to it yet, look all the way around until it does."""
+        """Make sure Alfie knows where he is on the map. alfie_nav's localizer
+        looks round for it when there is one; without, look all the way around
+        until RTAB-Map has matched him to the map."""
         if self.nav.localized():
             return 'ok'
         self.act.stage('working out where I am')
+        localize = getattr(self.nav, 'localize', None)
+        if localize is not None and localize():
+            end = time.monotonic() + LOCALIZE_MAX_S
+            while time.monotonic() < end:
+                if self.act.cancelled():
+                    return None
+                if self.nav.localized():
+                    return 'ok'
+                if not self.nav.localizing():
+                    break
+                time.sleep(0.1)
+            return "I couldn't work out where I am on my map"
         for yaw in hm.room_sweep_yaws():
             if self.act.look(yaw, 0.0, HEAD_TIMEOUT_S) is None:
                 return None
@@ -830,7 +847,8 @@ class ErrandRunner:
             name = min(left, key=lambda n: math.hypot(left[n][0][0] - robot[0],
                                                       left[n][0][1] - robot[1]))
             spot = left.pop(name)[0]
-            if any(math.hypot(spot[0] - v[0], spot[1] - v[1]) < TOUR_SKIP_M for v in spots):
+            if not self._drawn(name) and any(
+                    math.hypot(spot[0] - v[0], spot[1] - v[1]) < TOUR_SKIP_M for v in spots):
                 continue
             res = self._drive(*spot, f'the {name}')
             if res is None:
@@ -951,8 +969,9 @@ class ErrandRunner:
         try:
             for name in names:
                 spots = self.nav.places.poses(name)
-                if not spots or any(math.hypot(spots[0][0] - v[0], spots[0][1] - v[1])
-                                    < TOUR_SKIP_M for v in visited):
+                if not spots or (not self._drawn(name) and any(
+                        math.hypot(spots[0][0] - v[0], spots[0][1] - v[1]) < TOUR_SKIP_M
+                        for v in visited)):
                     continue
                 res = self._drive(*spots[0], f'the {name}')
                 if res is None:
@@ -975,8 +994,7 @@ class ErrandRunner:
                     for s in self.eyes.detections(since):
                         # Only this room: not someone seen through a doorway.
                         xy = self.eyes.locate(s)
-                        if xy is None or math.hypot(xy[0] - spots[0][0],
-                                                    xy[1] - spots[0][1]) > PATROL_ROOM_M:
+                        if xy is None or not self._in_place(name, spots[0], xy):
                             continue
                         seen[(s.kind, s.extra.get('track'), s.name)] = s
                 report.append(self._room_summary(name, list(seen.values())))
@@ -987,6 +1005,21 @@ class ErrandRunner:
             return "I couldn't get to any of the rooms"
         ctx['report'] = '; '.join(report)
         return 'ok'
+
+    def _drawn(self, name):
+        """Is this place a room drawn on the map? Two rooms are two places
+        however near each other; two spots may be the same one."""
+        is_room = getattr(self.nav.places, 'is_room', None)
+        return bool(is_room and is_room(name))
+
+    def _in_place(self, name, spot, xy):
+        """Is ``xy`` in the place: inside the room's outline, or near the spot
+        of a place that has none."""
+        in_room = getattr(self.nav.places, 'in_room', None)
+        inside = in_room(name, *xy) if in_room is not None else None
+        if inside is not None:
+            return inside
+        return math.hypot(xy[0] - spot[0], xy[1] - spot[1]) <= PATROL_ROOM_M
 
     @staticmethod
     def _room_summary(place, seen):

@@ -1,0 +1,421 @@
+"""
+Rooms: named outlines on the map, and where to drive to in one (no ROS here).
+
+A room is a polygon in the map frame, drawn in the Foxglove Map Editor panel
+and kept next to the map in ``~/alfie_maps/<map>.rooms.json``:
+
+    {"version": 1, "rev": 3, "saved": "2026-12-15 17:02:11",
+     "rooms": {"kitchen": {"points": [[x, y], ...], "spot": [x, y, yaw] | null}},
+     "basis": {...}}
+
+``spot`` is where to stand in the room if the user chose one. ``basis``
+describes the grid the outlines were drawn on (mapedit.basis): on a map that
+has been rebuilt they mean nothing, so they are left out until saved again.
+
+Going to a room is going to a place inside its outline where Alfie can stand
+(``pick_spots``): clear of walls and furniture on the planning map, outside
+the no-go zones, connected to where he is, near the middle of the room. So a
+room works without him ever having been taught it, and follows the map.
+
+``MappedPlaces`` is the PlaceStore (places.py) with the rooms in it: the same
+``names`` / ``resolve`` / ``poses`` / ``nearest``, so errands, patrols, object
+memory and "where am I" all get rooms. A room wins over a taught place of the
+same name; spots such as "the couch" stay places.
+"""
+import difflib
+import json
+import math
+import os
+import threading
+import time
+
+import numpy as np
+from scipy import ndimage
+
+from alfie_nav import keepout, mapedit
+from alfie_nav.places import NEAR_M, PlaceStore, _stamp_of, normalize
+
+STAND_CLEAR_M = 0.35     # a spot keeps this far from walls and furniture ...
+TIGHT_CLEAR_M = 0.22     # ... or this, in a room with no better one
+PASS_CLEAR_M = 0.17      # he fits through (nav2.yaml: the footprint's inscribed radius)
+OPEN_ENOUGH_M = 0.8      # more open than this is no better
+SPOT_APART_M = 1.2       # spots of one room are this far apart
+MAX_SPOTS = 4
+ROBOT_NEAR_M = 0.6       # the floor he stands on may be unseen: start within this
+EDGE_M = 0.5             # this close outside an outline (a wall, a doorway) is still the room
+MIN_AREA_M2 = 0.05
+MAX_AREAS = 200
+MAX_CORNERS = 500
+RESERVED = ('all', 'everything', 'start', 'previous', 'pointed')   # words errands use
+
+
+def map_path(map_name, map_dir='~/alfie_maps'):
+    return os.path.join(os.path.expanduser(map_dir), f'{map_name}.rooms.json')
+
+
+# --- polygons ---------------------------------------------------------------------------
+
+def area(points):
+    """Signed area (m^2, + = counter-clockwise)."""
+    n = len(points)
+    return 0.5 * sum(points[i][0] * points[(i + 1) % n][1]
+                     - points[(i + 1) % n][0] * points[i][1] for i in range(n))
+
+
+def contains(points, x, y):
+    return bool(keepout.inside(points, np.array([float(x)]), np.array([float(y)]))[0])
+
+
+def edge_distance(points, x, y):
+    """Distance from (x, y) to the polygon's outline."""
+    best = math.inf
+    for i, (x1, y1) in enumerate(points):
+        x2, y2 = points[(i + 1) % len(points)]
+        dx, dy = x2 - x1, y2 - y1
+        ll = dx * dx + dy * dy
+        t = 0.0 if ll == 0 else max(0.0, min(1.0, ((x - x1) * dx + (y - y1) * dy) / ll))
+        best = min(best, math.hypot(x - x1 - t * dx, y - y1 - t * dy))
+    return best
+
+
+def _cross(o, a, b):
+    return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+
+def crosses_itself(points):
+    """Do two sides of the outline that are not neighbours cross? The inside
+    of such a shape has holes: in a no-go zone, floor that is not blocked."""
+    n = len(points)
+    for i in range(n):
+        a, b = points[i], points[(i + 1) % n]
+        for j in range(i + 1, n):
+            if j == i or (j + 1) % n == i or (i + 1) % n == j:
+                continue
+            c, d = points[j], points[(j + 1) % n]
+            if _cross(a, b, c) * _cross(a, b, d) < 0 and _cross(c, d, a) * _cross(c, d, b) < 0:
+                return True
+    return False
+
+
+def validate_areas(areas, what):
+    """[{name, points, spot?}] as drawn -> {normalized name: {points, spot}}.
+    ValueError with a sentence for the user."""
+    if not isinstance(areas, list):
+        raise ValueError(f'the {what}s must be a list')
+    if len(areas) > MAX_AREAS:
+        raise ValueError(f'too many {what}s ({len(areas)} > {MAX_AREAS})')
+    out = {}
+    for a in areas:
+        if not isinstance(a, dict):
+            raise ValueError(f'a {what} needs a name and corners')
+        name = normalize(a.get('name'))
+        if not name:
+            raise ValueError(f'a {what} has no name')
+        if name in RESERVED:
+            raise ValueError(f'"{name}" can\'t be a name: errands use that word')
+        if name in out:
+            raise ValueError(f'two {what}s are called "{name}"')
+        pts = a.get('points')
+        if not isinstance(pts, (list, tuple)) or not 3 <= len(pts) <= MAX_CORNERS:
+            raise ValueError(f'{what} "{name}" needs 3 to {MAX_CORNERS} corners')
+        pts = [mapedit._point(p) for p in pts]
+        if crosses_itself(pts):          # before the area: a figure eight can have none
+            raise ValueError(f'the outline of {what} "{name}" crosses itself')
+        if abs(area(pts)) < MIN_AREA_M2:
+            raise ValueError(f'{what} "{name}" is too small')
+        spot = a.get('spot')
+        if spot is not None:
+            if not isinstance(spot, (list, tuple)) or len(spot) != 3:
+                raise ValueError(f'the spot of "{name}" is [x, y, yaw]')
+            x, y = mapedit._point(spot[:2])
+            yaw = float(spot[2])
+            if not math.isfinite(yaw):
+                raise ValueError(f'the spot of "{name}" has no heading')
+            if not contains(pts, x, y):
+                raise ValueError(f'the spot of "{name}" is outside its outline')
+            spot = [x, y, round(yaw, 3)]
+        out[name] = {'points': pts, 'spot': spot}
+    return out
+
+
+# --- the rooms file -----------------------------------------------------------------------
+
+class RoomStore:
+    """``<map>.rooms.json``: re-read when it changes on disk, written
+    atomically. Like the other stores, several processes may hold one."""
+
+    def __init__(self, path):
+        self.path = os.path.expanduser(path)
+        self._lock = threading.Lock()
+        self._stamp = False          # never read
+        self._doc = self._empty()
+        self.error = None
+        self.reload()
+
+    @staticmethod
+    def _empty():
+        return {'version': 1, 'rev': 0, 'saved': None, 'rooms': {}, 'basis': None}
+
+    def reload(self):
+        """Re-read the file if it changed; True if it did."""
+        try:
+            stamp = _stamp_of(self.path)
+        except OSError:
+            stamp = None
+        with self._lock:
+            if stamp == self._stamp:
+                return False
+            self._stamp = stamp
+            if stamp is None:
+                self._doc, self.error = self._empty(), None
+                return True
+            try:
+                with open(self.path) as f:
+                    raw = json.load(f)
+                doc = self._empty()
+                doc['rev'], doc['saved'] = int(raw.get('rev', 0)), raw.get('saved')
+                doc['rooms'] = validate_areas(
+                    [{**v, 'name': k} for k, v in (raw.get('rooms') or {}).items()], 'room')
+                doc['basis'] = raw.get('basis') if isinstance(raw.get('basis'), dict) else None
+                self._doc, self.error = doc, None
+            except (OSError, ValueError, TypeError, AttributeError) as e:
+                self.error = f'{self.path}: {e}'     # keep the rooms we had
+            return True
+
+    def doc(self):
+        self.reload()
+        with self._lock:
+            return self._doc
+
+    def rooms(self):
+        """{name: {'points': [[x, y], ...], 'spot': [x, y, yaw] | None}}"""
+        return dict(self.doc()['rooms'])
+
+    def save(self, areas, basis=None, base_rev=None):
+        """Replace all rooms ([{name, points, spot?}]); the new rev."""
+        rooms = validate_areas(areas, 'room')
+        self.reload()
+        with self._lock:
+            if base_rev is not None and int(base_rev) != self._doc['rev']:
+                raise ValueError('the rooms changed on the robot since you loaded them; '
+                                 'revert to see them')
+            doc = {'version': 1, 'rev': self._doc['rev'] + 1,
+                   'saved': time.strftime('%Y-%m-%d %H:%M:%S'), 'rooms': rooms, 'basis': basis}
+            os.makedirs(os.path.dirname(self.path) or '.', exist_ok=True)
+            tmp = f'{self.path}.tmp{os.getpid()}'
+            with open(tmp, 'w') as f:
+                json.dump(doc, f, separators=(',', ':'))
+                f.write('\n')
+            os.replace(tmp, self.path)
+            self._stamp, self._doc, self.error = _stamp_of(self.path), doc, None
+            return doc['rev']
+
+
+def room_at(rooms, x, y, edge_m=EDGE_M):
+    """The room (x, y) is in, or None: the smallest outline around it (a
+    pantry inside the kitchen), else the nearest one within ``edge_m``."""
+    within = [(abs(area(r['points'])), n) for n, r in rooms.items()
+              if contains(r['points'], x, y)]
+    if within:
+        return min(within)[1]
+    near = [(edge_distance(r['points'], x, y), n) for n, r in rooms.items()]
+    if near and min(near)[0] <= edge_m:
+        return min(near)[1]
+    return None
+
+
+# --- where to stand -------------------------------------------------------------------------
+
+def pick_spots(data, origin, res, points, zones=None, robot=None, spot=None, n=MAX_SPOTS):
+    """[(x, y, yaw)] in the room ``points`` where Alfie can stand, best first.
+
+    ``data``   the planning grid (int8 H x W; -1 unknown, 100 lethal, between
+               a cost: passable, but nowhere to stop), corner ``origin``
+    ``zones``  {name: points} he must stay out of
+    ``robot``  (x, y, yaw) to come from; only floor connected to it counts
+    ``spot``   the user's own choice, tried first unless a zone covers it
+
+    The first is open floor near the middle of the room, the others spread
+    over the rest of it. Empty when there is nowhere to stand. Headings are the
+    direction he comes from, so that he does not turn on arrival.
+    """
+    blocked = keepout.mask_on(zones or {}, origin, res, data.shape)
+    lethal = (data >= 100) | blocked
+    room = keepout.mask_on({'room': points}, origin, res, data.shape)
+    h, w = data.shape
+
+    def cell(x, y):
+        return int(math.floor((y - origin[1]) / res)), int(math.floor((x - origin[0]) / res))
+
+    out = []
+    if spot is not None:
+        j, i = cell(spot[0], spot[1])
+        if not (0 <= j < h and 0 <= i < w and blocked[j, i]):
+            out.append((float(spot[0]), float(spot[1]), float(spot[2])))
+
+    def far_from(mask):
+        return ndimage.distance_transform_edt(~mask) * res if mask.any() else \
+            np.full(mask.shape, np.inf)
+
+    passable = (data >= 0) & ~lethal & (far_from(lethal) >= PASS_CLEAR_M)
+    if robot is not None:
+        labels, _ = ndimage.label(passable, structure=np.ones((3, 3), int))
+        jj, ii = np.nonzero(labels)
+        if len(jj):
+            d = np.hypot(origin[0] + (ii + 0.5) * res - robot[0],
+                         origin[1] + (jj + 0.5) * res - robot[1])
+            k = int(d.argmin())
+            if d[k] <= ROBOT_NEAR_M:
+                passable &= labels == labels[jj[k], ii[k]]
+    clear = far_from(lethal | (data >= mapedit.OCCUPIED))
+    floor = room & passable & (data >= 0) & (data < mapedit.OCCUPIED)
+    for need in (STAND_CLEAR_M, TIGHT_CLEAR_M):
+        jj, ii = np.nonzero(floor & (clear >= need))
+        if len(jj):
+            break
+    else:
+        return out
+    xs, ys = origin[0] + (ii + 0.5) * res, origin[1] + (jj + 0.5) * res
+    open_ = np.minimum(clear[jj, ii], OPEN_ENOUGH_M)
+    size = max(0.5, math.sqrt(len(jj)) * res)
+    # The middle of the floor he can stand on, not of the outline: that one can
+    # lie in a wall (an L-shaped room) or under the table.
+    score = open_ - 0.5 * np.hypot(xs - xs.mean(), ys - ys.mean()) / size
+    while len(out) < n:
+        k = int(np.argmax(score))
+        if not math.isfinite(score[k]):
+            break
+        x, y = float(xs[k]), float(ys[k])
+        apart = np.hypot(xs - x, ys - y)
+        if not out or min(math.hypot(x - o[0], y - o[1]) for o in out) >= SPOT_APART_M:
+            yaw = math.atan2(y - robot[1], x - robot[0]) if robot is not None else 0.0
+            out.append((x, y, yaw))
+            # From here on: open floor, away from the spots there are.
+            gap = np.min([np.hypot(xs - o[0], ys - o[1]) for o in out], axis=0)
+            score = np.where(gap >= SPOT_APART_M, open_ + 0.3 * np.minimum(gap, 3.0), -np.inf)
+        else:
+            score = np.where(apart < SPOT_APART_M / 2, -np.inf, score)
+    return out
+
+
+class MappedPlaces(PlaceStore):
+    """The named places of a map with its rooms among them (module doc).
+
+    ``grid()`` gives the planning map as (data int8 H x W, (x0, y0),
+    resolution) and ``robot()`` his (x, y, yaw), both None when unknown.
+    Without a grid a room still knows its name and what is in it; its spots
+    are then only what was taught or chosen there.
+    """
+
+    def __init__(self, path, rooms, zones=None, grid=None, robot=None, log=None):
+        super().__init__(path)
+        self.room_store = rooms
+        self.zone_store = zones
+        self._grid, self._robot = grid or (lambda: None), robot or (lambda: None)
+        self._log = log or (lambda text: None)
+        self._spots = {}             # name -> (what it was picked from, spots)
+        self._checked = (None, None, True)
+
+    def rooms(self):
+        """The rooms that can be used: none while the map they were drawn on
+        is not the one we have."""
+        doc = self.room_store.doc()
+        if not doc['rooms']:
+            return {}
+        got = self._grid()
+        if got is not None and doc['basis']:
+            data, origin, res = got
+            if self._checked[0] is not data or self._checked[1] is not doc:
+                ok, _ = mapedit.check_basis(doc['basis'], data, origin, res)
+                if not ok:
+                    self._log('the map was rebuilt since the rooms were drawn: not using them. '
+                              'Check them in the Map Editor and save again')
+                self._checked = (data, doc, ok)
+            if not self._checked[2]:
+                return {}
+        return dict(doc['rooms'])
+
+    def is_room(self, name):
+        return normalize(name) in self.rooms()
+
+    def in_room(self, name, x, y):
+        """Is (x, y) in room ``name``? None when it is not a drawn room."""
+        room = self.rooms().get(normalize(name))
+        return None if room is None else contains(room['points'], x, y)
+
+    def room_here(self, x, y):
+        return room_at(self.rooms(), x, y)
+
+    # --- the PlaceStore interface -------------------------------------------------
+
+    def names(self):
+        return sorted(set(super().names()) | set(self.rooms()))
+
+    def resolve(self, name):
+        key = normalize(name)
+        if not key:
+            return None
+        names = self.names()
+        if key in names:
+            return key
+        close = difflib.get_close_matches(key, names, n=1, cutoff=0.75)
+        return close[0] if close else None
+
+    def poses(self, name):
+        key = self.resolve(name)
+        room = self.rooms().get(key) if key else None
+        if room is None:
+            return super().poses(name)
+        robot, got = self._robot(), self._grid()
+        taught = [p for p in super().poses(key) if contains(room['points'], p[0], p[1])]
+        if got is None:
+            return ([tuple(room['spot'])] if room['spot'] else []) + taught or \
+                [(*_middle(room['points']), 0.0)]
+        data, origin, res = got
+        zones = self.zone_store.zones() if self.zone_store is not None else {}
+        # Picked again only when something moved: asking costs ~10 ms a room.
+        made_from = (id(data), repr(room), repr(zones),
+                     robot and (round(robot[0] * 2), round(robot[1] * 2)))
+        cached = self._spots.get(key)
+        if cached is None or cached[0] != made_from:
+            cached = (made_from, pick_spots(data, origin, res, room['points'], zones, robot,
+                                            room['spot']))
+            self._spots[key] = cached
+        # Nowhere to stand that we know of: let Nav2 try the middle and say why not.
+        return list(cached[1]) or [(*_middle(room['points']), 0.0)]
+
+    def nearest(self, x, y, max_m=NEAR_M):
+        rooms = self.rooms()
+        here = room_at(rooms, x, y)
+        if here is not None:
+            return here, 0.0
+        # Outside every outline: a taught spot may still be near, but not the
+        # spot of a room we know this point is not in.
+        return super().nearest(x, y, max_m, skip=rooms)
+
+    def last_seen(self, who):
+        """The rooms may have been drawn, or changed, since: name it now."""
+        seen = super().last_seen(who)
+        if seen is not None and self.rooms():
+            seen['place'] = self.nearest(seen['x'], seen['y'])[0]
+        return seen
+
+
+def _middle(points):
+    """A point inside the outline, near its centre."""
+    a = area(points)
+    n = len(points)
+    cx = cy = 0.0
+    for i in range(n):
+        (x1, y1), (x2, y2) = points[i], points[(i + 1) % n]
+        c = x1 * y2 - x2 * y1
+        cx, cy = cx + (x1 + x2) * c, cy + (y1 + y2) * c
+    cx, cy = cx / (6 * a), cy / (6 * a)
+    if contains(points, cx, cy):
+        return cx, cy
+    xs, ys = [p[0] for p in points], [p[1] for p in points]
+    gx, gy = np.meshgrid(np.linspace(min(xs), max(xs), 41), np.linspace(min(ys), max(ys), 41))
+    ok = keepout.inside(points, gx, gy)
+    d = np.where(ok, np.hypot(gx - cx, gy - cy), np.inf)
+    k = np.unravel_index(int(d.argmin()), d.shape)
+    return float(gx[k]), float(gy[k])

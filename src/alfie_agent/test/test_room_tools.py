@@ -143,6 +143,17 @@ def test_identify_confident_glance_does_not_move(svc):
     assert body.yaws == []
 
 
+def test_identify_uses_the_room_drawn_on_the_map(svc):
+    body = FakeBody()
+    body.room_here = lambda: "kitchen"
+    room.configure("http://x", body=body)
+    res = room.call_tool("identify_room", {})
+    assert res["say"] == "We're in the kitchen." and svc.calls == [] and body.yaws == []
+    body.room_here = lambda: None            # not sure where he is: look
+    svc.classify_seq = [dict(SURE, views=1)]
+    assert room.call_tool("identify_room", {})["room"] and svc.calls
+
+
 def test_identify_unsure_glance_looks_around(svc):
     svc.classify_seq = [UNSURE, SURE]
     body = FakeBody()

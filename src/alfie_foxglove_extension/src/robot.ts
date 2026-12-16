@@ -85,3 +85,5 @@ export const MAP_EDITOR_STATE_TOPIC = "/alfie/nav/map_editor/state";
 export const MAP_EDITOR_REQUEST_TOPIC = "/alfie/nav/map_editor/request";
 export const MAP_EDITOR_REPLY_TOPIC = "/alfie/nav/map_editor/reply";
 export const MAP_EDITOR_POSE_TOPIC = "/alfie/nav/map_editor/pose";
+/** The localizer (alfie_nav): does he know where he is, std_msgs/String JSON, latched. */
+export const LOCALIZATION_TOPIC = "/alfie/nav/localization";

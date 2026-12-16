@@ -6,11 +6,12 @@ import { Immutable, MessageEvent, PanelExtensionContext } from "@foxglove/extens
 import { ReactElement, useCallback, useEffect, useLayoutEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 
-import { BackendState, MapEditor, Pose, Reply, SaveRequest } from "./MapEditor";
+import { BackendState, EditorRequest, MapEditor, Pose, Reply, Whereabouts } from "./MapEditor";
 import { Grid } from "./mapedit";
 import "./styles.css";
 import {
   KEEPOUT_MASK_TOPIC,
+  LOCALIZATION_TOPIC,
   MAP_EDITOR_POSE_TOPIC,
   MAP_EDITOR_REPLY_TOPIC,
   MAP_EDITOR_REQUEST_TOPIC,
@@ -100,6 +101,7 @@ function MapEditorPanel({ context }: { context: PanelExtensionContext }): ReactE
   const [keepout, setKeepout] = useState<Grid | undefined>();
   const [state, setState] = useState<BackendState | undefined>();
   const [pose, setPose] = useState<Pose | undefined>();
+  const [where, setWhere] = useState<Whereabouts | undefined>();
   const [replies, setReplies] = useState<Reply[]>([]);
   const [overlay, setOverlay] = useState<HTMLDivElement | null>(null);
   const [renderDone, setRenderDone] = useState<(() => void) | undefined>();
@@ -146,6 +148,13 @@ function MapEditorPanel({ context }: { context: PanelExtensionContext }): ReactE
           setState(parsed);
         }
       }
+      const wh = last.get(LOCALIZATION_TOPIC);
+      if (wh) {
+        const parsed = parse(wh) as Whereabouts | undefined;
+        if (parsed && typeof parsed.state === "string") {
+          setWhere(parsed);
+        }
+      }
       const ps = last.get(MAP_EDITOR_POSE_TOPIC);
       if (ps) {
         const pp = toPose(ps.message);
@@ -167,6 +176,7 @@ function MapEditorPanel({ context }: { context: PanelExtensionContext }): ReactE
       { topic: MAP_EDITOR_REPLY_TOPIC },
       { topic: MAP_EDITOR_POSE_TOPIC },
       { topic: KEEPOUT_MASK_TOPIC },
+      { topic: LOCALIZATION_TOPIC },
     ]);
   }, [context]);
 
@@ -186,7 +196,7 @@ function MapEditorPanel({ context }: { context: PanelExtensionContext }): ReactE
   }, [renderDone]);
 
   const send = useCallback(
-    (req: SaveRequest): boolean => {
+    (req: EditorRequest): boolean => {
       try {
         context.publish?.(MAP_EDITOR_REQUEST_TOPIC, { data: JSON.stringify(req) });
         return true;
@@ -206,6 +216,7 @@ function MapEditorPanel({ context }: { context: PanelExtensionContext }): ReactE
           keepout={keepout}
           state={state}
           pose={pose}
+          where={where}
           replies={replies}
           send={canPublish ? send : undefined}
           overlay={overlay}

@@ -45,7 +45,9 @@ where Alfie has not looked.
     (2026-12-14), and the old pose put him back 26 deg off. Wheel odometry
     restarts with the bringup, so the move is used only from the same boot
     and if it is under ``ODOM_MOVE_MAX_M`` (carried, the wheels see nothing,
-    but the gyro sees him turned).
+    but the gyro sees him turned). The localizer (localizer_node.py) checks
+    the result against what the camera sees, and puts him elsewhere the same
+    way (``put_at``) when he is not there.
 """
 from collections import deque
 import json
@@ -275,6 +277,8 @@ class Guard(Node):
         self.boot = boot_id()
         self.saved_has_odom = False
         self.restore_tries, self.restore_t = 0, 0.0
+        self.restore_ok = (POSE_OK_M, POSE_OK_RAD)
+        self.put = None                  # (pose, m, rad) from the localizer's thread
         self.pose_warned = False
         self.initial_pub = self.create_publisher(PoseWithCovarianceStamped, 'initialpose', 1)
         self.create_timer(1.0, self._check_map_fix)
@@ -417,6 +421,10 @@ class Guard(Node):
                 self.get_logger().warn(
                     f'localization: RTAB-Map moved Alfie {dist:.2f} m, '
                     f'{math.degrees(turn):.0f} deg on the map, to {_where(pose)}')
+        if self.put is not None:
+            (self.restore_to, *ok), self.put = self.put, None
+            self.restore_ok, self.restore_odom = tuple(ok), None
+            self.restore_tries, self.restore_t = 0, 0.0
         if self.restore_to is not None:
             if self.restore_odom is not None:
                 self._add_odom_move(odom_pose)
@@ -442,6 +450,15 @@ class Guard(Node):
                 f'while nav was down (odometry): restoring {_where(moved)}')
         self.restore_to = moved
 
+    def put_at(self, pose, ok_m, ok_rad):
+        """Have RTAB-Map start again from base pose ``pose`` (any thread). Done
+        once it has him within ``ok_m``, ``ok_rad`` of it: the pose is a rough
+        one, and what RTAB-Map makes of it is better."""
+        self.put = (tuple(pose), ok_m, ok_rad)
+
+    def restoring(self):
+        return self.put is not None or self.restore_to is not None
+
     def _keep_pose(self, pose, odom_pose=None):
         # A file from before odometry was kept, or a restore just done: write
         # it now, not at the next move (a turn before that must be added on).
@@ -461,9 +478,12 @@ class Guard(Node):
     def _restore(self, pose):
         """Put the base back where the pose file has it (see the module doc)."""
         dist, turn = pose_diff(pose, self.restore_to)
-        if dist < POSE_OK_M and turn < POSE_OK_RAD:
+        rough = self.restore_ok != (POSE_OK_M, POSE_OK_RAD)
+        if dist < self.restore_ok[0] and turn < self.restore_ok[1]:
             self.get_logger().info(
-                f'localization: back where he stood when nav stopped, {_where(pose)}')
+                f'localization: {"put where the camera says he is" if rough else "back where he stood when nav stopped"}'
+                f', {_where(pose)}')
+            self.restore_ok = (POSE_OK_M, POSE_OK_RAD)
             self.restore_to, self.saved_pose = None, pose
             return
         now = time.monotonic()
@@ -473,7 +493,7 @@ class Guard(Node):
             self.get_logger().warn(
                 f'localization: could not put him back at {_where(self.restore_to)} '
                 f'(RTAB-Map has him at {_where(pose)}); left to RTAB-Map')
-            self.restore_to = None
+            self.restore_to, self.restore_ok = None, (POSE_OK_M, POSE_OK_RAD)
             return
         try:
             head = _pose2d(self.buffer.lookup_transform(self.base, self.view, Time()))
@@ -490,7 +510,8 @@ class Guard(Node):
         self.restore_tries += 1
         self.restore_t = now
         self.get_logger().info(
-            f'localization: starting him where he stood when nav stopped, '
+            f'localization: starting him '
+            f'{"where the camera says he is" if rough else "where he stood when nav stopped"}, '
             f'{_where(self.restore_to)}, not at {_where(pose)} (try {self.restore_tries})')
 
     def _quiet_rtabmap(self):

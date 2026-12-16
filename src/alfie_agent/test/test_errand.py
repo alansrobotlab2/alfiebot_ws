@@ -511,3 +511,79 @@ def test_come_here_uses_the_waving_body(store, skills):
     assert errand.ErrandRunner(world, world, world).run(plan, ctx) == 'Here I am.'
     gx, gy = world.goals[0]
     assert math.hypot(gx - 2.0, gy - 2.0) == pytest.approx(errand.COME_M, abs=0.05)
+
+
+# --- rooms drawn on the map ---------------------------------------------------------------
+
+def _square(x0, y0, x1, y1):
+    return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+
+
+def _drawn(tmp_path, *rooms):
+    """Places with rooms on an open 10 x 10 m floor."""
+    import numpy as np
+    from alfie_nav.rooms import MappedPlaces, RoomStore
+    store = RoomStore(tmp_path / 'home.rooms.json')
+    store.save([{'name': n, 'points': p} for n, p in rooms])
+    grid = (np.zeros((200, 200), np.int8), (0.0, 0.0), 0.05)
+    return MappedPlaces(tmp_path / 'home.places.json', store, ZoneStore(tmp_path / 'z.json'),
+                        grid=lambda: grid)
+
+
+def _run(world, name, **args):
+    plan = SkillRegistry().resolve(name, args)['plan']
+    return errand.ErrandRunner(world, world, world).run(plan, errand.prepare(plan, world, world))
+
+
+def test_a_drawn_room_needs_no_teaching(tmp_path):
+    world = FakeWorld(_drawn(tmp_path, ('kitchen', _square(5, 5, 9, 9))))
+    said = _run(world, 'go_to_place', place='the kitchen')
+    (x, y), = world.goals
+    assert 5 < x < 9 and 5 < y < 9 and said == "I'm in the kitchen."
+
+
+def test_a_blocked_spot_is_not_the_whole_room(tmp_path):
+    world = FakeWorld(_drawn(tmp_path, ('kitchen', _square(5, 5, 9, 9))))
+    first = world.places.poses('kitchen')[0]
+    world.blocked = {(round(first[0], 1), round(first[1], 1))}
+    assert _run(world, 'go_to_place', place='kitchen') == "I'm in the kitchen."
+    assert len(world.goals) == 2
+
+
+def test_patrol_visits_small_rooms_next_to_each_other(tmp_path):
+    """Their middles are 2 m apart: one place by distance, two by outline."""
+    world = FakeWorld(_drawn(tmp_path, ('hall', _square(1, 1, 2.9, 4)),
+                             ('entryway', _square(3, 1, 4.9, 4))))
+    errand.PATROL_DWELL_S = 0.01
+    said = _run(world, 'check_house')
+    assert 'the hall' in said and 'the entryway' in said
+
+
+class Localizing(FakeWorld):
+    """With alfie_nav's localizer: it says where he is after ``takes`` asks."""
+
+    def __init__(self, *a, finds=True, **kw):
+        super().__init__(*a, localized=False, **kw)
+        self.finds, self.asked, self.polls = finds, 0, 0
+
+    def localize(self):
+        self.asked += 1
+        return True
+
+    def localizing(self):
+        self.polls += 1
+        if self.polls >= 2 and self.finds:
+            self._localized = True
+        return self.polls < 3
+
+
+def test_the_localizer_does_the_looking_round(tmp_path):
+    world = Localizing(_drawn(tmp_path, ('kitchen', _square(5, 5, 9, 9))))
+    assert _run(world, 'go_to_place', place='kitchen') == "I'm in the kitchen."
+    assert world.asked == 1 and world.looks == []        # not our head to turn
+
+
+def test_he_goes_nowhere_when_the_localizer_cannot_tell(tmp_path):
+    world = Localizing(_drawn(tmp_path, ('kitchen', _square(5, 5, 9, 9))), finds=False)
+    assert "couldn't work out where I am" in _run(world, 'go_to_place', place='kitchen')
+    assert world.goals == []

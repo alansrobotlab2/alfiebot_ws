@@ -1,4 +1,5 @@
-// Map Editor: cleans Alfie's Nav2 planning map by hand. Shows RTAB-Map's grid
+// Map Editor: cleans Alfie's Nav2 planning map by hand, and draws the rooms and
+// the no-go zones on it (areas.ts, drawAreas.ts, AreaList.tsx). Shows RTAB-Map's grid
 // (/alfie/nav/map), previews the speck filter and the edits exactly as the
 // map_filter node (alfie_nav) will apply them, and saves the edits to the
 // robot over the bridge. 2D canvas only: no WebGL.
@@ -16,6 +17,31 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 
+import { AreaList } from "./AreaList";
+import {
+  Area,
+  AreaKind,
+  AreasState,
+  MIN_AREA_M2,
+  Pt,
+  Spot,
+  areaAt,
+  boxPoints,
+  canonAreas,
+  contains,
+  crossesItself,
+  freeZoneName,
+  fromState,
+  insertCorner,
+  moved,
+  newAreaId,
+  notInMask,
+  problems,
+  signedArea,
+  withCorner,
+  withoutCorner,
+} from "./areas";
+import { drawAreas, drawDraft, drawSpot, handleAt } from "./drawAreas";
 import {
   CLASSES,
   Edit,
@@ -48,35 +74,77 @@ export type BackendState = {
   stats: { speck_cells?: number; specks?: number; edited_cells?: number };
   stamp: number;
   grid: { resolution: number; origin: [number, number]; width: number; height: number } | null;
+  /** Rooms and no-go zones; a map_filter older than 0.8.0 of this panel has none. */
+  areas?: AreasState;
 };
 
-export type Reply = { id: string | null; ok: boolean; error?: string; rev?: number };
+/** The localizer's word on whether Alfie knows where he is. */
+export type Whereabouts = { state: string; why?: string; room?: string | null };
 
-export type SaveRequest = {
-  id: string;
-  action: "save";
-  edits: Edit[];
-  speck_max_cells: number;
-  base_rev: number;
+export type Reply = {
+  id: string | null;
+  ok: boolean;
+  error?: string;
+  rev?: number;
+  goal?: Spot;
 };
+
+type RequestBody =
+  | { action: "save"; edits: Edit[]; speck_max_cells: number; base_rev: number }
+  | {
+      action: "save_areas";
+      rooms: { name: string; points: Pt[]; spot: Spot | null }[];
+      zones: { name: string; points: Pt[] }[];
+      rooms_rev: number;
+      zones_rev: string;
+    }
+  | { action: "go"; room: string }
+  | { action: "stop" }
+  | { action: "localize" };
+export type EditorRequest = RequestBody & { id: string };
 
 export type Pose = { x: number; y: number; yaw: number; at: number };
 
 type View = "raw" | "clean" | "diff";
-type Tool = "pan" | "brush" | "rect";
-type Snapshot = { edits: Edit[]; speck: number };
+type Tool = "pan" | "brush" | "rect" | "select" | "outline" | "box" | "spot";
+type Snapshot = { edits: Edit[]; speck: number; areas: Area[] };
 type Xform = { s: number; tx: number; ty: number };
 type Drag =
   | { kind: "pan"; id: number; sx: number; sy: number; tx: number; ty: number }
   | { kind: "brush"; id: number; points: [number, number][] }
-  | { kind: "rect"; id: number; i0: number; j0: number };
-type Hover = { sx: number; sy: number; x: number; y: number; i: number; j: number };
+  | { kind: "rect"; id: number; i0: number; j0: number }
+  | AreaDrag;
+/** A change to one area under the pointer; ``live`` is what it would be now. */
+type AreaDrag = {
+  kind: "area";
+  id: number;
+  what: "corner" | "move" | "spot" | "heading" | "place" | "box";
+  area: Area;
+  k: number;
+  x: number;
+  y: number;
+  sx: number;
+  sy: number;
+  live?: Area;
+};
+type Hover = {
+  sx: number;
+  sy: number;
+  x: number;
+  y: number;
+  i: number;
+  j: number;
+  shift?: boolean;
+};
 type Toast = { id: number; text: string; bad: boolean };
 type Ask = { title: string; body: string; confirm: string; run: () => void };
 
 const BRUSHES = [1, 2, 3, 5, 8, 12, 20];
 const SPECK_UI_MAX = 30;
 const SAVE_TIMEOUT_MS = 6000;
+const CLICK_PX = 3; // a press that moves less is a click
+const SNAP_PX = 9; // a corner this near another room's corner takes its place
+const MASK_GRACE_MS = 6000; // the guard republishes the keepout mask within a second or two
 const POSE_STALE_MS = 3000;
 
 const CLASS_INFO: Record<EditClass, { label: string; key: string; title: string }> = {
@@ -246,10 +314,11 @@ export type MapEditorProps = {
   keepout: Grid | undefined;
   state: BackendState | undefined;
   pose: Pose | undefined;
+  where: Whereabouts | undefined;
   /** Replies that arrived since the last render. */
   replies: Reply[];
   /** Publishes a request; undefined when the data source can't publish. */
-  send: ((req: SaveRequest) => boolean) | undefined;
+  send: ((req: EditorRequest) => boolean) | undefined;
   /** Element above the panel; dialogs and toasts render there. */
   overlay: HTMLElement;
 };
@@ -260,6 +329,7 @@ export function MapEditor({
   keepout,
   state,
   pose,
+  where,
   replies,
   send,
   overlay,
@@ -268,7 +338,8 @@ export function MapEditor({
   const [tool, setTool] = useState<Tool>("brush");
   const [cls, setCls] = useState<EditClass>("free");
   const [brush, setBrush] = useState(3);
-  const [showKeepout, setShowKeepout] = useState(true);
+  const [showAreas, setShowAreas] = useState(true);
+  const [showList, setShowList] = useState(true);
   const [showEdits, setShowEdits] = useState(true);
   const [edits, setEdits] = useState<Edit[]>([]);
   const [speck, setSpeck] = useState(0);
@@ -280,7 +351,19 @@ export function MapEditor({
   const [xf, setXf] = useState<Xform | undefined>();
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [hover, setHover] = useState<Hover | undefined>();
-  const [saving, setSaving] = useState<string | undefined>();
+  const [areas, setAreas] = useState<Area[]>([]);
+  const [areasBase, setAreasBase] = useState<
+    { roomsRev: number; zonesRev: string; key: string } | undefined
+  >();
+  const [areasChanged, setAreasChanged] = useState(false);
+  const [selected, setSelected] = useState<number | undefined>();
+  const [corner, setCorner] = useState<number | undefined>();
+  const [areaKind, setAreaKind] = useState<AreaKind>("room");
+  const [draft, setDraft] = useState<Pt[]>([]);
+  const [liveArea, setLiveArea] = useState<Area | undefined>();
+  const [naming, setNaming] = useState<number | undefined>();
+  const [goal, setGoal] = useState<Spot | undefined>();
+  const [busy, setBusy] = useState(0);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [ask, setAsk] = useState<Ask | undefined>();
   const [now, setNow] = useState(() => Date.now());
@@ -291,6 +374,7 @@ export function MapEditor({
   const drag = useRef<Drag | undefined>();
   const spaceDown = useRef(false);
   const fittedFor = useRef<string | undefined>();
+  const ownView = useRef(false); // zoomed or panned by hand
 
   const soft = state?.soft_value ?? SOFT_VALUE;
   const occupied = state?.occupied ?? OCCUPIED;
@@ -298,7 +382,12 @@ export function MapEditor({
   const radius = Math.round(((brush * res) / 2) * 1e4) / 1e4;
 
   const key = useMemo(() => canon(edits, speck), [edits, speck]);
-  const dirty = baseline != undefined && key !== baseline.key;
+  const dirtyMap = baseline != undefined && key !== baseline.key;
+  const areasKey = useMemo(() => canonAreas(areas), [areas]);
+  const dirtyAreas = areasBase != undefined && areasKey !== areasBase.key;
+  const dirty = dirtyMap || dirtyAreas;
+  const hasAreas = state?.areas != undefined;
+  const wrong = useMemo(() => problems(areas), [areas]);
 
   useEffect(() => {
     const t = setInterval(() => {
@@ -322,28 +411,47 @@ export function MapEditor({
 
   // --- the backend's edits ---------------------------------------------------------
 
-  const adopt = useCallback((s: BackendState) => {
-    setEdits(s.edits);
-    setSpeck(s.speck_max_cells);
-    setBaseline({ rev: s.rev, key: canon(s.edits, s.speck_max_cells) });
-    setUndo([]);
-    setRedo([]);
+  // The latest local copy, for the state effect below (which must run only
+  // when the backend's state changes).
+  const mine = useRef({ key, dirtyMap, areasKey, dirtyAreas });
+  mine.current = { key, dirtyMap, areasKey, dirtyAreas };
+
+  // The map edits and the areas are saved apart, so each is taken over apart:
+  // a zone added by voice arrives while walls are being painted. The undo
+  // history then keeps only the side that still has changes.
+  const adoptEdits = useCallback((s: BackendState) => {
+    const [es, n] = [s.edits, s.speck_max_cells];
+    setEdits(es);
+    setSpeck(n);
+    setBaseline({ rev: s.rev, key: canon(es, n) });
+    const keep = (h: Snapshot[]) =>
+      mine.current.dirtyAreas ? h.map((x) => ({ ...x, edits: es, speck: n })) : [];
+    setUndo(keep);
+    setRedo(keep);
     setRemoteChanged(false);
   }, []);
 
-  // The latest local copy, for the state effect below (which must run only
-  // when the backend's state changes).
-  const mine = useRef({ key, dirty });
-  mine.current = { key, dirty };
+  const adoptAreas = useCallback((s: AreasState) => {
+    const as = fromState(s);
+    setAreas(as);
+    setAreasBase({ roomsRev: s.rooms_rev, zonesRev: s.zones_rev, key: canonAreas(as) });
+    const keep = (h: Snapshot[]) =>
+      mine.current.dirtyMap ? h.map((x) => ({ ...x, areas: as })) : [];
+    setUndo(keep);
+    setRedo(keep);
+    setSelected(undefined);
+    setCorner(undefined);
+    setAreasChanged(false);
+  }, []);
 
   useEffect(() => {
     if (!state) {
       return;
     }
     const theirs = canon(state.edits, state.speck_max_cells);
-    if (!mine.current.dirty) {
+    if (!mine.current.dirtyMap) {
       if (theirs !== mine.current.key || baseline == undefined) {
-        adopt(state);
+        adoptEdits(state);
       } else {
         setBaseline({ rev: state.rev, key: theirs });
       }
@@ -354,25 +462,73 @@ export function MapEditor({
     } else if (baseline != undefined && state.rev !== baseline.rev) {
       setRemoteChanged(true);
     }
+    const a = state.areas;
+    if (!a) {
+      return;
+    }
+    const theirAreas = canonAreas(fromState(a));
+    const base = { roomsRev: a.rooms_rev, zonesRev: a.zones_rev, key: theirAreas };
+    if (!mine.current.dirtyAreas) {
+      if (theirAreas !== mine.current.areasKey || areasBase == undefined) {
+        adoptAreas(a);
+      } else {
+        setAreasBase(base);
+      }
+    } else if (theirAreas === mine.current.areasKey) {
+      setAreasBase(base);
+      setAreasChanged(false);
+    } else if (areasBase != undefined && theirAreas !== areasBase.key) {
+      setAreasChanged(true);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state]);
 
+  // --- requests --------------------------------------------------------------------
+
+  const pending = useRef(new Map<string, (r: Reply) => void>());
+
+  const request = useCallback(
+    (body: RequestBody, onOk: (r: Reply) => void) => {
+      if (!send) {
+        toast("This data source can't publish: connect Foxglove to the robot's bridge.", true);
+        return;
+      }
+      const id = `${Date.now().toString(36)}-${nextId++}`;
+      if (!send({ id, ...body })) {
+        toast("Couldn't publish the request.", true);
+        return;
+      }
+      const waiting = pending.current;
+      waiting.set(id, onOk);
+      setBusy(waiting.size);
+      setTimeout(() => {
+        if (waiting.delete(id)) {
+          setBusy(waiting.size);
+          toast("No reply from the map filter: is nav running?", true);
+        }
+      }, SAVE_TIMEOUT_MS);
+    },
+    [send, toast],
+  );
+
   useEffect(() => {
     for (const r of replies) {
-      if (r.id == undefined || r.id !== saving) {
+      const onOk = r.id == undefined ? undefined : pending.current.get(r.id);
+      if (!onOk) {
         if (r.id == undefined && !r.ok) {
           toast(r.error ?? "request refused", true);
         }
         continue;
       }
-      setSaving(undefined);
+      pending.current.delete(r.id!);
+      setBusy(pending.current.size);
       if (r.ok) {
-        toast(`Saved (rev ${r.rev ?? "?"}): /alfie/nav/map_planning republished`);
+        onOk(r);
       } else {
-        toast(r.error ?? "save failed", true);
+        toast(r.error ?? "refused", true);
       }
     }
-  }, [replies, saving, toast]);
+  }, [replies, toast]);
 
   // --- preview ---------------------------------------------------------------------
 
@@ -423,7 +579,7 @@ export function MapEditor({
 
   // What the node published, against what this preview says it should be.
   const mismatch = useMemo(() => {
-    if (dirty || live || !raw || !out || !planning || state?.applied !== true) {
+    if (dirtyMap || live || !raw || !out || !planning || state?.applied !== true) {
       return 0;
     }
     if (!sameGeometry(raw, planning)) {
@@ -436,7 +592,17 @@ export function MapEditor({
       }
     }
     return n;
-  }, [dirty, live, raw, out, planning, state]);
+  }, [dirtyMap, live, raw, out, planning, state]);
+
+  // Zones the robot has saved but Nav2 was not given: they stop nobody.
+  const zonesAt = useRef({ rev: "", at: 0 });
+  if (state?.areas && state.areas.zones_rev !== zonesAt.current.rev) {
+    zonesAt.current = { rev: state.areas.zones_rev, at: Date.now() };
+  }
+  const unguarded = useMemo(
+    () => (state?.areas ? notInMask(state.areas.zones, keepout) : []),
+    [state, keepout],
+  );
 
   // --- view transform --------------------------------------------------------------
 
@@ -459,17 +625,19 @@ export function MapEditor({
     if (!raw || size.w === 0 || size.h === 0) {
       return;
     }
+    ownView.current = false;
     const s = Math.max(0.05, Math.min(size.w / raw.width, size.h / raw.height) * 0.95);
     setXf({ s, tx: (size.w - raw.width * s) / 2, ty: (size.h - raw.height * s) / 2 });
   }, [raw, size]);
 
-  // Fit once per map geometry (and when the panel first gets a size).
+  // Fit each new map, and while nobody has zoomed or panned, each new size (the
+  // banners of the first second come and go).
   useEffect(() => {
     if (!raw || size.w === 0) {
       return;
     }
     const g = `${raw.width}x${raw.height}@${raw.ox},${raw.oy}`;
-    if (fittedFor.current !== g) {
+    if (fittedFor.current !== g || !ownView.current) {
       fittedFor.current = g;
       fit();
     }
@@ -494,6 +662,55 @@ export function MapEditor({
     [raw, xf],
   );
 
+  const toScreen = useCallback(
+    (x: number, y: number): [number, number] =>
+      raw && xf
+        ? [
+            xf.tx + ((x - raw.ox) / raw.resolution) * xf.s,
+            xf.ty + (raw.height - (y - raw.oy) / raw.resolution) * xf.s,
+          ]
+        : [0, 0],
+    [raw, xf],
+  );
+
+  /** A corner where the pointer is: on another area's corner if one is near,
+   * and with Shift straight across or up from ``from``. */
+  const cornerAt = useCallback(
+    (w: Hover, from: Pt | undefined, shift: boolean, skip?: number): Pt => {
+      let best: Pt = [round3(w.x), round3(w.y)];
+      if (shift && from) {
+        const across = Math.abs(w.x - from[0]) > Math.abs(w.y - from[1]);
+        return across ? [best[0], from[1]] : [from[0], best[1]];
+      }
+      let dist = SNAP_PX;
+      for (const a of areas) {
+        if (a.id === skip) {
+          continue;
+        }
+        for (const p of a.points) {
+          const [x, y] = toScreen(p[0], p[1]);
+          const d = Math.hypot(x - w.sx, y - w.sy);
+          if (d < dist) {
+            best = p;
+            dist = d;
+          }
+        }
+      }
+      return best;
+    },
+    [areas, toScreen],
+  );
+
+  /** The areas as drawn: with the one being dragged where it is now. */
+  const shown = useMemo(() => {
+    if (!liveArea) {
+      return areas;
+    }
+    return areas.some((a) => a.id === liveArea.id)
+      ? areas.map((a) => (a.id === liveArea.id ? liveArea : a))
+      : [...areas, liveArea];
+  }, [areas, liveArea]);
+
   // Wheel zoom about the cursor (a native listener: React's wheel handler is passive).
   useEffect(() => {
     const c = canvasRef.current;
@@ -505,6 +722,7 @@ export function MapEditor({
       const rect = c.getBoundingClientRect();
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
+      ownView.current = true;
       const f = Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0015));
       setXf((x) => {
         if (!x) {
@@ -540,14 +758,11 @@ export function MapEditor({
       return;
     }
     const { s, tx, ty } = xf;
-    const toScreen = (x: number, y: number): [number, number] => [
-      tx + ((x - raw.ox) / raw.resolution) * s,
-      ty + (raw.height - (y - raw.oy) / raw.resolution) * s,
-    ];
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(image, tx, ty, raw.width * s, raw.height * s);
 
-    if (showKeepout && keepout && keepoutImg) {
+    // The mask Nav2 has now: only where it can differ from the zones drawn here.
+    if (showAreas && (dirtyAreas || !hasAreas) && keepout && keepoutImg) {
       const [kx, ky] = toScreen(keepout.ox, keepout.oy + keepout.height * keepout.resolution);
       const k = (keepout.resolution / raw.resolution) * s;
       ctx.drawImage(keepoutImg, kx, ky, keepout.width * k, keepout.height * k);
@@ -571,6 +786,18 @@ export function MapEditor({
         ctx.lineTo(tx + i1 * s, Math.round(ty + j * s) + 0.5);
       }
       ctx.stroke();
+    }
+
+    if (showAreas) {
+      drawAreas(ctx, shown, toScreen, { selected, corner, handles: tool === "select" });
+      if (draft.length > 0) {
+        const last = draft[draft.length - 1];
+        const next = hover ? cornerAt(hover, last, hover.shift === true) : undefined;
+        drawDraft(ctx, draft, next, toScreen, areaKind === "zone" ? "232, 48, 48" : "47, 111, 224");
+      }
+    }
+    if (goal) {
+      drawSpot(ctx, goal, toScreen, "20, 160, 70");
     }
 
     // the robot
@@ -638,7 +865,17 @@ export function MapEditor({
     size,
     keepout,
     keepoutImg,
-    showKeepout,
+    showAreas,
+    dirtyAreas,
+    hasAreas,
+    shown,
+    selected,
+    corner,
+    draft,
+    areaKind,
+    goal,
+    toScreen,
+    cornerAt,
     pose,
     now,
     live,
@@ -652,11 +889,20 @@ export function MapEditor({
 
   const commit = useCallback(
     (op: Edit) => {
-      setUndo((u) => [...u.slice(-199), { edits, speck }]);
+      setUndo((u) => [...u.slice(-199), { edits, speck, areas }]);
       setRedo([]);
       setEdits((es) => [...es, op]);
     },
-    [edits, speck],
+    [edits, speck, areas],
+  );
+
+  const changeAreas = useCallback(
+    (next: Area[]) => {
+      setUndo((u) => [...u.slice(-199), { edits, speck, areas }]);
+      setRedo([]);
+      setAreas(next);
+    },
+    [edits, speck, areas],
   );
 
   const doUndo = useCallback(() => {
@@ -664,22 +910,26 @@ export function MapEditor({
     if (!last) {
       return;
     }
-    setRedo((r) => [...r, { edits, speck }]);
+    setRedo((r) => [...r, { edits, speck, areas }]);
     setUndo(undo.slice(0, -1));
     setEdits(last.edits);
     setSpeck(last.speck);
-  }, [undo, edits, speck]);
+    setAreas(last.areas);
+    setCorner(undefined);
+  }, [undo, edits, speck, areas]);
 
   const doRedo = useCallback(() => {
     const next = redo[redo.length - 1];
     if (!next) {
       return;
     }
-    setUndo((u) => [...u, { edits, speck }]);
+    setUndo((u) => [...u, { edits, speck, areas }]);
     setRedo(redo.slice(0, -1));
     setEdits(next.edits);
     setSpeck(next.speck);
-  }, [redo, edits, speck]);
+    setAreas(next.areas);
+    setCorner(undefined);
+  }, [redo, edits, speck, areas]);
 
   // A run of speck changes (dragging the slider) is one undo step.
   const speckRun = useRef(false);
@@ -690,65 +940,207 @@ export function MapEditor({
         return;
       }
       if (!speckRun.current) {
-        setUndo((u) => [...u.slice(-199), { edits, speck }]);
+        setUndo((u) => [...u.slice(-199), { edits, speck, areas }]);
       }
       speckRun.current = true;
       setRedo([]);
       setSpeck(v);
     },
-    [edits, speck],
+    [edits, speck, areas],
   );
 
   const save = useCallback(() => {
-    if (!send) {
-      toast("This data source can't publish: connect Foxglove to the robot's bridge.", true);
-      return;
-    }
     if (!state || !baseline) {
       toast("No map filter on the robot yet (it runs in nav_helpers, with Nav2).", true);
       return;
     }
-    const id = `${Date.now().toString(36)}-${nextId++}`;
-    const req: SaveRequest = {
-      id,
-      action: "save",
-      edits,
-      speck_max_cells: speck,
-      base_rev: baseline.rev,
-    };
-    if (!send(req)) {
-      toast("Couldn't publish the request.", true);
+    const bad = areas.find((a) => wrong.has(a.id));
+    if (dirtyAreas && bad) {
+      setSelected(bad.id);
+      setShowList(true);
+      const what = bad.kind === "room" ? "room" : "no-go zone";
+      toast(`Not saved: the ${what} "${bad.name || "(no name)"}" ${wrong.get(bad.id) ?? ""}`, true);
       return;
     }
-    setSaving(id);
-    setTimeout(() => {
-      setSaving((cur) => {
-        if (cur === id) {
-          toast("No reply from the map filter: is nav running?", true);
-          return undefined;
-        }
-        return cur;
+    if (dirtyMap) {
+      request({ action: "save", edits, speck_max_cells: speck, base_rev: baseline.rev }, (r) => {
+        toast(`Saved (rev ${r.rev ?? "?"}): /alfie/nav/map_planning republished`);
       });
-    }, SAVE_TIMEOUT_MS);
-  }, [send, state, baseline, edits, speck, toast]);
+    }
+    if (dirtyAreas) {
+      const rooms = areas.filter((a) => a.kind === "room");
+      const zones = areas.filter((a) => a.kind === "zone");
+      request(
+        {
+          action: "save_areas",
+          rooms: rooms.map(({ name, points, spot }) => ({ name, points, spot })),
+          zones: zones.map(({ name, points }) => ({ name, points })),
+          rooms_rev: areasBase.roomsRev,
+          zones_rev: areasBase.zonesRev,
+        },
+        () => {
+          toast(`Saved ${rooms.length} room(s) and ${zones.length} no-go zone(s)`);
+        },
+      );
+    }
+  }, [
+    state,
+    baseline,
+    areas,
+    wrong,
+    dirtyAreas,
+    dirtyMap,
+    areasBase,
+    edits,
+    speck,
+    request,
+    toast,
+  ]);
 
   const revert = useCallback(() => {
     if (!state) {
       return;
     }
+    const run = () => {
+      setDraft([]);
+      mine.current = { ...mine.current, dirtyMap: false, dirtyAreas: false };
+      adoptEdits(state);
+      if (state.areas) {
+        adoptAreas(state.areas);
+      }
+    };
     if (!dirty) {
-      adopt(state);
+      run();
       return;
     }
     setAsk({
-      title: "Revert to the saved edits?",
-      body: `Your unsaved changes are lost; the editor goes back to rev ${state.rev} on the robot.`,
+      title: "Revert to what is saved?",
+      body: "Your unsaved changes to the map, the rooms and the no-go zones are lost; the editor goes back to what the robot has.",
       confirm: "Revert",
+      run,
+    });
+  }, [state, dirty, adoptEdits, adoptAreas]);
+
+  // --- rooms and no-go zones ---------------------------------------------------------
+
+  const chooseTool = useCallback((t: Tool) => {
+    setTool(t);
+    setDraft([]);
+    setCorner(undefined);
+    if (t !== "pan" && t !== "brush" && t !== "rect") {
+      setShowAreas(true);
+    }
+  }, []);
+
+  const addArea = useCallback(
+    (points: Pt[]) => {
+      if (crossesItself(points)) {
+        toast("The outline crosses itself: take back corners with Backspace.", true);
+        return;
+      }
+      if (Math.abs(signedArea(points)) < MIN_AREA_M2) {
+        toast("Too small: drag a bigger box, or click the corners one by one with Outline.", true);
+        return;
+      }
+      const a: Area = {
+        id: newAreaId(),
+        kind: areaKind,
+        name: areaKind === "zone" ? freeZoneName(areas) : "",
+        points,
+        spot: null,
+      };
+      changeAreas([...areas, a]);
+      chooseTool("select");
+      setSelected(a.id);
+      setShowList(true);
+      if (a.kind === "room") {
+        setNaming(a.id);
+      }
+    },
+    [areas, areaKind, changeAreas, chooseTool, toast],
+  );
+
+  const replaceArea = useCallback(
+    (a: Area) => {
+      changeAreas(areas.map((b) => (b.id === a.id ? a : b)));
+    },
+    [areas, changeAreas],
+  );
+
+  const deleteArea = useCallback(
+    (id: number) => {
+      changeAreas(areas.filter((a) => a.id !== id));
+      setSelected(undefined);
+      setCorner(undefined);
+    },
+    [areas, changeAreas],
+  );
+
+  /** Delete: the picked corner, or else the selected area. */
+  const deletePicked = () => {
+    const a = areas.find((b) => b.id === selected);
+    if (!a) {
+      return;
+    }
+    if (corner == undefined) {
+      deleteArea(a.id);
+    } else if (a.points.length <= 3) {
+      toast(
+        "An outline needs three corners. Esc lets go of the corner; Delete then deletes it all.",
+      );
+    } else {
+      replaceArea(withoutCorner(a, corner));
+      setCorner(undefined);
+    }
+  };
+
+  const onNamed = useCallback(() => {
+    setNaming(undefined);
+  }, []);
+
+  const lostBecause =
+    where == undefined || where.state === "ok" || where.state === "off"
+      ? undefined
+      : where.state === "lost"
+        ? `he doesn't know where he is${where.why ? `: ${where.why}` : ""}`
+        : where.state === "moved"
+          ? "he is being carried"
+          : "he is working out where he is";
+  const noGo = !send
+    ? "This data source can't publish"
+    : dirtyAreas
+      ? "Save first: he goes by what the robot has"
+      : lostBecause != undefined
+        ? `Not now: ${lostBecause}`
+        : undefined;
+
+  const go = (room: string) => {
+    setAsk({
+      title: `Send Alfie to the ${room}?`,
+      body: "He starts driving at once. Stop, above the list, ends it.",
+      confirm: "Go",
       run: () => {
-        adopt(state);
+        request({ action: "go", room }, (r) => {
+          setGoal(r.goal);
+          toast(`On his way to the ${room}`);
+        });
       },
     });
-  }, [state, dirty, adopt]);
+  };
+
+  const stop = () => {
+    request({ action: "stop" }, () => {
+      setGoal(undefined);
+      toast("Stopped: his goals are cancelled");
+    });
+  };
+
+  // He is there (or someone sent him elsewhere and he passed it): no marker.
+  useEffect(() => {
+    if (goal && pose && Math.hypot(goal[0] - pose.x, goal[1] - pose.y) < 0.4) {
+      setGoal(undefined);
+    }
+  }, [goal, pose]);
 
   const rectFor = useCallback(
     (i0: number, j0: number, i1: number, j1: number): Edit | undefined => {
@@ -792,7 +1184,95 @@ export function MapEditor({
     } else if (e.button === 0 && tool === "rect") {
       drag.current = { kind: "rect", id: e.pointerId, i0: w.i, j0: w.j };
       setLive(rectFor(w.i, w.j, w.i, w.j));
+    } else if (e.button === 0 && hasAreas) {
+      areaPointerDown(e, w);
     }
+  };
+
+  const areaPointerDown = (e: PointerEvent<HTMLCanvasElement>, w: Hover) => {
+    const { sx, sy } = w;
+    const sel = areas.find((a) => a.id === selected);
+    const start = (what: AreaDrag["what"], area: Area, k = 0) => {
+      drag.current = { kind: "area", id: e.pointerId, what, area, k, x: w.x, y: w.y, sx, sy };
+    };
+    if (tool === "outline") {
+      const near = (p: Pt | undefined) => {
+        const [x, y] = p ? toScreen(p[0], p[1]) : [-1e9, -1e9];
+        return Math.hypot(x - sx, y - sy) < SNAP_PX;
+      };
+      const last = draft[draft.length - 1];
+      if (near(draft[0]) || near(last)) {
+        // Back at the first corner, or a double click: done.
+        if (draft.length >= 3) {
+          addArea(draft);
+        }
+      } else {
+        setDraft([...draft, cornerAt(w, last, e.shiftKey)]);
+      }
+    } else if (tool === "box") {
+      const p = cornerAt(w, undefined, false);
+      const area: Area = { id: -1, kind: areaKind, name: "", points: boxPoints(p, p), spot: null };
+      start("box", area);
+      const d = drag.current as AreaDrag;
+      [d.x, d.y] = p;
+    } else if (tool === "spot") {
+      if (sel?.kind !== "room" || !contains(sel.points, w.x, w.y)) {
+        toast("The spot has to be inside the room's outline.", true);
+        return;
+      }
+      const area: Area = { ...sel, spot: [round3(w.x), round3(w.y), sel.spot?.[2] ?? 0] };
+      start("place", area);
+      (drag.current as AreaDrag).live = area;
+      setLiveArea(area);
+    } else if (tool === "select") {
+      const h = sel ? handleAt(sel, sx, sy, toScreen) : undefined;
+      if (sel && h) {
+        if (h.on === "corner") {
+          setCorner(h.k);
+          start("corner", sel, h.k);
+        } else if (h.on === "edge") {
+          setCorner(undefined);
+          start("corner", insertCorner(sel, h.k, [round3(w.x), round3(w.y)]), h.k + 1);
+        } else {
+          start(h.on, sel);
+        }
+        return;
+      }
+      const a = showAreas ? areaAt(areas, w.x, w.y) : undefined;
+      setSelected(a?.id);
+      setCorner(undefined);
+      if (a) {
+        start("move", a);
+      } else if (xf) {
+        drag.current = { kind: "pan", id: e.pointerId, sx, sy, tx: xf.tx, ty: xf.ty };
+      }
+    }
+  };
+
+  const areaPointerMove = (d: AreaDrag, w: Hover, shift: boolean) => {
+    if (d.live == undefined && Math.hypot(w.sx - d.sx, w.sy - d.sy) < CLICK_PX) {
+      return;
+    }
+    const a = d.area;
+    const spot = a.spot ?? [w.x, w.y, 0];
+    const p: Pt = [round3(w.x), round3(w.y)];
+    let next: Area = a;
+    if (d.what === "corner") {
+      const n = a.points.length;
+      next = withCorner(a, d.k, cornerAt(w, a.points[(d.k + n - 1) % n], shift, a.id));
+    } else if (d.what === "move") {
+      next = moved(a, w.x - d.x, w.y - d.y);
+    } else if (d.what === "spot") {
+      next = { ...a, spot: [p[0], p[1], spot[2]] };
+    } else if (d.what === "heading" || d.what === "place") {
+      const far = Math.hypot(w.sx - d.sx, w.sy - d.sy) >= CLICK_PX * 2;
+      const yaw = Math.atan2(w.y - spot[1], w.x - spot[0]);
+      next = far ? { ...a, spot: [spot[0], spot[1], round3(yaw)] } : a;
+    } else {
+      next = { ...a, points: boxPoints([d.x, d.y], cornerAt(w, undefined, false)) };
+    }
+    d.live = next;
+    setLiveArea(next);
   };
 
   const onPointerMove = (e: PointerEvent<HTMLCanvasElement>) => {
@@ -800,12 +1280,13 @@ export function MapEditor({
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
     const w = toWorld(sx, sy);
-    setHover(w);
+    setHover(w ? { ...w, shift: e.shiftKey } : w);
     const d = drag.current;
     if (d?.id !== e.pointerId || !w) {
       return;
     }
     if (d.kind === "pan") {
+      ownView.current = true;
       setXf((x) => (x ? { ...x, tx: d.tx + sx - d.sx, ty: d.ty + sy - d.sy } : x));
     } else if (d.kind === "brush") {
       const last = d.points[d.points.length - 1]!;
@@ -814,8 +1295,10 @@ export function MapEditor({
         d.points = [...d.points, [round3(w.x), round3(w.y)]];
         setLive({ cls, stroke: d.points, r: radius });
       }
-    } else {
+    } else if (d.kind === "rect") {
       setLive(rectFor(d.i0, d.j0, w.i, w.j));
+    } else {
+      areaPointerMove(d, w, e.shiftKey);
     }
   };
 
@@ -825,6 +1308,28 @@ export function MapEditor({
       return;
     }
     drag.current = undefined;
+    if (d.kind === "area") {
+      setLiveArea(undefined);
+      if (cancel || !d.live) {
+        return;
+      }
+      if (d.what === "box") {
+        addArea(d.live.points);
+        return;
+      }
+      const [x, y] = d.live.spot ?? [0, 0];
+      if (d.what === "spot" && !contains(d.live.points, x, y)) {
+        toast("The spot has to be inside the room's outline.", true);
+        return;
+      }
+      replaceArea(d.live);
+      if (d.what === "corner") {
+        setCorner(d.k);
+      } else if (d.what === "place") {
+        chooseTool("select");
+      }
+      return;
+    }
     if (!cancel && live && d.kind !== "pan") {
       commit(live);
     }
@@ -861,11 +1366,25 @@ export function MapEditor({
     } else if (mod) {
       handled = false;
     } else if (k === "b") {
-      setTool("brush");
+      chooseTool("brush");
     } else if (k === "r") {
-      setTool("rect");
+      chooseTool("rect");
     } else if (k === "h" || k === "p") {
-      setTool("pan");
+      chooseTool("pan");
+    } else if (hasAreas && k === "s") {
+      chooseTool("select");
+    } else if (hasAreas && k === "o") {
+      chooseTool("outline");
+    } else if (hasAreas && k === "x") {
+      chooseTool("box");
+    } else if (hasAreas && k === "n") {
+      setAreaKind((a) => (a === "room" ? "zone" : "room"));
+    } else if (k === "enter" && draft.length >= 3) {
+      addArea(draft);
+    } else if (k === "backspace" && draft.length > 0) {
+      setDraft(draft.slice(0, -1));
+    } else if ((k === "delete" || k === "backspace") && tool === "select") {
+      deletePicked();
     } else if (k === "1" || k === "2" || k === "3" || k === "4") {
       setCls(CLASSES[Number(k) - 1]!);
     } else if (k === "[") {
@@ -877,10 +1396,20 @@ export function MapEditor({
     } else if (k === "f") {
       fit();
     } else if (k === "k") {
-      setShowKeepout((s) => !s);
+      setShowAreas((s) => !s);
     } else if (k === "escape") {
-      drag.current = undefined;
-      setLive(undefined);
+      if (drag.current || draft.length > 0) {
+        drag.current = undefined;
+        setLive(undefined);
+        setLiveArea(undefined);
+        setDraft([]);
+      } else if (tool === "spot") {
+        chooseTool("select");
+      } else if (corner != undefined) {
+        setCorner(undefined);
+      } else {
+        setSelected(undefined);
+      }
     } else {
       handled = false;
     }
@@ -904,6 +1433,7 @@ export function MapEditor({
     hover && raw && hover.i >= 0 && hover.i < raw.width && hover.j >= 0 && hover.j < raw.height
       ? hover.j * raw.width + hover.i
       : undefined;
+  const zoneCount = areas.filter((a) => a.kind === "zone").length;
   const fmt = (v: number | undefined) => (v == undefined ? "" : v < 0 ? "unknown" : String(v));
 
   const banners: { text: string; bad: boolean }[] = [];
@@ -934,6 +1464,30 @@ export function MapEditor({
     banners.push({
       bad: true,
       text: "The edits changed on the robot since you loaded them. Revert to see them (your changes are lost), or keep editing: saving will be refused.",
+    });
+  }
+  if (state && !hasAreas) {
+    banners.push({
+      bad: false,
+      text: "The map filter on the robot is older than this panel: rooms and no-go zones need the alfie_nav of the same change.",
+    });
+  }
+  if (state?.areas?.error != undefined) {
+    banners.push({ bad: true, text: `Rooms file: ${state.areas.error}` });
+  }
+  for (const w of state?.areas?.warnings ?? []) {
+    banners.push({ bad: true, text: w });
+  }
+  if (areasChanged) {
+    banners.push({
+      bad: true,
+      text: "The rooms or no-go zones changed on the robot since you loaded them. Revert to see them (your changes are lost); saving yours will be refused.",
+    });
+  }
+  if (unguarded.length > 0 && now - zonesAt.current.at > MASK_GRACE_MS) {
+    banners.push({
+      bad: true,
+      text: `Not in force: Nav2's keepout mask doesn't have the no-go zone(s) ${unguarded.join(", ")}. Is nav running?`,
     });
   }
   if (mismatch > 0) {
@@ -972,7 +1526,7 @@ export function MapEditor({
                     : "Rectangle (R)"
               }
               onClick={() => {
-                setTool(t);
+                chooseTool(t);
               }}
             >
               {t === "pan" ? "Pan" : t === "brush" ? "Brush" : "Rect"}
@@ -991,6 +1545,49 @@ export function MapEditor({
             >
               <span className="me-swatch" />
               {CLASS_INFO[c].label}
+            </button>
+          ))}
+        </div>
+        <div className="me-group" title="Rooms and no-go zones">
+          {(
+            [
+              ["select", "Select", "Select, move and reshape rooms and no-go zones (S)"],
+              [
+                "outline",
+                "Outline",
+                "Click the corners; click the first one again, double-click or press Enter to finish (O). Shift keeps the line straight.",
+              ],
+              ["box", "Box", "Drag a box (X)"],
+            ] as [Tool, string, string][]
+          ).map(([t, text, title]) => (
+            <button
+              key={t}
+              className={`me-btn${tool === t ? " on" : ""}`}
+              title={title}
+              disabled={!hasAreas}
+              onClick={() => {
+                chooseTool(t);
+              }}
+            >
+              {text}
+            </button>
+          ))}
+        </div>
+        <div className="me-group" title="What Outline and Box draw (N)">
+          {(["room", "zone"] as AreaKind[]).map((a) => (
+            <button
+              key={a}
+              className={`me-btn me-kind-${a}${areaKind === a ? " on" : ""}`}
+              disabled={!hasAreas}
+              onClick={() => {
+                setAreaKind(a);
+                if (tool !== "outline" && tool !== "box") {
+                  chooseTool("outline");
+                }
+              }}
+            >
+              <span className="me-swatch" />
+              {a === "room" ? "Room" : "No-go"}
             </button>
           ))}
         </div>
@@ -1067,33 +1664,43 @@ export function MapEditor({
           <button
             className="me-btn"
             disabled={!state}
-            title="Back to the edits saved on the robot"
+            title="Back to what is saved on the robot"
             onClick={revert}
           >
             Revert
           </button>
           <button
             className="me-btn primary"
-            disabled={!dirty || saving != undefined || !send || !state}
-            title="Save to the robot (Ctrl+S); the planning map is republished at once"
+            disabled={!dirty || busy > 0 || !send || !state}
+            title="Save to the robot (Ctrl+S): the map edits, the rooms and the no-go zones, in force at once"
             onClick={save}
           >
-            {saving != undefined ? "Saving…" : "Save"}
+            {busy > 0 && dirty ? "Saving…" : "Save"}
           </button>
         </div>
         <div className="me-group">
           <button className="me-btn" title="Fit the map (F)" onClick={fit}>
             Fit
           </button>
-          <label className="me-check" title="No-go zones from the keepout mask, read-only (K)">
+          <label className="me-check" title="Show the rooms and no-go zones (K)">
             <input
               type="checkbox"
-              checked={showKeepout}
+              checked={showAreas}
               onChange={(e) => {
-                setShowKeepout(e.target.checked);
+                setShowAreas(e.target.checked);
               }}
             />
-            Keepout
+            Rooms
+          </label>
+          <label className="me-check" title="The list of rooms and no-go zones">
+            <input
+              type="checkbox"
+              checked={showList}
+              onChange={(e) => {
+                setShowList(e.target.checked);
+              }}
+            />
+            List
           </label>
           <label className="me-check" title="Tint edited cells in the Cleaned view">
             <input
@@ -1118,37 +1725,127 @@ export function MapEditor({
         </div>
       )}
 
-      <div className="me-canvas-wrap" ref={wrapRef}>
-        <canvas
-          ref={canvasRef}
-          className={`me-canvas tool-${tool}`}
-          onPointerDown={onPointerDown}
-          onPointerMove={onPointerMove}
-          onPointerUp={(e) => {
-            endDrag(e, false);
-          }}
-          onPointerCancel={(e) => {
-            endDrag(e, true);
-          }}
-          onPointerLeave={() => {
-            setHover(undefined);
-          }}
-          onContextMenu={(e) => {
-            e.preventDefault();
-          }}
-        />
-        <Legend view={view} />
+      <div className="me-main">
+        <div className="me-canvas-wrap" ref={wrapRef}>
+          <canvas
+            ref={canvasRef}
+            className={`me-canvas tool-${tool}`}
+            onMouseDown={(e) => {
+              // The press focuses the panel itself (onPointerDown); left to the
+              // browser it would take the focus back from a new room's name.
+              e.preventDefault();
+            }}
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={(e) => {
+              endDrag(e, false);
+            }}
+            onPointerCancel={(e) => {
+              endDrag(e, true);
+            }}
+            onPointerLeave={() => {
+              setHover(undefined);
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+            }}
+          />
+          <Legend view={view} />
+          {draft.length > 0 && (
+            <div className="me-hint">
+              {draft.length < 3
+                ? "Click the next corner. Shift: straight. Backspace: back. Esc: cancel."
+                : "Click the first corner, double-click or press Enter to finish."}
+            </div>
+          )}
+          {tool === "spot" && (
+            <div className="me-hint">
+              Press where he should stand and drag the way he should face. Esc: cancel.
+            </div>
+          )}
+        </div>
+        {showList && (hasAreas || !state) && (
+          <div className="me-side">
+            <div className="me-where">
+              <span className={lostBecause != undefined ? "me-dirty" : ""}>
+                {where == undefined || where.state === "off"
+                  ? "Alfie"
+                  : lostBecause != undefined
+                    ? `Alfie: ${lostBecause}`
+                    : where.room
+                      ? `Alfie is in the ${where.room}`
+                      : "Alfie knows where he is"}
+              </span>
+              <div className="me-area-btns">
+                <button
+                  className="me-btn danger"
+                  disabled={!send}
+                  title="Cancel where he is going"
+                  onClick={stop}
+                >
+                  Stop
+                </button>
+                <button
+                  className="me-btn"
+                  disabled={!send}
+                  title="Have him compare what he sees with the map; he may look all the way round"
+                  onClick={() => {
+                    request({ action: "localize" }, () => {
+                      toast("Checking where he is");
+                    });
+                  }}
+                >
+                  Check position
+                </button>
+              </div>
+            </div>
+            <AreaList
+              areas={shown}
+              selected={selected}
+              problems={wrong}
+              naming={naming}
+              noGo={noGo}
+              placingSpot={tool === "spot"}
+              onNamed={onNamed}
+              onSelect={(id) => {
+                chooseTool("select");
+                setSelected(id);
+              }}
+              onRename={(id, name) => {
+                const a = areas.find((b) => b.id === id);
+                if (a) {
+                  replaceArea({ ...a, name });
+                }
+              }}
+              onDelete={deleteArea}
+              onPlaceSpot={() => {
+                chooseTool(tool === "spot" ? "select" : "spot");
+              }}
+              onClearSpot={(id) => {
+                const a = areas.find((b) => b.id === id);
+                if (a) {
+                  replaceArea({ ...a, spot: null });
+                }
+              }}
+              onGo={go}
+            />
+          </div>
+        )}
       </div>
 
       <div className="me-status">
         <span>
           <b>{state?.map ?? "map"}</b>
-          {state ? ` rev ${state.rev}` : ""}
-          {state?.saved != undefined ? `, saved ${state.saved}` : state ? ", never saved" : ""}
+          {state
+            ? state.saved != undefined
+              ? `: map edits rev ${state.rev}, saved ${state.saved}`
+              : ": no map edits saved"
+            : ""}
           {dirty ? <span className="me-dirty"> unsaved changes</span> : ""}
         </span>
         <span className="me-muted">
-          {edits.length} edits, {editedCells} cells
+          {edits.length} edits, {editedCells} cells · {areas.length - zoneCount} rooms, {zoneCount}{" "}
+          no-go zones
           {raw ? ` · ${raw.width}x${raw.height} @ ${Math.round(raw.resolution * 100)} cm` : ""}
         </span>
         {hover && hoverRaw != undefined && raw && out && (

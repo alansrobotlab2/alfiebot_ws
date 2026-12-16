@@ -4,13 +4,20 @@ No-go zones on a map, and the Nav2 keepout mask drawn from them (no ROS here).
 Zones are polygons in the map frame, kept next to the map in
 ``~/alfie_maps/<map>.keepout.json``:
 
-    {"zones": {"stairs": [[x, y], [x, y], ...], "office door": [...]}}
+    {"zones": {"stairs": [[x, y], [x, y], ...], "office door": [...]},
+     "basis": {...}}
 
 The guard node (guard_node.py) turns them into an OccupancyGrid mask for Nav2's
 KeepoutFilter, so neither the planner nor the controller enters them. They are
-added by drawing in Foxglove (Publish point, then the keepout/save service) or
-by the agent ("don't go past here" / "you can go there again").
+drawn in the Foxglove Map Editor panel, with Publish point and the
+keepout/save service, or by the agent ("don't go past here" / "you can go
+there again").
+
+``basis`` is the grid the Map Editor saved them on (mapedit.basis). A rebuilt
+map gets a warning there; the zones stay in force, right or wrong, until
+someone looks at them.
 """
+import hashlib
 import json
 import math
 import os
@@ -55,6 +62,7 @@ class ZoneStore:
         self.path = os.path.expanduser(path)
         self._lock = threading.Lock()
         self._zones = {}
+        self._basis = None
         self._stamp = None
         self.reload()
 
@@ -68,13 +76,15 @@ class ZoneStore:
             if stamp == self._stamp:
                 return False
             self._stamp = stamp
-            zones = {}
+            zones, basis = {}, None
             if stamp is not None:
                 try:
                     with open(self.path) as f:
-                        zones = dict(json.load(f).get('zones') or {})
+                        doc = json.load(f)
+                    zones, basis = dict(doc.get('zones') or {}), doc.get('basis')
                 except (OSError, ValueError, AttributeError):
-                    zones = self._zones
+                    zones, basis = self._zones, self._basis
+            self._basis = basis if isinstance(basis, dict) else None
             self._zones = {k: [tuple(map(float, p)) for p in v]
                            for k, v in zones.items() if len(v) >= 3}
             return True
@@ -84,12 +94,34 @@ class ZoneStore:
         with self._lock:
             return dict(self._zones)
 
+    def basis(self):
+        with self._lock:
+            return self._basis
+
+    def rev(self):
+        """Changes with the zones, whoever changed them (the file has no counter)."""
+        return hashlib.sha1(json.dumps(self.zones(), sort_keys=True).encode()).hexdigest()[:12]
+
+    def replace(self, zones, basis=None, base_rev=None):
+        """All zones at once, from the Map Editor: {name: points}. ValueError if
+        they changed since ``base_rev``."""
+        if base_rev is not None and base_rev != self.rev():
+            raise ValueError('the no-go zones changed on the robot since you loaded them; '
+                             'revert to see them')
+        with self._lock:
+            self._zones = {normalize(k): [(round(float(x), 3), round(float(y), 3))
+                                          for x, y in v] for k, v in zones.items()}
+            self._basis = basis
+            self._save()
+
     def _save(self):
         os.makedirs(os.path.dirname(self.path) or '.', exist_ok=True)
         tmp = f'{self.path}.tmp{os.getpid()}'
         with open(tmp, 'w') as f:
-            json.dump({'zones': {k: [list(p) for p in v] for k, v in self._zones.items()}},
-                      f, indent=1, sort_keys=True)
+            doc = {'zones': {k: [list(p) for p in v] for k, v in self._zones.items()}}
+            if self._basis:
+                doc['basis'] = self._basis
+            json.dump(doc, f, sort_keys=True)
         os.replace(tmp, self.path)
         self._stamp = _stamp_of(self.path)
 

@@ -149,6 +149,32 @@ unable to follow, and over 8 goals the recoveries ran 12 backups and 15 spins.
 
 To cancel, cancel the action, or drive with VR or the joystick (the mux takes over immediately).
 
+### Rooms and no-go zones
+
+Both are outlines on the map, drawn in the Foxglove **Map Editor** panel
+(alfie_foxglove_extension README): corner by corner or as a box, named, saved
+with the Save button.
+
+- **Rooms** (`rooms.py`) are kept in `~/alfie_maps/<map>.rooms.json`. Nobody
+  has to teach them: going to a room means going to a spot inside its outline
+  where he can stand, picked when he is sent (`pick_spots`): on the planning
+  map, 0.35 m clear of walls and furniture (0.22 m if the room has nothing
+  better), outside the no-go zones, on floor connected to where he is, near the
+  middle. The next spots, up to four at least 1.2 m apart, are tried when the first
+  is blocked. A spot set in the panel comes first.
+- The agent has rooms and taught places as one list (`MappedPlaces`): "go to
+  the kitchen", patrols, "is Gracie in the kitchen", where things and people
+  were last seen, and "which room are we in?" all go by the outlines. A point
+  up to 0.5 m outside one (in a doorway) still counts as in it. Call a room
+  what you say when you talk to him. A room wins over a taught place of the
+  same name.
+- **No-go zones** are the keepout polygons (see "Safety"), so one drawn in the
+  panel and one made by voice are the same thing.
+- **After a map rebuild** the outlines may be off. Each file keeps a summary of
+  the grid it was drawn on; if the new one doesn't match, the rooms are not
+  used and the zones stay in force where they were. The panel says so. Check
+  them and save again.
+
 ### Named places and errands
 
 Places are names on the map ("kitchen", "the couch"), kept next to the map in
@@ -165,7 +191,37 @@ spots per kind with height and nearest place, written by alfie_senses'
 objects_node and read by the agent's `where_is` and `find_object`. Spoken
 names map onto the stored ones ("car keys" -> keys, "the tv remote" -> remote).
 
+### Does he know where he is? (localizer)
+
+`localizer` (in `nav_helpers`, localization mode only) checks his position with
+alfie_room's help. RTAB-Map is exact, but looks for him near where it thinks he
+is. The room camera tells roughly where a picture was taken, anywhere on the
+map, from the views the map was built from (alfie_room README, "Where on the
+map"). So the camera says where to look and RTAB-Map settles it.
+
+- **When**: at every start, after he has been carried (the gyro feels him turn
+  or tilt over 0.1 rad/s for a second with the wheels still, then 2 s of rest),
+  and when asked: `ros2 service call /alfie/nav/localize std_srvs/srv/Trigger`,
+  or **Check position** in the Map Editor.
+- **One look** first. If it fits the pose he has, that is all; nothing moves.
+- **Otherwise he looks all the way round** (head only, never the base). If the
+  views put him where he thought, fine. If elsewhere, RTAB-Map is started
+  there and he keeps looking until it has matched something nearby.
+- The answer is on `/alfie/nav/localization` (latched JSON: `starting`,
+  `moved`, `checking`, `looking`, `ok`, `lost`). Until it is `ok` the agent
+  starts no errand that needs the map, and the Map Editor's Go is refused.
+  Picked up on the way somewhere, his goal is cancelled.
+- It waits while a GR00T task or a Nav2 goal runs or the e-stop is on.
+
+Measured 2026-12-15 by locating views of the map of 2026-12-07 on the one of
+2026-12-11: a look-round of 8 views was within 1 m and 25° 76 % of the time and
+within 2 m 98 %. A single look accepts the right pose 70 % of the time, a wrong
+place 2 % and a wrong heading 6 %. Not measured: being carried for real (the
+threshold comes from recordings of him standing and working with his arms).
+
 ### After carrying him
+
+The localizer handles this; what follows is what RTAB-Map does by itself.
 
 Carried, the wheels do not turn: odometry says he never moved, so the map keeps
 him where he was picked up until RTAB-Map recognizes the new place.
@@ -195,7 +251,7 @@ him where he was picked up until RTAB-Map recognizes the new place.
   made while nav was down (the idle body turn facing a talker, a push) is added
   from odometry, which the file also keeps (same boot, under 1.5 m; the log
   says `he moved ... while nav was down`). Carried while nav was down, the
-  wheels see nothing, so he still needs a look-around.
+  wheels see nothing: the localizer's check at the start finds that out.
 
 ## Visualizing (Foxglove)
 
@@ -221,7 +277,8 @@ Set the 3D panel's display frame to `map`.
 - **No-go zones**: polygons in `~/alfie_maps/<map>.keepout.json`
   (`keepout.py`), published as the mask for Nav2's KeepoutFilter on both
   costmaps (`keepout_mask`, `costmap_filter_info`, latched; re-read at 1 Hz).
-  Draw one in Foxglove with "Publish point" (corners in order), then
+  Draw them in the Map Editor panel (see "Rooms and no-go zones"), or in
+  Foxglove's 3D panel with "Publish point" (corners in order), then
   `ros2 service call /alfie/nav/keepout/save std_srvs/srv/Trigger`
   (`keepout/undo` drops the corners). The agent adds them too: "don't go past
   here" (`keep_out`) / "you can go there again" (`allow_again`).

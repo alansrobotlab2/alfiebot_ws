@@ -1,7 +1,8 @@
 """
-room — "which room am I in?" via the alfie_room room service.
+room — "which room am I in?" from the map, or via the alfie_room room service.
 
-Alfie has no map, so room-awareness is appearance-based: the alfie_room
+Where there are no rooms drawn on a map, or Alfie isn't sure where he is on it,
+room-awareness is appearance-based: the alfie_room
 ``room_node`` embeds camera views and matches them against rooms it has been
 *taught*. This module is the agent-facing half — tools the LLM can call,
 talking to that node over its local HTTP endpoint (the same shape as
@@ -11,8 +12,9 @@ talking to that node over its local HTTP endpoint (the same shape as
     0 to -180, then back through 0 to +180, a view every 45 deg) and remember
     those views as ``name``. Learning again from another spot adds views;
     ``replace`` starts the room over.
-  * ``identify_room(look_around?)`` -> which known room this is. One look
-    straight ahead first; if that isn't a confident match (or ``look_around``
+  * ``identify_room(look_around?)`` -> which known room this is. With navigation
+    running and the rooms drawn on the map (Foxglove Map Editor), that is the
+    outline he stands in. Otherwise one look straight ahead; if that isn't a confident match (or ``look_around``
     is set) the head does the same sweep and all the views are matched
     together, which doesn't depend on which way the robot happens to face.
   * ``forget_room(name)`` / ``list_rooms`` -> manage what has been learned.
@@ -136,6 +138,12 @@ def _verdict(data, looked_around):
     return out
 
 
+def _room_on_map():
+    """The room outline Alfie stands in, when he knows where he is; else None."""
+    here = getattr(_body, "room_here", None)
+    return here() if here is not None else None
+
+
 def _remember(room, src):
     """Mark the robot's current spot on the map as ``room`` (when navigation
     runs), so errands can go there. True if remembered."""
@@ -146,6 +154,10 @@ def _remember(room, src):
 def _identify_room(params):
     look_around = bool(params.get("look_around"))
     if not look_around:
+        here = _room_on_map()
+        if here:
+            return {"room": here, "looked_around": False, "from": "map",
+                    "say": f"We're in the {here}."}
         data, err = _post("/classify", {"fresh": True})
         if err:
             return err

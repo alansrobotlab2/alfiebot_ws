@@ -1,0 +1,235 @@
+"""Rooms on the map: the outlines, where to stand in one, and the place lookup."""
+import json
+import math
+
+import numpy as np
+import pytest
+
+from alfie_nav import mapedit as me
+from alfie_nav import rooms as rm
+from alfie_nav.keepout import ZoneStore
+
+RES = 0.05
+
+
+def square(x0, y0, x1, y1):
+    return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+
+
+def house():
+    """Two 4 x 4 m rooms side by side (x 0..4 and 4..8), a wall between them
+    with a 1 m door at y 1.5..2.5; a third room at x 8..12 with no door."""
+    data = np.zeros((int(4 / RES), int(12 / RES)), np.int8)
+    data[0, :] = data[-1, :] = data[:, 0] = data[:, -1] = 100
+    col = int(4 / RES)
+    data[:, col:col + 2] = 100
+    data[int(1.5 / RES):int(2.5 / RES), col:col + 2] = 0
+    data[:, 2 * col:2 * col + 2] = 100
+    return data
+
+
+ROOMS = [{'name': 'Kitchen', 'points': square(0, 0, 4, 4), 'spot': None},
+         {'name': 'the office', 'points': square(4.1, 0, 8, 4), 'spot': None},
+         {'name': 'garage', 'points': square(8.1, 0, 12, 4), 'spot': None}]
+
+
+def clearance(data, x, y):
+    jj, ii = np.nonzero(data >= 100)
+    return np.hypot((ii + .5) * RES - x, (jj + .5) * RES - y).min()
+
+
+# --- outlines ---------------------------------------------------------------------------
+
+def test_names_are_the_ones_people_say():
+    got = rm.validate_areas(ROOMS, 'room')
+    assert sorted(got) == ['garage', 'kitchen', 'office']
+
+
+@pytest.mark.parametrize('area, why', [
+    ({'name': '', 'points': square(0, 0, 1, 1)}, 'no name'),
+    ({'name': 'the', 'points': square(0, 0, 1, 1)}, 'no name'),
+    ({'name': 'all', 'points': square(0, 0, 1, 1)}, "can't be a name"),
+    ({'name': 'a b', 'points': [[0, 0], [1, 1]]}, 'corners'),
+    ({'name': 'a b', 'points': square(0, 0, .1, .1)}, 'too small'),
+    ({'name': 'a b', 'points': [[0, 0], [2, 2], [2, 0], [0, 3]]}, 'crosses itself'),
+    ({'name': 'a b', 'points': [[0, 0], [float('nan'), 2], [2, 0]]}, 'not a number'),
+    ({'name': 'a b', 'points': square(0, 0, 1, 1), 'spot': [5, 5, 0]}, 'outside'),
+])
+def test_bad_outlines_are_refused_with_a_reason(area, why):
+    with pytest.raises(ValueError, match=why):
+        rm.validate_areas([area], 'room')
+
+
+def test_two_rooms_of_one_name_are_refused():
+    with pytest.raises(ValueError, match='two rooms'):
+        rm.validate_areas([ROOMS[0], {**ROOMS[1], 'name': 'The Kitchen'}], 'room')
+
+
+def test_an_l_shape_does_not_cross_itself():
+    ell = [[0, 0], [4, 0], [4, 1], [1, 1], [1, 4], [0, 4]]
+    assert not rm.crosses_itself(ell)
+    assert rm.contains(ell, 0.5, 3) and not rm.contains(ell, 3, 3)
+    assert rm.contains(ell, *rm._middle(ell))        # its centroid is outside
+
+
+def test_room_at_prefers_the_inner_one_and_takes_the_doorway():
+    rooms = rm.validate_areas(ROOMS + [{'name': 'pantry', 'points': square(0, 0, 1, 1)}], 'room')
+    assert rm.room_at(rooms, .5, .5) == 'pantry'
+    assert rm.room_at(rooms, 2, 2) == 'kitchen'
+    assert rm.room_at(rooms, 4.07, 2) == 'office'    # in the doorway: the nearer one
+    assert rm.room_at(rooms, 2, 4.3) == 'kitchen'    # against the wall, from outside
+    assert rm.room_at(rooms, 2, 6) is None
+
+
+# --- the file ---------------------------------------------------------------------------
+
+def test_store_round_trip_and_stale_save(tmp_path):
+    path = tmp_path / 'home.rooms.json'
+    store = rm.RoomStore(path)
+    assert store.rooms() == {} and store.save(ROOMS, base_rev=0) == 1
+    other = rm.RoomStore(path)
+    assert other.rooms()['office']['points'][0] == [4.1, 0.0]
+    assert other.save(ROOMS[:1], base_rev=1) == 2
+    with pytest.raises(ValueError, match='changed on the robot'):
+        store.save(ROOMS, base_rev=1)
+    assert sorted(store.rooms()) == ['kitchen']
+
+
+def test_a_broken_file_keeps_the_rooms_we_had(tmp_path):
+    path = tmp_path / 'home.rooms.json'
+    store = rm.RoomStore(path)
+    store.save(ROOMS)
+    path.write_text('{"rooms": {"kitchen": ')
+    assert len(store.rooms()) == 3 and 'home.rooms.json' in store.error
+
+
+def test_zones_save_is_refused_when_the_agent_added_one_meanwhile(tmp_path):
+    zones = ZoneStore(tmp_path / 'z.json')
+    rev = zones.rev()
+    ZoneStore(tmp_path / 'z.json').add('stairs', square(0, 0, 1, 1))     # "don't go past here"
+    with pytest.raises(ValueError, match='changed on the robot'):
+        zones.replace({'porch': square(2, 2, 3, 3)}, base_rev=rev)
+    assert list(zones.zones()) == ['stairs']
+    zones.replace({'porch': square(2, 2, 3, 3)}, basis={'blocks': [1, 2]}, base_rev=zones.rev())
+    assert list(zones.zones()) == ['porch']
+    zones.add('hall', square(5, 5, 6, 6))                  # keeps what the editor recorded
+    assert json.loads((tmp_path / 'z.json').read_text())['basis'] == {'blocks': [1, 2]}
+
+
+# --- where to stand -----------------------------------------------------------------------
+
+def test_spots_are_in_the_room_clear_of_walls_and_the_first_is_central():
+    data = house()
+    got = rm.pick_spots(data, (0, 0), RES, square(4.1, 0, 8, 4), robot=(1, 1, 0))
+    assert len(got) == rm.MAX_SPOTS
+    assert math.hypot(got[0][0] - 6.05, got[0][1] - 2) < 0.6
+    for x, y, _ in got:
+        assert 4.1 < x < 8 and 0 < y < 4 and clearance(data, x, y) >= rm.STAND_CLEAR_M - RES
+    for i, a in enumerate(got):
+        assert all(math.hypot(a[0] - b[0], a[1] - b[1]) >= rm.SPOT_APART_M for b in got[:i])
+    # he arrives facing the way he came, not turning on the spot
+    assert got[0][2] == pytest.approx(math.atan2(got[0][1] - 1, got[0][0] - 1))
+
+
+def test_furniture_in_the_middle_is_walked_round():
+    data = house()
+    data[int(1.2 / RES):int(2.8 / RES), int(5.2 / RES):int(6.8 / RES)] = 70     # a soft table
+    x, y, _ = rm.pick_spots(data, (0, 0), RES, square(4.1, 0, 8, 4), robot=(1, 1, 0))[0]
+    assert not (5.2 - .2 < x < 6.8 + .2 and 1.2 - .2 < y < 2.8 + .2)
+
+
+def test_no_spot_in_a_zone_or_past_one():
+    data = house()
+    zone = {'z': square(4.1, 0, 6.1, 4)}              # right behind the door
+    room = square(4.1, 0, 8, 4)
+    assert rm.pick_spots(data, (0, 0), RES, room, zone, robot=(7, 2, 0))[0][0] > 6.1
+    assert rm.pick_spots(data, (0, 0), RES, room, zone, robot=(1, 1, 0)) == []
+
+
+def test_a_room_without_a_way_in_has_no_spots():
+    data = house()
+    garage = square(8.1, 0, 12, 4)
+    assert rm.pick_spots(data, (0, 0), RES, garage, robot=(1, 1, 0)) == []
+    assert rm.pick_spots(data, (0, 0), RES, garage)         # not known where he is: any will do
+
+
+def test_unseen_floor_under_the_robot_does_not_cut_him_off():
+    data = house()
+    data[int(.8 / RES):int(1.2 / RES), int(.8 / RES):int(1.2 / RES)] = -1
+    assert rm.pick_spots(data, (0, 0), RES, square(4.1, 0, 8, 4), robot=(1, 1, 0))
+
+
+def test_the_chosen_spot_comes_first_unless_a_zone_covers_it():
+    data, room = house(), square(4.1, 0, 8, 4)
+    spot = [7.5, .5, 1.57]
+    assert rm.pick_spots(data, (0, 0), RES, room, robot=(1, 1, 0), spot=spot)[0] == tuple(spot)
+    got = rm.pick_spots(data, (0, 0), RES, room, {'z': square(7, 0, 8, 1)}, (1, 1, 0), spot)
+    assert got and all(not (x > 7 and y < 1) for x, y, _ in got)
+
+
+# --- rooms as places --------------------------------------------------------------------
+
+def mapped(tmp_path, grid=True, robot=(1, 1, 0)):
+    store = rm.RoomStore(tmp_path / 'r.json')
+    data = house()
+    store.save(ROOMS, basis=me.basis(data, (0, 0), RES))
+    said = []
+    got = (data, (0, 0), RES) if grid else None
+    places = rm.MappedPlaces(tmp_path / 'p.json', store, ZoneStore(tmp_path / 'z.json'),
+                             grid=lambda: got, robot=lambda: robot, log=said.append)
+    return places, store, said
+
+
+def test_rooms_are_places(tmp_path):
+    places, _, _ = mapped(tmp_path)
+    places.add('the couch', 1.0, 3.0, 0.0)
+    places.add('office', 1.5, 1.0, 0.0)       # taught standing in the wrong room
+    assert places.names() == ['couch', 'garage', 'kitchen', 'office']
+    assert places.resolve('my Kitchin') == 'kitchen'
+    assert 4.1 < places.poses('the office')[0][0] < 8
+    assert places.poses('couch') == [(1.0, 3.0, 0.0)]
+    assert places.nearest(7.9, 3.9) == ('office', 0.0)
+    assert places.nearest(1.0, 2.9) == ('kitchen', 0.0)      # the room, not the couch in it
+    assert places.in_room('office', 5, 1) and not places.in_room('office', 3, 1)
+    assert places.in_room('couch', 1, 3) is None
+
+
+def test_outside_every_room_is_not_the_nearest_room(tmp_path):
+    places, _, _ = mapped(tmp_path)
+    places.add('kitchen', 2.0, 3.5, 0.0)
+    assert places.nearest(2.0, 6.0)[0] is None       # 2.5 m off: was "kitchen" through the wall
+    places.add('porch', 2.0, 6.5, 0.0)
+    assert places.nearest(2.0, 6.0)[0] == 'porch'
+
+
+def test_last_seen_is_named_by_the_rooms_of_today(tmp_path):
+    places, store, _ = mapped(tmp_path)
+    places.saw('Dani', 5.0, 1.0, force=True)
+    assert places.last_seen('dani')['place'] == 'office'
+    store.save([{**ROOMS[1], 'name': 'studio'}], basis=store.doc()['basis'])
+    assert places.last_seen('dani')['place'] == 'studio'
+
+
+def test_no_way_in_still_gives_nav2_something_to_fail_on(tmp_path):
+    places, _, _ = mapped(tmp_path)
+    (x, y, _), = places.poses('garage')
+    assert rm.contains(square(8.1, 0, 12, 4), x, y)
+
+
+def test_without_a_grid_rooms_still_have_names_and_a_middle(tmp_path):
+    places, _, _ = mapped(tmp_path, grid=False)
+    assert places.nearest(5, 1) == ('office', 0.0)
+    assert rm.contains(square(4.1, 0, 8, 4), *places.poses('office')[0][:2])
+
+
+def test_rooms_of_another_map_are_not_used(tmp_path):
+    store = rm.RoomStore(tmp_path / 'r.json')
+    store.save(ROOMS, basis=me.basis(house(), (0, 0), RES))
+    other = np.zeros((100, 300), np.int8)
+    other[50, :] = 100
+    said = []
+    places = rm.MappedPlaces(tmp_path / 'p.json', store, grid=lambda: (other, (3, 3), RES),
+                             log=said.append)
+    places.add('kitchen', 1.0, 1.0, 0.5)
+    assert places.names() == ['kitchen'] and places.poses('kitchen') == [(1.0, 1.0, 0.5)]
+    assert places.names() and len(said) == 1 and 'rebuilt' in said[0]

@@ -174,9 +174,16 @@
   border-left-color: var(--bad);
 }
 
+.mapedit .me-main {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
 .mapedit .me-canvas-wrap {
   position: relative;
   flex: 1;
+  min-width: 0;
   min-height: 0;
   overflow: hidden;
   background: #30343b;
@@ -196,6 +203,129 @@
 
 .mapedit .me-canvas.tool-brush {
   cursor: none;
+}
+
+.mapedit .me-canvas.tool-select {
+  cursor: default;
+}
+
+.mapedit .me-hint {
+  position: absolute;
+  left: 50%;
+  top: 8px;
+  transform: translateX(-50%);
+  padding: 4px 10px;
+  border-radius: 4px;
+  background: rgb(0 0 0 / 70%);
+  color: #fff;
+  pointer-events: none;
+}
+
+/* The list of rooms and no-go zones. */
+.mapedit .me-side {
+  width: 232px;
+  flex: none;
+  overflow-y: auto;
+  padding: 8px;
+  background: var(--panel);
+  border-left: 1px solid var(--line);
+}
+
+.mapedit .me-where {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.mapedit .me-section h4 {
+  margin: 10px 0 4px;
+  font-size: 12.5px;
+}
+
+.mapedit .me-section p {
+  margin: 0 0 4px;
+}
+
+.mapedit .me-area {
+  border: 1px solid transparent;
+  border-radius: 4px;
+}
+
+.mapedit .me-area.on {
+  border-color: var(--line);
+  background: var(--bg);
+}
+
+.mapedit .me-area-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 4px 6px;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mapedit .me-area-row:hover {
+  background: var(--hover);
+}
+
+.mapedit .me-area-row i {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+
+.mapedit .me-area-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mapedit .me-area-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 2px 6px 7px;
+}
+
+.mapedit .me-area-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.mapedit .me-name {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 3px 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+}
+
+.mapedit .me-problem {
+  padding: 0 6px 4px 23px;
+  color: var(--bad);
+}
+
+.mapedit .me-kind-room .me-swatch {
+  background: rgb(47 111 224);
+}
+
+.mapedit .me-kind-zone .me-swatch {
+  background: rgb(232 48 48);
 }
 
 .mapedit .me-legend {

@@ -8,13 +8,25 @@ and publishes ``map_planning`` (latched): specks removed and the hand edits of
 costmap static layer reads that instead of the raw grid. The database is never
 touched; whenever RTAB-Map republishes its grid, the edits go on again.
 
+The panel also draws the rooms (rooms.py) and the no-go zones (keepout.py; the
+guard puts them in Nav2's mask), and sends Alfie to a room.
+
 The Foxglove Map Editor panel talks to it over the bridge, std_msgs/String JSON:
 
   map_editor/state    latched, on change: the edits, speck size, soft value,
-                      the grid's geometry, warnings
+                      the grid's geometry, warnings, and ``areas``: {"rooms":
+                      [{"name", "points", "spot"}], "zones": [{"name",
+                      "points"}], "rooms_rev", "zones_rev", "warnings"}
   map_editor/request  {"id", "action": "save", "edits": [...],
                        "speck_max_cells": n, "base_rev": rev}
-  map_editor/reply    {"id", "ok", "error"?, "rev"?}
+                      {"id", "action": "save_areas", "rooms": [...], "zones":
+                       [...], "rooms_rev", "zones_rev"} (the revs loaded)
+                      {"id", "action": "go", "room": name}: a Nav2 goal at the
+                       room's best spot, on ``goal_pose``
+                      {"id", "action": "stop"}: every Nav2 goal cancelled
+                      {"id", "action": "localize"}: the localizer checks where
+                       he is (its answer is on ``localization``)
+  map_editor/reply    {"id", "ok", "error"?, "rev"?, "goal"?: [x, y, yaw]}
   map_editor/pose     geometry_msgs/PoseStamped, map -> base_footprint at
                       ``pose_rate_hz``, only while someone subscribes
 
@@ -26,10 +38,12 @@ map_filter`` runs it on its own.
 """
 import array
 import json
+import math
 import time
 
 import numpy as np
 import rclpy
+from action_msgs.srv import CancelGoal
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import OccupancyGrid
 from rclpy.duration import Duration
@@ -40,7 +54,9 @@ from rclpy.time import Time
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 
+from alfie_nav import keepout as ko
 from alfie_nav import mapedit as me
+from alfie_nav import rooms as rm
 
 
 class MapFilter(Node):
@@ -56,6 +72,14 @@ class MapFilter(Node):
         pose_rate = float(p('pose_rate_hz', 2.0).value)
 
         self.store = me.EditStore(me.edits_path(self.map_name, map_dir), default_speck)
+        self.rooms = rm.RoomStore(rm.map_path(self.map_name, map_dir))
+        self.zones = ko.ZoneStore(ko.map_path(self.map_name, map_dir))
+        self.area_warnings = []
+        self.areas_said = None      # _areas_rev() as last published
+        self.planning = None        # (data int8 HxW, origin, res) last published
+        # nav_helpers sets this: () -> why he can't be sent anywhere, or None
+        self.why_not_go = lambda: None
+        self.localize = None        # ... and this: () has the localizer check now
         self.raw = None             # (data int8 HxW, origin, res, msg)
         self.last_out = None        # (bytes, info tuple) last published
         self.applied = True
@@ -71,6 +95,9 @@ class MapFilter(Node):
         self.create_subscription(OccupancyGrid, 'map', self._on_map, latched)
         self.create_subscription(String, 'map_editor/request', self._on_request, 10)
         self.create_timer(1.0, self._check_file)
+        self.goal_pub = self.create_publisher(PoseStamped, 'goal_pose', 1)
+        self.cancel_clis = [self.create_client(CancelGoal, f'{action}/_action/cancel_goal')
+                            for action in ('navigate_to_pose', 'navigate_through_poses')]
 
         # nav_helpers shares guard's buffer. On its own the node only listens to
         # TF while a panel wants the pose: a Python listener costs ~10 % of a core.
@@ -83,7 +110,8 @@ class MapFilter(Node):
         self.get_logger().info(
             f'map_filter: map {self.map_name!r}, {len(self.store.doc["edits"])} edit(s), '
             f'speck filter {self.store.doc["speck_max_cells"]} cell(s) '
-            f'({self.store.path}{"" if self.store.exists else ", not there yet"})')
+            f'({self.store.path}{"" if self.store.exists else ", not there yet"}); '
+            f'rooms: {", ".join(sorted(self.rooms.rooms())) or "none drawn"}')
         self._publish_state()
 
     # --- the grid -------------------------------------------------------------------
@@ -122,12 +150,16 @@ class MapFilter(Node):
         t0 = time.monotonic()
         self.applied, self.warnings = me.check_basis(doc['basis'], raw, origin, res,
                                                      self.occupied)
+        self._check_areas(raw, origin, res)
         edits = doc['edits'] if self.applied else []
         out, self.stats = me.apply(raw, origin, res, edits, doc['speck_max_cells'],
                                    self.soft_value, self.occupied)
         ms = (time.monotonic() - t0) * 1000
         for w in self.warnings:
             self.get_logger().warn(f'map_filter: {w}')
+        if self.planning is None or self.planning[1:] != (origin, res) or \
+                not np.array_equal(self.planning[0], out):
+            self.planning = (out, origin, res)
         info = msg.info
         key = (out.tobytes(), (info.width, info.height, info.resolution,
                                info.origin.position.x, info.origin.position.y))
@@ -159,11 +191,132 @@ class MapFilter(Node):
                 self.get_logger().info(f'map_filter: {self.store.path} changed (rev '
                                        f'{self.store.doc["rev"]})')
             self._update()
+        self._check_area_files()
+
+    # --- rooms and no-go zones ------------------------------------------------------
+
+    def _check_area_files(self):
+        """Pick up a zone the agent added, or a file edited by hand."""
+        # Against what the panel was told, not reload()'s answer: whoever reads
+        # a store first gets that one, and it may have been someone else.
+        try:
+            now = self._areas_rev()
+        except Exception as e:   # noqa: BLE001 - see _update
+            self.get_logger().error(f'map_filter: reading the rooms failed ({e})',
+                                    throttle_duration_sec=60.0)
+            return
+        if now != self.areas_said:
+            if self.rooms.error:
+                self.get_logger().error(f'map_filter: {self.rooms.error}; keeping the last rooms')
+            if self.raw is not None:
+                self._check_areas(*self.raw[:3])
+            self._publish_state()
+
+    def _check_areas(self, raw, origin, res):
+        """Warn when the rooms or zones were drawn on another map than this one."""
+        was, self.area_warnings = self.area_warnings, []
+        for what, saved, then in (
+                ('rooms', self.rooms.doc()['basis'], 'they are not used'),
+                ('no-go zones', self.zones.basis(), 'they are still in force, where they were')):
+            ok, _ = me.check_basis(saved, raw, origin, res, self.occupied)
+            if not ok:
+                self.area_warnings.append(
+                    f'the map was rebuilt since the {what} were drawn, so they are probably in '
+                    f'the wrong place ({then}): check them and save again')
+        if self.area_warnings != was:
+            for w in self.area_warnings:
+                self.get_logger().warn(f'map_filter: {w}')
+
+    def _areas_rev(self):
+        return self.rooms.doc()['rev'], self.rooms.doc()['saved'], self.rooms.error, \
+            self.zones.rev()
+
+    def _areas_state(self):
+        return {
+            'rooms': [{'name': n, **r} for n, r in sorted(self.rooms.rooms().items())],
+            'zones': [{'name': n, 'points': [list(p) for p in v]}
+                      for n, v in sorted(self.zones.zones().items())],
+            'rooms_rev': self.rooms.doc()['rev'], 'zones_rev': self.zones.rev(),
+            'warnings': list(self.area_warnings), 'error': self.rooms.error,
+        }
+
+    def _save_areas(self, req):
+        """Both lists, or neither: everything is checked before the first write."""
+        rooms, zones = req.get('rooms') or [], req.get('zones') or []
+        rm.validate_areas(rooms, 'room')
+        outlines = {n: z['points'] for n, z in rm.validate_areas(zones, 'no-go zone').items()}
+        if req.get('zones_rev') not in (None, self.zones.rev()):
+            raise ValueError('the no-go zones changed on the robot since you loaded them; '
+                             'revert to see them')
+        basis = None
+        if self.raw is not None:
+            raw, origin, res, _ = self.raw
+            basis = me.basis(raw, origin, res, self.occupied)
+        rev = self.rooms.save(rooms, basis, req.get('rooms_rev'))
+        if outlines or self.zones.zones():
+            self.zones.replace(outlines, basis, req.get('zones_rev'))
+        self.get_logger().info(
+            f'map_filter: saved {len(rooms)} room(s) ({", ".join(sorted(self.rooms.rooms()))}) '
+            f'and {len(outlines)} no-go zone(s) ({", ".join(sorted(outlines))})')
+        if self.raw is not None:
+            self._check_areas(*self.raw[:3])
+        self._publish_state()
+        return {'rev': rev}
+
+    def _go(self, name):
+        """Send Alfie to a room: a goal on Nav2's goal_pose topic."""
+        rooms = self.rooms.rooms()
+        key = rm.normalize(name)
+        if key not in rooms:
+            raise ValueError(f'no room called "{name}" is saved on the robot')
+        if self.planning is None:
+            raise ValueError('there is no planning map yet')
+        if any('rooms' in w for w in self.area_warnings):
+            raise ValueError('the map was rebuilt since the rooms were drawn')
+        why = self.why_not_go()
+        if why:
+            raise ValueError(why)
+        try:
+            tf = self.buffer.lookup_transform('map', self.base, Time())
+        except Exception as e:   # noqa: BLE001
+            raise ValueError("he doesn't know where he is on the map") from e
+        t, q = tf.transform.translation, tf.transform.rotation
+        robot = (t.x, t.y, math.atan2(2 * (q.w * q.z + q.x * q.y),
+                                      1 - 2 * (q.y * q.y + q.z * q.z)))
+        spots = rm.pick_spots(*self.planning, rooms[key]['points'], self.zones.zones(), robot,
+                              rooms[key]['spot'])
+        if not spots:
+            raise ValueError(f'there is nowhere to stand in the {key} that he can get to '
+                             '(walls, furniture or a no-go zone in the way)')
+        x, y, yaw = spots[0]
+        msg = PoseStamped()
+        msg.header.frame_id = 'map'
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.pose.position.x, msg.pose.position.y = x, y
+        msg.pose.orientation.z, msg.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
+        self.goal_pub.publish(msg)
+        self.get_logger().info(f'map_filter: sent to the {key} at ({x:.2f}, {y:.2f}) '
+                               'from the Map Editor')
+        return {'goal': [round(x, 3), round(y, 3), round(yaw, 3)]}
+
+    def _ask_localizer(self):
+        if self.localize is None:
+            raise ValueError('there is no localizer here (it runs in nav_helpers)')
+        self.localize()
+        return {}
+
+    def _stop(self):
+        for cli in self.cancel_clis:
+            if cli.service_is_ready():
+                cli.call_async(CancelGoal.Request())     # no id, no stamp: all goals
+        self.get_logger().info('map_filter: Nav2 goals cancelled from the Map Editor')
+        return {}
 
     # --- the panel ------------------------------------------------------------------
 
     def _publish_state(self):
         doc = self.store.doc
+        self.areas_said = self._areas_rev()
         state = {
             'map': self.map_name, 'file': self.store.path, 'exists': self.store.exists,
             'rev': doc['rev'], 'saved': doc['saved'],
@@ -171,7 +324,7 @@ class MapFilter(Node):
             'occupied': self.occupied, 'edits': doc['edits'],
             'applied': self.applied, 'warnings': list(self.warnings),
             'error': self.store.error, 'stats': self.stats, 'stamp': time.time(),
-            'grid': None,
+            'grid': None, 'areas': self._areas_state(),
         }
         if self.raw is not None:
             raw, origin, res, _ = self.raw
@@ -198,6 +351,15 @@ class MapFilter(Node):
             return
         rid = req.get('id')
         action = req.get('action')
+        others = {'save_areas': lambda: self._save_areas(req),
+                  'go': lambda: self._go(req.get('room')), 'stop': self._stop,
+                  'localize': self._ask_localizer}
+        if action in others:
+            try:
+                self._reply(rid, True, **others[action]())
+            except (ValueError, TypeError, OSError) as e:
+                self._reply(rid, False, error=str(e))
+            return
         if action != 'save':
             self._reply(rid, False, error=f'unknown action {action!r}')
             return

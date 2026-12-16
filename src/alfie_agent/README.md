@@ -424,7 +424,7 @@ word, the e-stop, VR takeover and the time limit (15 min) work the same way.
 | "Come back" | `go_back` | returns to where the last errand started |
 | "Remember this spot as the couch" | `remember_place(place)` | marks the spot on the map |
 | "Ask Dani if she'd like pizza" | `ask_someone(who, question, place?)` | finds Dani, asks, waits 12 s for the answer (asks once more if none), comes back, says "Danny said: ..." |
-| "Tell everyone dinner is ready" | `tell_everyone(message)` | drives to every place on the map, nearest first (places within 2.5 m of one already visited are skipped), says it in each, comes back |
+| "Tell everyone dinner is ready" | `tell_everyone(message)` | drives to every place on the map, nearest first (taught places within 2.5 m of one already visited are skipped; rooms drawn on the map never are), says it in each, comes back |
 | "Come here" | `come_here` | turns to where the voice came from, finds the asker's face (by voice name, else the face nearest the middle), drives to 0.9 m from them |
 | "Follow me" | `follow_me` | keeps 1.2 m behind the asker until the stop word, 8 s out of sight ("I lost sight of you") or 10 min |
 | "Bring me a soda" | `bring_soda(place=kitchen)` | drives there, runs the trained `pick_up_soda_can`, holds the can, drives back, says "Here's your soda..." and lets go when the person answers (no answer in 20 s: keeps holding) |
@@ -487,7 +487,12 @@ spots, up to 3. Found: he walks up, faces them and speaks.
   recognized where Alfie is: a loop closure in `nav/info` since it started
   (not `nav/localization_pose`, which RTAB-Map publishes matched or not); if
   it hasn't, he looks around first.
-- **Places**: `learn_room` and a confident `identify_room` remember where Alfie
+- **Rooms**: the outlines drawn in the Foxglove Map Editor (alfie_nav README,
+  "Rooms and no-go zones"). They need no teaching: he picks a place to stand in
+  the room himself, and who or what is "in the kitchen" goes by the outline.
+- **Where he is**: errands start only when alfie_nav's localizer says he knows;
+  if not, it looks round first.
+- **Places**, for what has no outline: `learn_room` and a confident `identify_room` remember where Alfie
   stood on the map, while localized, so teaching the rooms again with
   navigation running puts them on the map. `remember_place` marks any spot.
   Stored per map in `~/alfie_maps/<map>.places.json` (`alfie_nav.places`).

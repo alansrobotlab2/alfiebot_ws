@@ -154,11 +154,12 @@ class PlaceStore:
             self._save()
         return key
 
-    def nearest(self, x, y, max_m=NEAR_M):
-        """(place, distance) of the place with a pose nearest (x, y), or (None, inf)."""
+    def nearest(self, x, y, max_m=NEAR_M, skip=()):
+        """(place, distance) of the place with a pose nearest (x, y), or (None, inf).
+        ``skip``: names left out."""
         with self._lock:
             self._load()
-            places = {k: list(v) for k, v in self._data['places'].items()}
+            places = {k: list(v) for k, v in self._data['places'].items() if k not in skip}
         best, best_d = None, math.inf
         for key, poses in places.items():
             for p in poses:

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.8.0
+
+- Map Editor: draws rooms and no-go zones. Outline (corner by corner) or Box,
+  as a Room or a No-go zone; Select moves them, drags, adds and deletes
+  corners; corners snap to a neighbour's. A side list names, deletes and
+  measures them, sets where Alfie should stand in a room, and sends him there
+  (Go, after a confirmation) or stops him. They share undo / redo, Save and
+  Revert with the map edits but are saved on their own, so a zone added by
+  voice meanwhile does not get in the way. Says when they were drawn on a map
+  that has been rebuilt since, and when Nav2's mask lacks a saved zone.
+- Map Editor: shows whether Alfie knows where he is (/alfie/nav/localization),
+  with a button to have him check; Go is off while he doesn't.
+- Map Editor: the view refits while nobody has zoomed or panned.
+- Needs the alfie_nav of the same change; with an older one the map edits still
+  work and the room tools are off.
+
 ## 0.7.0
 
 - Map Editor panel: cleans the Nav2 planning map by hand. Shows RTAB-Map's

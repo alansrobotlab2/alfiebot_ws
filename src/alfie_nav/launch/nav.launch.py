@@ -435,8 +435,8 @@ def after_clock_sync(actions):
 
 
 def nav2_nodes(context):
-    """Nav2 (nav2_servers) and nav_helpers (guard, nav_head, view_frame)
-    beside it, unless use_nav2:=false."""
+    """Nav2 (nav2_servers) and nav_helpers (guard, nav_head, view_frame,
+    map_filter, localizer) beside it, unless use_nav2:=false."""
     if not nav2_on(context):
         return []
     nav2_params = os.path.join(get_package_share_directory('alfie_nav'), 'config', 'nav2.yaml')
@@ -449,6 +449,9 @@ def nav2_nodes(context):
              parameters=[{'map': LaunchConfiguration('map').perform(context),
                           # start where he stood (guard); mapping has no fixed map to set it in
                           'restore_pose': LaunchConfiguration('mode').perform(context)
+                          == 'localization',
+                          # check it against what the camera sees (localizer)
+                          'localize': LaunchConfiguration('mode').perform(context)
                           == 'localization'}],
              remappings=TF_REMAPS),
     ]
