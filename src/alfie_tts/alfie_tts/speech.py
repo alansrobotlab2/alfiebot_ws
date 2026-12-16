@@ -1,5 +1,5 @@
 """
-tts_node — speech out of the reSpeaker, one reply streamed as clauses.
+tts_node — speech out of Alfie's speaker, one reply streamed as clauses.
 
 Voice: Libra TTS (0.3B, GPU, ``libra_voice``, default sam), streamed so a clause
 starts playing ~0.15 s after it arrives (libra_stream.py). The Libra code is
@@ -68,15 +68,24 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 
+from rcl_interfaces.msg import SetParametersResult
 from std_msgs.msg import Bool, Empty, Float32, String
 from alfie_msgs.msg import SpeechRequest
 from alfie_msgs.msg import Speaking
 
-# Substring (case-insensitive) used to locate the reSpeaker's PulseAudio sink.
-# The gen2 reSpeaker XVF3800 drives the 5W speaker AND provides the AEC far-end
-# reference, so TTS must play through it. Match by name (the sink name carries a
-# unit-specific serial and the ALSA card index is not stable across replugs).
-RESPEAKER_SINK_MATCH = ('respeaker', 'seeed')
+# Default of the `speaker` parameter: a substring (case-insensitive) of the name
+# of the PulseAudio sink all sound goes to. Match by name (the sink name carries
+# a unit-specific serial and the ALSA card index is not stable across replugs).
+#
+# A USB speaker stands in since 2026-12-16, when the reSpeaker XVF3800's speaker
+# amp died. Set this back to 'respeaker' once the board is replaced: its AEC only
+# cancels what is played through the board itself, so with any other speaker the
+# mics hear Alfie's own voice.
+SPEAKER_DEFAULT = 'usb-generic_usb2.0_device'
+# Default of the `speaker_volume` parameter: the sink volume (%) that a request
+# at volume 100 plays at. 100 was far too loud on the USB speaker; the reSpeaker
+# needs 100.
+SPEAKER_VOLUME_DEFAULT = 40
 
 # PortAudio device to play through, in order of preference. We must open the
 # sound server explicitly: ALSA's `default` on this Jetson is the Tegra APE
@@ -112,20 +121,20 @@ TAIL_SILENCE_S = 0.25
 MORE_FOLLOWS_TIMEOUT_S = 30.0
 # A pause the agent never resolves (it died mid-decision) resumes on its own.
 MAX_PAUSE_S = 15.0
-# How often to check that the reSpeaker is still the default sink.
+# How often to check that the speaker is still the default sink.
 SINK_CHECK_S = 2.0
 # After the stop button mutes us, requests are still taken for this long: the
 # "E-stop engaged" announcement the press itself causes gets said, then quiet.
 MUTE_GRACE_S = 2.0
-# PipeWire can fail to create the reSpeaker sink at all, leaving the card listed
-# but with no sink: at boot its open of the playback PCM races another process
-# probing the device ("playback open failed: Device or resource busy") and is
-# never retried. Once the sink has been missing this long with the card
-# present, cycle the card's profile (off -> output) to make PipeWire build it
-# again; retry no more often than SINK_REVIVE_RETRY_S.
+# PipeWire can fail to create the speaker's sink at all, leaving the card listed
+# but with no sink (seen with the reSpeaker): at boot its open of the playback
+# PCM races another process probing the device ("playback open failed: Device or
+# resource busy") and is never retried. Once the sink has been missing this
+# long with the card present, cycle the card's profile (off -> output) to make
+# PipeWire build it again; retry no more often than SINK_REVIVE_RETRY_S.
 SINK_REVIVE_AFTER_S = 6.0
 SINK_REVIVE_RETRY_S = 30.0
-RESPEAKER_OUTPUT_PROFILE = 'output:analog-stereo'
+SPEAKER_OUTPUT_PROFILE = 'output:analog-stereo'
 
 
 TAG = re.compile(r"<[^<>]{1,40}>")
@@ -147,6 +156,9 @@ class AlfieTTS(Node):
         self.libra_style = self.declare_parameter('libra_style', '').value or None
         self.libra_tempo = float(self.declare_parameter('libra_tempo', 1.10).value)
         self.libra_pitch = float(self.declare_parameter('libra_pitch', 0.5).value)  # semitones
+        self.speaker = self.declare_parameter('speaker', SPEAKER_DEFAULT).value.lower()
+        self.speaker_volume = int(
+            self.declare_parameter('speaker_volume', SPEAKER_VOLUME_DEFAULT).value)
         self._fx_cmd = None
         self.libra = None
         self.latency = 0.15
@@ -168,10 +180,10 @@ class AlfieTTS(Node):
         self._play_end = 0.0        # when the audio written so far ends (monotonic)
         self._gaps, self._gap_s = 0, 0.0
 
-        # Resolve and select the reSpeaker sink as the default PulseAudio sink.
-        # (PulseAudio resamples our 24 kHz synthesis to the reSpeaker's 16 kHz.)
+        # Resolve and select the speaker's sink as the default PulseAudio sink.
+        # (PulseAudio resamples our 24 kHz synthesis to the sink's rate.)
         # The sink can be missing at startup (PipeWire hasn't registered it yet,
-        # or the board is mid re-enumeration), and when the board drops off USB
+        # or the device is mid re-enumeration), and when it drops off USB
         # and comes back it re-registers under a new name while WirePlumber
         # falls back to the Jetson's analog output (the LEDs still pulse, but
         # nothing is heard). So keep checking and re-select it whenever it
@@ -179,12 +191,13 @@ class AlfieTTS(Node):
         self.output_sink = None
         self._sink_lost_since = time.monotonic()
         self._last_revive = 0.0
-        self._sink_lost = not self._select_respeaker_sink()
+        self._sink_lost = not self._select_speaker_sink()
         if self._sink_lost:
             self.get_logger().error(
-                "reSpeaker PulseAudio sink not found; TTS has no output device. "
-                f"Retrying every {SINK_CHECK_S:g}s; check the reSpeaker connection.")
+                f"No PulseAudio sink matches speaker '{self.speaker}'; TTS has no output "
+                f"device. Retrying every {SINK_CHECK_S:g}s; check that it is plugged in.")
         self.create_timer(SINK_CHECK_S, self._check_sink)
+        self.add_on_set_parameters_callback(self._on_set_parameters)
 
         # Which PortAudio device to hand to sounddevice (see
         # OUTPUT_DEVICE_PREFERENCE). Resolved once; the index is stable for the
@@ -267,13 +280,14 @@ class AlfieTTS(Node):
         self.get_logger().info(f"Voice effects: {' '.join(fx)}")
         return ['sox', '--buffer', '1024', '-q'] + raw + raw + fx
 
-    def _select_respeaker_sink(self):
-        """Find the reSpeaker sink and make it the default. Returns True if found."""
-        sink = self._resolve_respeaker_sink()
+    def _select_speaker_sink(self):
+        """Find the speaker's sink and make it the default. Returns True if found."""
+        sink = self._resolve_speaker_sink()
         if not sink:
             return False
         self.output_sink = sink
-        self._volume = None   # force the next set_volume to reach the new sink
+        self._volume = None   # force set_volume to reach the new sink
+        self.set_volume(100)  # now, not at the next reply: beeps play here too
         try:
             subprocess.run(["pactl", "set-default-sink", sink], check=True)
             self.get_logger().info(f"Set default sink to {sink}")
@@ -288,29 +302,30 @@ class AlfieTTS(Node):
                 check=True, capture_output=True, text=True).stdout.strip()
         except Exception:
             default = ""
-        if any(m in default.lower() for m in RESPEAKER_SINK_MATCH):
+        if self.speaker in default.lower():
             if default != self.output_sink:
                 self.output_sink = default
                 self._volume = None   # re-apply volume to the re-registered sink
+                self.set_volume(100)
             return
-        if self._select_respeaker_sink():
-            self.get_logger().info("reSpeaker sink re-selected; TTS output restored.")
+        if self._select_speaker_sink():
+            self.get_logger().info("Speaker sink re-selected; TTS output restored.")
             self._sink_lost = False
             return
         now = time.monotonic()
         if not self._sink_lost:
             self.get_logger().warn(
-                "reSpeaker sink gone (default is now "
+                "Speaker sink gone (default is now "
                 f"{default or 'unknown'}); waiting for it to come back.")
             self._sink_lost = True
             self._sink_lost_since = now
         if (now - self._sink_lost_since >= SINK_REVIVE_AFTER_S
                 and now - self._last_revive >= SINK_REVIVE_RETRY_S):
             self._last_revive = now
-            self._revive_respeaker_sink()
+            self._revive_speaker_sink()
 
-    def _revive_respeaker_sink(self):
-        """Cycle the reSpeaker card's profile so PipeWire rebuilds a sink it
+    def _revive_speaker_sink(self):
+        """Cycle the speaker card's profile so PipeWire rebuilds a sink it
         failed to create. Returns True if a card was found and cycled."""
         try:
             out = subprocess.run(
@@ -322,26 +337,26 @@ class AlfieTTS(Node):
         card = None
         for line in out.splitlines():
             fields = line.split('\t')
-            if len(fields) > 1 and any(m in fields[1].lower() for m in RESPEAKER_SINK_MATCH):
+            if len(fields) > 1 and self.speaker in fields[1].lower():
                 card = fields[1]
                 break
         if card is None:
-            return False   # board is off USB; nothing to revive until it returns
+            return False   # speaker is off USB; nothing to revive until it returns
         self.get_logger().warn(
-            f"reSpeaker card {card} has no sink; cycling its profile to rebuild it.")
+            f"Speaker card {card} has no sink; cycling its profile to rebuild it.")
         try:
             subprocess.run(["pactl", "set-card-profile", card, "off"],
                            check=True, capture_output=True, text=True)
             time.sleep(0.5)
-            subprocess.run(["pactl", "set-card-profile", card, RESPEAKER_OUTPUT_PROFILE],
+            subprocess.run(["pactl", "set-card-profile", card, SPEAKER_OUTPUT_PROFILE],
                            check=True, capture_output=True, text=True)
         except Exception as e:
             self.get_logger().warn(f"Profile cycle on {card} failed: {e}")
             return False
         return True
 
-    def _resolve_respeaker_sink(self):
-        """Return the PulseAudio sink name for the reSpeaker, or None."""
+    def _resolve_speaker_sink(self):
+        """Return the PulseAudio sink name for the speaker, or None."""
         try:
             out = subprocess.run(
                 ["pactl", "list", "sinks", "short"],
@@ -351,8 +366,7 @@ class AlfieTTS(Node):
             return None
         for line in out.splitlines():
             name = line.split('\t')[1] if '\t' in line else line
-            low = name.lower()
-            if any(m in low for m in RESPEAKER_SINK_MATCH):
+            if self.speaker in name.lower():
                 return name
         return None
 
@@ -370,7 +384,7 @@ class AlfieTTS(Node):
                     return index
         self.get_logger().warn(
             "No PipeWire/PulseAudio output device found; falling back to the "
-            "ALSA default, which may not reach the reSpeaker speaker.")
+            "ALSA default, which may not reach the speaker.")
         return None
 
     def publish_speaking(self, is_speaking):
@@ -384,6 +398,17 @@ class AlfieTTS(Node):
         msg.data = float(level)
         self.level_pub.publish(msg)
 
+    def _on_set_parameters(self, params):
+        for p in params:
+            if p.name == 'speaker_volume':
+                if not 0 <= p.value <= 100:
+                    return SetParametersResult(successful=False, reason='0 to 100')
+                self.speaker_volume = int(p.value)
+                self._volume = None
+                self.set_volume(100)
+                self.get_logger().info(f'speaker volume -> {self.speaker_volume}%')
+        return SetParametersResult(successful=True)
+
     def set_volume(self, volume):
         # A pactl subprocess per utterance was measurable latency; only call it
         # when the requested volume actually changes.
@@ -391,7 +416,8 @@ class AlfieTTS(Node):
             return
         try:
             subprocess.run(
-                ["pactl", "set-sink-volume", self.output_sink, f"{int(volume)}%"],
+                ["pactl", "set-sink-volume", self.output_sink,
+                 f"{round(volume * self.speaker_volume / 100)}%"],
                 check=True)
             self._volume = volume
         except Exception as e:

@@ -1,7 +1,7 @@
 # alfie_tts
 
 Alfie's voice. `tts_node` turns text into speech with Libra TTS (a 0.3B
-model on the GPU, 24 kHz) and plays it through the reSpeaker's speaker. The
+model on the GPU, 24 kHz) and plays it through Alfie's speaker. The
 conversation agent (alfie_agent) sends a reply as a run of clauses while the
 LLM is still writing it; each clause starts playing about 0.15 s after it
 arrives, and the clauses play back to back. A few other nodes speak through it
@@ -12,7 +12,7 @@ the ASR and wake word nodes, the LED ring, the eyes and the gesture node.
 
 It runs in the `audio` bringup group (`alfie restart audio`), apart from the
 agent, so it stays up when the agent is stopped. robot_init's startup and
-error sounds play through the reSpeaker sink that this node selects.
+error sounds play through the sink that this node selects.
 
 ## Node: `tts_node`
 
@@ -87,19 +87,31 @@ after 30 s. When the stop button is pressed, requests are still taken for 2 s
 released.
 
 **Output device.** The node finds the PulseAudio/PipeWire sink whose name
-contains `respeaker` or `seeed`, makes it the default, and checks every 2 s that
-it still is (the board re-registers under a new name after a USB drop). If the
-card is present but has no sink for 6 s, it cycles the card's profile (off, then
+contains the `speaker` parameter, makes it the default (so everything else that
+plays to the default sink follows), and checks every 2 s that it still is (a
+speaker that drops off USB re-registers under a new name). If the card is
+present but has no sink for 6 s, it cycles the card's profile (off, then
 `output:analog-stereo`) to make PipeWire rebuild it, at most every 30 s. Audio
 is written through PortAudio's `pipewire` (or `pulse`) device: ALSA's default on
 the Jetson is the Tegra APE card, which never reaches the speaker.
 
+Since 2026-12-16 the speaker is a USB one: the reSpeaker's own speaker amp died.
+To go back once the board is replaced, set `SPEAKER_DEFAULT` in `speech.py` to
+`respeaker`, rebuild and `alfie restart audio`. Until then the reSpeaker's echo
+canceller, which only removes what is played through the board, does nothing for
+Alfie's voice, so `audio_publisher` mutes the mics while he talks
+(`mute_while_speaking`, alfie_mic README). Set that to false and
+`SPEAKER_VOLUME_DEFAULT` to 100 when going back.
+
 ## Parameters
 
-Read once at start; restart the node to change them.
+Read once at start; restart the node to change them. `speaker_volume` can be
+set live: `ros2 param set /alfie/tts_node speaker_volume 30`.
 
 | Param | Default | |
 |---|---|---|
+| `speaker` | `usb-generic_usb2.0_device` | Part of the name of the sink to play through (case-insensitive); see `pactl list sinks short` |
+| `speaker_volume` | 40 | Sink volume (%) that a request at volume 100 plays at; beeps and startup sounds use it too |
 | `libra_voice` | `sam` | nina, sofia, aliya, maya, omar, jon, bob, sam. Bringup: `tts_voice` launch argument |
 | `libra_style` | `''` | Default style for requests that set none (`''` = the voice's normal read) |
 | `libra_tempo` | 1.10 | sox `tempo -s` factor; 1.0 = off |

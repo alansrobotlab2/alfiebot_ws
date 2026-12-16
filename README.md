@@ -103,7 +103,7 @@ turns a request into a tool call or a skill
 | [alfie_room](src/alfie_room/README.md) | Teachable room recognition, and where on the map a picture was taken |
 | [alfie_senses](src/alfie_senses/README.md) | Body pose and gestures, household sounds with a direction, object memory |
 | [alfie_tools](src/alfie_tools/README.md) | Bench and teleop tools: servotool, joydrive, servo ID setting |
-| [alfie_tts](src/alfie_tts/README.md) | Text-to-speech (Libra TTS) through the reSpeaker's speaker |
+| [alfie_tts](src/alfie_tts/README.md) | Text-to-speech (Libra TTS) through Alfie's speaker |
 | [alfie_urdf](src/alfie_urdf/README.md) | Robot description: the URDF and its meshes |
 | [alfie_vr](src/alfie_vr/README.md) | VR teleoperation (WebXR, Meta Quest) for driving him and recording demonstrations |
 | [alfie_wakeword](src/alfie_wakeword/README.md) | Wake word (openWakeWord), conversation gating and barge-in |
@@ -166,7 +166,7 @@ Every node in the workspace, by its `ros2 run <package> <executable>` name.
 | | `objects_node` | perception (in senses_node) | Where everyday things were last seen on the map |
 | alfie_tools | `servotool` | servotool | Backend of the Servo Tool panel: servo bring-up and diagnostics |
 | | `joydrive` | by hand | USB gamepad driving (`ros2 launch alfie_tools joydrive.launch.py`) |
-| alfie_tts | `alfietts` | audio | Libra TTS, streamed clause by clause to the reSpeaker's speaker (`tts_node`) |
+| alfie_tts | `alfietts` | audio | Libra TTS, streamed clause by clause to the speaker (`tts_node`) |
 | alfie_vr | `alfie_teleop_vr` | groot | VR teleop: the WebXR page, and headset and controllers to the command mux |
 | alfie_wakeword | `wakeword_node` | agent | Wake word detection, conversation gating and barge-in |
 

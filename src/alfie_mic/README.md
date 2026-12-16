@@ -12,8 +12,9 @@ Alfie's microphone array: the Seeed reSpeaker XVF3800 4-Mic Array (USB
 `audio_frames` feeds the ASR node (alfie_asr README), the wake word node
 (alfie_wakeword README) and alfie_senses' `sound_node`. The direction of arrival
 feeds idle_behavior (turning the head to a speaker) and `sound_node`; the stop
-button feeds command_mux's e-stop. The reSpeaker is also Alfie's sound card:
-TTS (alfie_tts) plays through its speaker output.
+button feeds command_mux's e-stop. The reSpeaker is normally
+Alfie's sound card too; a USB speaker stands in since 2026-12-16 (alfie_tts
+README, "Output device").
 
 All three start with bringup in the `audio` group (`bringup_audio.launch.py`,
 user service `alfie@audio`, with TTS), as `/alfie/audio_publisher_node`,
@@ -46,7 +47,9 @@ Recovery, checked once a second from the main thread:
 - **Hourly:** the stream is reopened every 3600 s regardless.
 - **Missing board:** retried every second, warning every 30 s.
 
-The node has no parameters.
+| Param | Default | |
+|---|---|---|
+| `mute_while_speaking` | true | Publish silence while TTS is playing and for 0.7 s after. Needed while Alfie speaks through anything but the reSpeaker, whose AEC then can't remove his voice: without it he answers himself. He can't be interrupted by voice while it is on; the stop button still works |
 
 ## respeaker_control
 

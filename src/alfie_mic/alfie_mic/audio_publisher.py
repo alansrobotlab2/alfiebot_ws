@@ -1,6 +1,6 @@
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import Header
+from std_msgs.msg import Float32, Header
 from alfie_msgs.msg import AudioFrame
 import sounddevice as sd
 import numpy as np
@@ -16,6 +16,11 @@ STREAM_RESET_INTERVAL = 3600  # seconds, configurable
 # deleted ALSA device (100% CPU) and the callback never fires again, so no
 # overflow status ever triggers a reset.
 STREAM_STALL_S = 2.0
+# With `mute_while_speaking`, silence is published while TTS is sending sound out
+# and for this long after: the sound still buffered, and the room's echo. TTS
+# publishes a level every ~24 ms while it plays, so a lost message can't leave
+# Alfie deaf.
+SPEAKING_HOLD_S = 0.7
 
 # NOTE: XVF3800 DSP tuning, DOA and LED control live in the respeaker_control
 # node, which owns the USB control interface. This node only captures audio
@@ -27,6 +32,15 @@ class AudioPublisher(Node):
 
         qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.publisher_ = self.create_publisher(AudioFrame, 'audio_frames', qos)
+
+        # The reSpeaker's AEC only removes what is played through the reSpeaker.
+        # With another speaker (alfie_tts `speaker`) Alfie hears himself and
+        # answers, so his mics are muted while he talks. The price: he can't be
+        # interrupted by voice. Set to False once he speaks through the
+        # reSpeaker again.
+        self._mute_while_speaking = self.declare_parameter('mute_while_speaking', True).value
+        self._tts_level_at = float('-inf')
+        self.create_subscription(Float32, 'tts/level', self._on_tts_level, qos)
         
         self.stream = None
         self.audio_device = None
@@ -38,6 +52,9 @@ class AudioPublisher(Node):
 
         # Timer to check if stream reset is needed (runs in main ROS thread)
         self.create_timer(1.0, self._check_stream_reset)
+
+    def _on_tts_level(self, _msg):
+        self._tts_level_at = time.monotonic()
 
     def _find_respeaker(self):
         """Return the PortAudio index of the reSpeaker, or None.
@@ -131,6 +148,9 @@ class AudioPublisher(Node):
         msg = AudioFrame()
         # Convert and ensure we have exactly 512 samples
         audio_data = indata.copy().flatten().astype(np.int16)
+        if (self._mute_while_speaking
+                and time.monotonic() - self._tts_level_at < SPEAKING_HOLD_S):
+            audio_data[:] = 0
         
         # Debug: log audio data info occasionally
         if hasattr(self, '_debug_counter'):
