@@ -374,6 +374,7 @@ export function MapEditor({
   const drag = useRef<Drag | undefined>();
   const spaceDown = useRef(false);
   const fittedFor = useRef<string | undefined>();
+  const lastPaint = useRef<Tool>("brush");
   const ownView = useRef(false); // zoomed or panned by hand
 
   const soft = state?.soft_value ?? SOFT_VALUE;
@@ -1025,12 +1026,24 @@ export function MapEditor({
 
   const chooseTool = useCallback((t: Tool) => {
     setTool(t);
+    if (t === "brush" || t === "rect") {
+      lastPaint.current = t;
+    }
     setDraft([]);
     setCorner(undefined);
     if (t !== "pan" && t !== "brush" && t !== "rect") {
       setShowAreas(true);
     }
   }, []);
+
+  /** Free, Wall, ... only mean something to Brush and Rect: picking one while
+   * drawing rooms goes back to painting, not on with a room. */
+  const pickClass = (c: EditClass) => {
+    setCls(c);
+    if (tool !== "brush" && tool !== "rect") {
+      chooseTool(lastPaint.current);
+    }
+  };
 
   const addArea = useCallback(
     (points: Pt[]) => {
@@ -1386,7 +1399,7 @@ export function MapEditor({
     } else if ((k === "delete" || k === "backspace") && tool === "select") {
       deletePicked();
     } else if (k === "1" || k === "2" || k === "3" || k === "4") {
-      setCls(CLASSES[Number(k) - 1]!);
+      pickClass(CLASSES[Number(k) - 1]!);
     } else if (k === "[") {
       setBrush((b) => BRUSHES[Math.max(0, BRUSHES.indexOf(b) - 1)] ?? b);
     } else if (k === "]") {
@@ -1433,6 +1446,8 @@ export function MapEditor({
     hover && raw && hover.i >= 0 && hover.i < raw.width && hover.j >= 0 && hover.j < raw.height
       ? hover.j * raw.width + hover.i
       : undefined;
+  const painting = tool === "brush" || tool === "rect";
+  const outlining = tool === "outline" || tool === "box";
   const zoneCount = areas.filter((a) => a.kind === "zone").length;
   const fmt = (v: number | undefined) => (v == undefined ? "" : v < 0 ? "unknown" : String(v));
 
@@ -1514,136 +1529,152 @@ export function MapEditor({
           ))}
         </div>
         <div className="me-group">
-          {(["pan", "brush", "rect"] as Tool[]).map((t) => (
-            <button
-              key={t}
-              className={`me-btn${tool === t ? " on" : ""}`}
-              title={
-                t === "pan"
-                  ? "Pan (H); or drag with the middle/right button, or hold Space"
-                  : t === "brush"
-                    ? "Brush (B)"
-                    : "Rectangle (R)"
-              }
-              onClick={() => {
-                chooseTool(t);
-              }}
-            >
-              {t === "pan" ? "Pan" : t === "brush" ? "Brush" : "Rect"}
-            </button>
-          ))}
-        </div>
-        <div className="me-group">
-          {CLASSES.map((c) => (
-            <button
-              key={c}
-              className={`me-btn me-cls-${c}${cls === c ? " on" : ""}`}
-              title={CLASS_INFO[c].title}
-              onClick={() => {
-                setCls(c);
-              }}
-            >
-              <span className="me-swatch" />
-              {CLASS_INFO[c].label}
-            </button>
-          ))}
-        </div>
-        <div className="me-group" title="Rooms and no-go zones">
-          {(
-            [
-              ["select", "Select", "Select, move and reshape rooms and no-go zones (S)"],
-              [
-                "outline",
-                "Outline",
-                "Click the corners; click the first one again, double-click or press Enter to finish (O). Shift keeps the line straight.",
-              ],
-              ["box", "Box", "Drag a box (X)"],
-            ] as [Tool, string, string][]
-          ).map(([t, text, title]) => (
-            <button
-              key={t}
-              className={`me-btn${tool === t ? " on" : ""}`}
-              title={title}
-              disabled={!hasAreas}
-              onClick={() => {
-                chooseTool(t);
-              }}
-            >
-              {text}
-            </button>
-          ))}
-        </div>
-        <div className="me-group" title="What Outline and Box draw (N)">
-          {(["room", "zone"] as AreaKind[]).map((a) => (
-            <button
-              key={a}
-              className={`me-btn me-kind-${a}${areaKind === a ? " on" : ""}`}
-              disabled={!hasAreas}
-              onClick={() => {
-                setAreaKind(a);
-                if (tool !== "outline" && tool !== "box") {
-                  chooseTool("outline");
-                }
-              }}
-            >
-              <span className="me-swatch" />
-              {a === "room" ? "Room" : "No-go"}
-            </button>
-          ))}
-        </div>
-        <label className="me-field" title="Brush diameter in cells ([ and ])">
-          Brush
-          <select
-            value={brush}
-            onChange={(e) => {
-              setBrush(Number(e.target.value));
+          <button
+            className={`me-btn${tool === "pan" ? " on" : ""}`}
+            title="Pan (H); or drag with the middle/right button, or hold Space"
+            onClick={() => {
+              chooseTool("pan");
             }}
           >
-            {BRUSHES.map((b) => (
-              <option key={b} value={b}>
-                {b} ({Math.round(b * res * 100)} cm)
-              </option>
-            ))}
-          </select>
-        </label>
-        <label
-          className="me-field"
-          title="Speck filter: occupied 8-connected blobs of at most this many cells become free (0 = off). Red in Raw and Diff."
-        >
-          Specks ≤
-          <input
-            type="range"
-            min={0}
-            max={SPECK_UI_MAX}
-            value={Math.min(speck, SPECK_UI_MAX)}
-            onChange={(e) => {
-              changeSpeck(Number(e.target.value));
-            }}
-            onPointerUp={() => {
-              speckRun.current = false;
-            }}
-            onKeyUp={() => {
-              speckRun.current = false;
-            }}
-            onBlur={() => {
-              speckRun.current = false;
-            }}
-          />
-          <input
-            type="number"
-            className="me-num"
-            min={0}
-            max={1000}
-            value={speck}
-            onChange={(e) => {
-              speckRun.current = false;
-              changeSpeck(Number(e.target.value));
-            }}
-          />
-          <span className="me-muted">
-            {speck === 0 ? "off" : `${sp.count} specks, ${speckCells} cells`}
+            Pan
+          </button>
+        </div>
+        <div className="me-sect">
+          <span className="me-sect-name" title="Erase phantom obstacles, add walls and furniture">
+            Clean map
           </span>
-        </label>
+          <div className="me-group">
+            {(["brush", "rect"] as Tool[]).map((t) => (
+              <button
+                key={t}
+                className={`me-btn${tool === t ? " on" : ""}`}
+                title={t === "brush" ? "Paint with a brush (B)" : "Paint a rectangle (R)"}
+                onClick={() => {
+                  chooseTool(t);
+                }}
+              >
+                {t === "brush" ? "Brush" : "Rect"}
+              </button>
+            ))}
+          </div>
+          <div className="me-group" title="What Brush and Rect paint">
+            {CLASSES.map((c) => (
+              <button
+                key={c}
+                className={`me-btn me-cls-${c}${painting ? (cls === c ? " on" : "") : " me-idle"}`}
+                title={CLASS_INFO[c].title}
+                onClick={() => {
+                  pickClass(c);
+                }}
+              >
+                <span className="me-swatch" />
+                {CLASS_INFO[c].label}
+              </button>
+            ))}
+          </div>
+          <label
+            className={`me-field${tool === "brush" ? "" : " me-idle"}`}
+            title="Brush diameter in cells ([ and ])"
+          >
+            Size
+            <select
+              value={brush}
+              onChange={(e) => {
+                setBrush(Number(e.target.value));
+              }}
+            >
+              {BRUSHES.map((b) => (
+                <option key={b} value={b}>
+                  {b} ({Math.round(b * res * 100)} cm)
+                </option>
+              ))}
+            </select>
+          </label>
+          <label
+            className="me-field"
+            title="Speck filter: occupied 8-connected blobs of at most this many cells become free (0 = off). Red in Raw and Diff."
+          >
+            Specks ≤
+            <input
+              type="range"
+              min={0}
+              max={SPECK_UI_MAX}
+              value={Math.min(speck, SPECK_UI_MAX)}
+              onChange={(e) => {
+                changeSpeck(Number(e.target.value));
+              }}
+              onPointerUp={() => {
+                speckRun.current = false;
+              }}
+              onKeyUp={() => {
+                speckRun.current = false;
+              }}
+              onBlur={() => {
+                speckRun.current = false;
+              }}
+            />
+            <input
+              type="number"
+              className="me-num"
+              min={0}
+              max={1000}
+              value={speck}
+              onChange={(e) => {
+                speckRun.current = false;
+                changeSpeck(Number(e.target.value));
+              }}
+            />
+            <span className="me-muted">
+              {speck === 0 ? "off" : `${sp.count} specks, ${speckCells} cells`}
+            </span>
+          </label>
+        </div>
+        <div className="me-sect">
+          <span className="me-sect-name">Rooms &amp; zones</span>
+          <div className="me-group" title="Rooms and no-go zones">
+            {(
+              [
+                ["select", "Select", "Select, move and reshape rooms and no-go zones (S)"],
+                [
+                  "outline",
+                  "Outline",
+                  "Click the corners; click the first one again, double-click or press Enter to finish (O). Shift keeps the line straight.",
+                ],
+                ["box", "Box", "Drag a box (X)"],
+              ] as [Tool, string, string][]
+            ).map(([t, text, title]) => (
+              <button
+                key={t}
+                className={`me-btn${tool === t ? " on" : ""}`}
+                title={title}
+                disabled={!hasAreas}
+                onClick={() => {
+                  chooseTool(t);
+                }}
+              >
+                {text}
+              </button>
+            ))}
+          </div>
+          <div className="me-group" title="What Outline and Box draw (N)">
+            {(["room", "zone"] as AreaKind[]).map((a) => (
+              <button
+                key={a}
+                className={`me-btn me-kind-${a}${outlining ? (areaKind === a ? " on" : "") : " me-idle"}`}
+                disabled={!hasAreas}
+                onClick={() => {
+                  setAreaKind(a);
+                  if (tool !== "outline" && tool !== "box") {
+                    chooseTool("outline");
+                  }
+                }}
+              >
+                <span className="me-swatch" />
+                {a === "room" ? "Room" : "No-go"}
+              </button>
+            ))}
+          </div>
+        </div>
         <div className="me-group">
           <button
             className="me-btn"
@@ -1750,12 +1781,19 @@ export function MapEditor({
               e.preventDefault();
             }}
           />
-          <Legend view={view} />
+          <Legend view={view} painted={showEdits && edits.length > 0} />
           {draft.length > 0 && (
             <div className="me-hint">
               {draft.length < 3
                 ? "Click the next corner. Shift: straight. Backspace: back. Esc: cancel."
                 : "Click the first corner, double-click or press Enter to finish."}
+            </div>
+          )}
+          {outlining && hasAreas && draft.length === 0 && !liveArea && (
+            <div className="me-hint">
+              New {areaKind === "room" ? "room" : "no-go zone"}:{" "}
+              {tool === "box" ? "drag a box." : "click its corners one by one."} To erase obstacles,
+              pick Free instead.
             </div>
           )}
           {tool === "spot" && (
@@ -1901,7 +1939,7 @@ export function MapEditor({
   );
 }
 
-function Legend({ view }: { view: View }): ReactElement {
+function Legend({ view, painted }: { view: View; painted: boolean }): ReactElement {
   const items: [string, RGB][] =
     view === "diff"
       ? [
@@ -1922,6 +1960,12 @@ function Legend({ view }: { view: View }): ReactElement {
             ["soft", COL.soft!],
             ["free", COL.free!],
             ["unknown", COL.unknown!],
+            ...(painted
+              ? ([
+                  ["painted free", COL.freeEdit!],
+                  ["painted wall", COL.wallEdit!],
+                ] as [string, RGB][])
+              : []),
           ];
   return (
     <div className="me-legend">

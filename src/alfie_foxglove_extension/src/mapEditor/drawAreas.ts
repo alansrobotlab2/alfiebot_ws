@@ -5,7 +5,8 @@ import { Area, Pt, Spot, labelPoint } from "./areas";
 
 export type ToScreen = (x: number, y: number) => [number, number];
 
-const ROOM_HUES = [210, 145, 45, 285, 175, 330, 95, 250, 20];
+// No greens: painted-free floor and the robot are green. No reds: zones are.
+const ROOM_HUES = [212, 280, 48, 322, 190, 245];
 const ZONE = "232, 48, 48";
 const HANDLE_PX = 9;
 const SPOT_LEN_PX = 30;

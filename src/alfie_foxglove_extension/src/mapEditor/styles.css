@@ -58,6 +58,32 @@
   gap: 2px;
 }
 
+/* A labelled part of the toolbar: painting the map, or rooms and zones. */
+.mapedit .me-sect {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 3px 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.mapedit .me-sect-name {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+/* Belongs to a tool that isn't in use; a click still picks it. */
+.mapedit .me-idle {
+  opacity: 0.45;
+}
+
+.mapedit .me-idle:hover {
+  opacity: 0.8;
+}
+
 .mapedit .me-btn {
   display: inline-flex;
   align-items: center;

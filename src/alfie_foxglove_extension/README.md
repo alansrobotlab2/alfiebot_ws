@@ -183,7 +183,7 @@ Services (`clientPublish` must be on; it is).
 - **Views**: Raw (RTAB-Map's grid; red = what the speck filter would remove),
   Cleaned (what the planner will get; edited cells tinted when **Edits** is
   on), Diff (red removed, blue added wall, orange soft, teal unknown made free).
-- **Tools**: Brush (size in cells) and Rect, painting **Free** (erase),
+- **Clean map** (toolbar): Brush (size in cells) and Rect, painting **Free** (erase),
   **Wall** (lethal), **Soft** (furniture: a cost the planner avoids when
   there is room) or **Raw** (back to RTAB-Map's value, speck filter undone:
   keep a real chair leg). Later strokes win.
@@ -197,9 +197,12 @@ Services (`clientPublish` must be on; it is).
   A red banner means the published planning map differs from the preview, or
   the node suspended the edits because the map was rebuilt.
 
-It also draws the **rooms** and **no-go zones** (alfie_nav README, "Rooms and
+With the **Rooms & zones** part of the toolbar it also draws the **rooms** and **no-go zones** (alfie_nav README, "Rooms and
 no-go zones"):
 
+- Outline and Box make rooms and zones only: to erase a phantom, use Free with
+  Brush or Rect. Choices the current tool doesn't use are dimmed; picking a
+  paint (Free, Wall, ...) goes back to painting.
 - Pick **Room** or **No-go**, then **Outline** (click the corners; click the
   first again, double-click or press Enter to finish; Shift keeps a side
   straight; Backspace takes one back) or **Box** (drag). Corners snap to those
@@ -225,10 +228,9 @@ free / wall / soft / raw, [ ] brush size, S select, O outline, X box, N room /
 no-go, Del delete, V cycle views, F fit, K show rooms, Ctrl+Z / Ctrl+Shift+Z
 undo / redo, Ctrl+S save, Esc cancel.
 
-The planner only uses the cleaned map once the global costmap's static layer
-reads `/alfie/nav/map_planning` with `trinary_costmap: false` (alfie_nav
-README); until then the editor still saves, and only the planning topic
-changes.
+The global costmap's static layer reads `/alfie/nav/map_planning`, so a save
+counts for the next plan. Live obstacles (nvblox) are not in this map and can't
+be erased here.
 
 ## AlfieVR panel
 

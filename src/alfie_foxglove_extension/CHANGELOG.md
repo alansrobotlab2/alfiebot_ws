@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.1
+
+- Map Editor: the toolbar says which tools are for what. **Clean map** (Brush,
+  Rect, Free / Wall / Soft / Raw, specks) and **Rooms & zones** (Select,
+  Outline, Box, Room / No-go) are boxed and labelled, and the choices the
+  current tool doesn't use are dimmed. Picking Free, Wall, ... while drawing
+  rooms goes back to painting: it used to draw a room with Free lit up.
+- Map Editor: the legend explains the tint of painted cells, rooms are never
+  green (painted-free floor is), and a hint says what Outline and Box make.
+
 ## 0.8.0
 
 - Map Editor: draws rooms and no-go zones. Outline (corner by corner) or Box,
