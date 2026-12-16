@@ -36,6 +36,9 @@ it takes effect when that process (re)starts and cannot be changed afterwards.
 The driver accepts 1000 to 50000 (tsg_timeslice_min_us / _max_us in
 /sys/devices/platform/17000000.gpu).
 
+A share is all this gives: the lowest tier still gets some of a busy GPU, and
+work that can wait steps back by itself (gpu_mode.py).
+
 Not used, on purpose: NVRM_GPU_CHANNEL_INTERLEAVE (how often a process appears
 in the rotation). With three or more tiers busy the lowest interleave level
 ran long uninterrupted turns and overtook the tiers above it (same test: groot

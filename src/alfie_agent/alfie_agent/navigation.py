@@ -420,6 +420,11 @@ class Eyes:
         self._depth = deque(maxlen=6)          # (stamp s, HxW float32, frame_id)
         self._info = None                      # (fx, fy, cx, cy, w, h)
         self._depth_sub = self._info_sub = None
+        # Depth runs slowly while nobody needs it (alfie_bringup gpu_mode). An
+        # errand that looks for someone does, from start() to stop(): said at
+        # once and repeated, as gpu_mode forgets it after 3 s.
+        self._looking = node.create_publisher(Bool, 'gpu/looking', 5)
+        node.create_timer(1.0, self._still_looking)
         node.create_subscription(Faces, 'faces', self._on_faces, qos_profile_sensor_data)
         node.create_subscription(Pets, 'pets', self._on_pets, qos_profile_sensor_data)
         node.create_subscription(Bodies, 'bodies', self._on_bodies, qos_profile_sensor_data)
@@ -512,7 +517,12 @@ class Eyes:
 
     # --- depth while looking ----------------------------------------------------------
 
+    def _still_looking(self):
+        if self._depth_sub is not None:
+            self._looking.publish(Bool(data=True))
+
     def start(self):
+        self._looking.publish(Bool(data=True))
         if self._depth_sub is None:
             self._info_sub = self.node.create_subscription(
                 CameraInfo, '/alfie/depth/left/camera_info_resize', self._on_info,
@@ -527,6 +537,7 @@ class Eyes:
             if sub is not None:
                 self.node.destroy_subscription(sub)
         self._depth_sub = self._info_sub = None
+        self._looking.publish(Bool(data=False))
         with self._lock:
             self._depth.clear()
 

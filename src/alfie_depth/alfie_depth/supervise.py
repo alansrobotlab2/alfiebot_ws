@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 
-from alfie_depth.groot_busy import GrootBusy
+from alfie_bringup.groot_busy import GrootBusy
 
 RESTART_S = 5.0
 QUICK_S = 60.0          # a run shorter than this counts as failing to start

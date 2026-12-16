@@ -178,15 +178,46 @@ Nodes (`ros2 run alfie_bringup <name>`):
 | `imu_bridge` | odom | the back board's BNO085 block -> `/alfie/imu`, yaw rate scaled by `yaw_rate_scale` |
 | `odom_covariance_relay` | odom | `low/odom` with covariances -> `low/odom_cov` for the EKF |
 | `odom_tf_broadcaster` | odom | `low/odom` as the `odom -> base_footprint` TF and `/alfie/odom` (`use_ekf:=false`) |
+| `gpu_mode` | depth | says what Alfie is doing, so GPU work that can wait steps back ("Sharing the GPU") |
 | `service_manager` | foxglove | the Alfie Services panel's backend (systemd/README.md) |
 | `odom_check` | - | odometry calibration checks (Odometry, above) |
 | `doa_calibrate` | - | measures the reSpeaker DOA sign and offset for idle_behavior and sets them live |
 
 Modules without an entry point: `camera_turn.py` (odom_check's camera
 measurement), `gpu_priority.py` (GPU timeslices for groot, tts, llm and depth,
-used by the group launch files), `spin.py` (rclpy events executor),
+used by the group launch files), `groot_busy.py` (whether a GR00T run is in
+progress), `spin.py` (rclpy events executor),
 `watchdog_checks.py`. `test_gstreamer_hw.sh` and `test_nvjpegenc.sh` are
 by-hand GStreamer checks of the camera pipeline.
+
+## Sharing the GPU
+
+Two things work together:
+
+- **Timeslices** (`gpu_priority.py`): each process's share while several are
+  busy: GR00T, TTS, LLM, then depth. Set when a process starts. It is a share,
+  not a queue: depth at the bottom still took about a sixth from a busy LLM.
+- **Modes** (`gpu_mode`, in the `depth` group): what Alfie is doing, so work
+  that can wait steps back. The first that applies:
+
+| Mode | When | Depth | Bodies | Dogs, object memory |
+|---|---|---|---|---|
+| `groot` | a GR00T run | paused | paused | paused |
+| `driving` | a Nav2 goal, VR or the joystick moving the base, localizing, an errand looking for something; and 5 s after | 8 Hz | 3 Hz | on, waiting while he also talks (unless the errand is looking) |
+| `replying` | generating or speaking; and 2 s after | 0.5 Hz | 1.5 Hz | waiting |
+| `attending` | someone in view | 4 Hz | 3 Hz | on |
+| `idle` | nothing of that | 2 Hz | 3 Hz | on |
+
+`/alfie/gpu/mode` (latched JSON, on change and every second) has the mode, why,
+and `driving` / `replying` / `looking` separately. A node follows it with
+`gpu_mode.ModeFollower`. Without `gpu_mode` (or 3.5 s after it dies) everything
+runs as it did before there were modes, and each node still watches GR00T
+itself. What the LLM asks to see (`look`, `turn_head`, room checks) never waits.
+
+```bash
+ros2 topic echo /alfie/gpu/mode --field data --full-length
+ros2 param set /alfie/depth/stereo_decode follow_gpu_mode false   # depth at 8 Hz again, to compare
+```
 
 ## Troubleshooting
 

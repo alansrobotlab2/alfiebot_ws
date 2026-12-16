@@ -125,6 +125,10 @@ class Explore(Node):
         # a cancelled goal alone would only send us on to the next one.
         self.create_subscription(Bool, '/alfie/estop_state', self._on_estop, latched)
         self.create_timer(0.05, self._publish_head)
+        # Depth at its full rate for the map, also while he looks round between
+        # goals (alfie_bringup gpu_mode).
+        self.looking_pub = self.create_publisher(Bool, '/alfie/gpu/looking', 5)
+        self.create_timer(1.0, lambda: self.looking_pub.publish(Bool(data=True)))
 
     # --- inputs -----------------------------------------------------------------
 

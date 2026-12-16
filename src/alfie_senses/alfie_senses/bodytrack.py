@@ -18,6 +18,9 @@ from alfie_senses.gestures import GestureState
 
 LOST_S = 2.5          # a live track not matched this long is lost
 REVIVE_S = 90.0       # a lost track can come back this long after
+# Between two detections the box centre moved less than this part of the box's
+# size: the person holds still in the picture (and so does the camera).
+STILL_SHIFT = 0.12
 MIN_IOU = 0.1
 SAME_APPEARANCE = 0.55   # cosine, live-track association (with overlap)
 REVIVE_APPEARANCE = 0.75  # cosine, reviving a lost track (no overlap to help)
@@ -40,6 +43,7 @@ class BodyTrack:
     last_t: float
     first_t: float
     hits: int = 0                 # frames matched; body_node publishes from 3 on
+    still: bool = False           # held still in the picture since the last detection
     name: str = ''
     embs: list = field(default_factory=list)
     keypoints: object = None
@@ -64,6 +68,14 @@ def iou(a, b):
     inter = ix * iy
     union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
     return inter / union if union > 0 else 0.0
+
+
+def _shift(a, b):
+    """How far box b's centre is from a's, as a part of a's size (the larger
+    of the two directions)."""
+    w, h = max(1e-6, a[2] - a[0]), max(1e-6, a[3] - a[1])
+    return max(abs((b[0] + b[2]) - (a[0] + a[2])) / 2 / w,
+               abs((b[1] + b[3]) - (a[1] + a[3])) / 2 / h)
 
 
 def _cos(a, b):
@@ -135,6 +147,7 @@ class BodyTracker:
 
     @staticmethod
     def _absorb(t, d, now):
+        t.still = t.hits > 0 and _shift(t.box, d.box) < STILL_SHIFT
         t.box, t.score, t.last_t, t.keypoints = d.box, d.score, now, d.keypoints
         t.hits += 1
         if d.emb is not None:

@@ -1,4 +1,4 @@
-from alfie_depth.groot_busy import GrootBusy
+from alfie_bringup.groot_busy import GrootBusy
 
 ON = '{"active": true, "state": "RUNNING"}'
 OFF = '{"active": false, "state": "IDLE"}'

@@ -77,14 +77,15 @@ class DepthLocator:
         with self._lock:
             self._depth.append((stamp_s(msg.header), img, msg.header.frame_id))
 
-    def frame_at(self, t):
-        """(img, frame_id, t) of the depth image nearest t, or None."""
+    def frame_at(self, t, within=DEPTH_MATCH_S):
+        """(img, frame_id, t) of the depth image nearest t, or None if none
+        is ``within`` seconds of it."""
         with self._lock:
             frames = list(self._depth)
         if not frames or self._k is None:
             return None
         dt, img, frame = min(frames, key=lambda f: abs(f[0] - t))
-        if abs(dt - t) > DEPTH_MATCH_S:
+        if abs(dt - t) > within:
             return None
         return img, frame, dt
 

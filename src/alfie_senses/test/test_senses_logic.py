@@ -112,6 +112,21 @@ def test_tracker_follows_revives_and_names():
     assert tr.update([bt.BodyDet((0.5, 0.1, 0.6, 0.9), 0.5, unit([0, 0, 1]))], 200.0)[0].name == ''
 
 
+def test_still_is_judged_in_the_picture():
+    tr = bt.BodyTracker()
+    box = (0.4, 0.2, 0.5, 0.8)
+
+    def seen(dx, now, dy=0.0):
+        b = (box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy)
+        return tr.update([bt.BodyDet(b, 0.9)], now)[0].still
+
+    assert not seen(0.0, 0.0)           # seen once: nothing to compare with
+    assert seen(0.005, 0.3)             # detector jitter
+    assert not seen(0.04, 0.6)          # a step aside: 35 % of the box
+    assert seen(0.04, 0.9)
+    assert not seen(0.04, 1.2, dy=0.1)  # sits down
+
+
 def test_event_gate():
     now = [0.0]
     index = {'smoke_alarm': [(0, 'Smoke detector, smoke alarm')], 'knock': [(1, 'Knock')]}

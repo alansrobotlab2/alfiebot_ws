@@ -1,9 +1,10 @@
 """Bringup group "depth": stereo depth + nvblox (alfie_depth), run through
-its supervisor.
+its supervisor, and gpu_mode, which tells it (and the perception nodes) when
+something more important needs the GPU.
 
-Fast-FoundationStereo on the full-resolution eyes (one frame every 10 s while
-GR00T drives, as the two share the GPU), ~3 GB, first in line for the OOM
-killer. The supervisor restarts the whole pipeline after a container crash
+Fast-FoundationStereo on the full-resolution eyes (paused while GR00T drives,
+slower while Alfie talks or stands idle: alfie_bringup gpu_mode.py), ~3 GB,
+first in line for the OOM killer. The supervisor restarts the whole pipeline after a container crash
 (launch respawn would bring the container back without its components).
 
 Runs as the alfie@depth user service (systemd/README.md); alfie_bringup.py
@@ -12,12 +13,27 @@ depends on alfie_bringup, so it is started by name.
 """
 from launch import LaunchDescription
 from launch.actions import ExecuteProcess
+from launch_ros.actions import Node
 
 from alfie_bringup.gpu_priority import gpu_priority_env
 
 
 def generate_launch_description():
     return LaunchDescription([
+        # What Alfie is doing (groot / driving / replying / attending / idle),
+        # for whoever can leave the GPU to it. No GPU use of its own.
+        Node(
+            package='alfie_bringup',
+            namespace='alfie',
+            executable='gpu_mode',
+            name='gpu_mode',
+            output='screen',
+            emulate_tty=True,
+            sigterm_timeout='5',
+            sigkill_timeout='10',
+            respawn=True,
+        ),
+
         ExecuteProcess(
             cmd=['ros2', 'run', 'alfie_depth', 'depth'],
             name='depth',

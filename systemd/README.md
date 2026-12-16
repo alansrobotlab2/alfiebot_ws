@@ -39,7 +39,7 @@ Plain systemd works too: `systemctl --user restart alfie@depth`,
 | `groot` | GR00T client, episode recorder, VR teleop |
 | `agent` | MLC LLM (~25 GB GPU), agent, ASR, wakeword |
 | `perception` | room, face, pet, NanoOWL, senses |
-| `depth` | stereo depth + nvblox, via its supervisor |
+| `depth` | stereo depth + nvblox, via its supervisor; gpu_mode |
 | `nav` | RTAB-Map localization + Nav2 |
 | `episode_manager` | GR00T episode manager, backend of the Foxglove Episode Manager panel |
 | `servotool` | servotool, backend of the Foxglove Servo Tool panel; asleep until a panel connects |

@@ -36,7 +36,7 @@ Don't run a manual copy next to the service (`alfie stop depth` first).
 
 Bringup gives the depth process the lowest GPU priority (`gpu_priority_env('fss')`,
 a 1 ms timeslice; alfie_bringup `gpu_priority.py`): it takes what GR00T, TTS
-and the LLM leave over.
+and the LLM leave over. It also follows alfie_bringup's `gpu_mode` (see "Rate").
 
 A start normally has depth in 10-20 s. nvblox_ros ships its CUDA kernels for
 sm_75 only, so the driver compiles them for the Orin at load and caches them;
@@ -234,12 +234,29 @@ back from the map and why.
 | `integrate_depth_rate_hz` | 10 | |
 | `input_qos` | `DEFAULT` (reliable) | see Topics |
 
+## Rate
+
+`rate_hz` is the rate while Alfie drives. Otherwise `stereo_decode` follows
+alfie_bringup's `gpu_mode` (README there, "Sharing the GPU"):
+
+| Mode | Parameter | Hz | Why not less |
+|---|---|---|---|
+| attending (someone in view) | `attending_rate_hz` | 4 | alfie_senses places people with it: from a frame within 0.25 s, or 0.45 s for someone holding still |
+| idle | `idle_rate_hz` | 2 | object memory, the map around him |
+| replying | `replying_rate_hz` | 0.5 | after 15 s without RTAB-Map updates the agent forgets it is localized; after 45 s the supervisor restarts the pipeline |
+
+Driving brings the full rate back with the next camera frame, as nothing is
+unloaded. At 0.5 Hz nvblox holds obstacles only to about 1.5 m (its weights
+decay); two to four frames bring the rest back. `follow_gpu_mode:=false`
+(launch argument, or `ros2 param set` while running) keeps `rate_hz`
+throughout, and so does a `gpu_mode` that is not running.
+
 ## During GR00T runs
 
 The stereo network and the GR00T policy share the GPU. Measured 2026-12-11,
 GR00T round trips (median / p90) were 131 / 157 ms with no depth, 170 / 189 ms
 beside ESS at 10 Hz, and 151 / 247 ms beside Fast-FS at only 1 Hz
-(`groot_busy.py`).
+(alfie_bringup `groot_busy.py`).
 
 So with `pause_during_groot` (stereo_decode parameter, default true)
 stereo_decode publishes nothing while a GR00T run is in progress, and nothing
@@ -473,7 +490,7 @@ python3 -m pytest -q src/alfie_depth/test
 | `test_calib.py` | detection and solve against a rendered board with known cameras (`synthetic_board.py`), checks, YAML round trip |
 | `test_calib_guide.py` | what Alfie says for boards at known poses |
 | `test_supervise.py` | when a running launch counts as stalled, GR00T runs included |
-| `test_groot_busy.py` | GR00T run detection from activate and status |
+| `test_stereo_rate.py` | how many pairs get through in each GPU mode |
 | `test_urdf_geometry.py` | the URDF baseline (59.2 mm) |
 
 The rest take seconds; `test_calib.py` and `test_calib_guide.py` solve real

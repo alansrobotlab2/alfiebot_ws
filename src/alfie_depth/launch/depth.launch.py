@@ -40,7 +40,7 @@ left.yaml in alfie_bringup/config/stereo_calibration).
 The resize to the model size does not keep the image aspect; ResizeNode scales fx and
 fy separately so the depth stays metric, the network just sees a slightly stretched
 image. The GR00T server shares the GPU: keep rate_hz modest and check its RTT
-(groot_busy.py has the measurements).
+(alfie_bringup groot_busy.py has the measurements).
 """
 
 import os
@@ -219,6 +219,7 @@ def build(context):
             'rate_hz': float(rate_hz),
             'groot_rate_hz': float(groot_rate_hz),
             'allow_uncalibrated': allow_uncalibrated,
+            'follow_gpu_mode': param('follow_gpu_mode', bool),
             'stamp_offset_s': ParameterValue(LaunchConfiguration('stamp_offset_s'),
                                              value_type=float),
         }],
@@ -391,6 +392,10 @@ def generate_launch_description():
                               description='Stereo pairs per second while a GR00T run is '
                                           'in progress; 0 = rate_hz (default: the '
                                           'model\'s: ESS 0, Fast-FS 0.1).'),
+        DeclareLaunchArgument('follow_gpu_mode', default_value='true',
+                              description='Run slower than rate_hz unless he drives '
+                                          '(alfie_bringup gpu_mode; stereo_decode '
+                                          'idle/attending/replying_rate_hz).'),
         DeclareLaunchArgument('allow_uncalibrated', default_value='false',
                               description='Fabricate CameraInfo when the calibration '
                                           'YAMLs are missing (NOT metric).'),

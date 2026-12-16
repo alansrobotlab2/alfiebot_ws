@@ -13,9 +13,10 @@ It also forgets: a stored spot that is in clear view (inside the image, its
 depth matching, nothing in front) but not detected in MISSES_TO_FORGET scans
 in a row is dropped, so a moved object doesn't stay where it was.
 
-Pauses while a GR00T policy runs or the agent is generating. ``objects/scan``
-(std_srvs/Trigger) scans now. Positions are only recorded in the map frame:
-nothing is stored before RTAB-Map has a map->odom transform.
+Pauses while a GR00T policy runs or the agent is generating or speaking
+(alfie_bringup gpu_mode). ``objects/scan`` (std_srvs/Trigger) scans now.
+Positions are only recorded in the map frame: nothing is stored before
+RTAB-Map has a map->odom transform.
 """
 import json
 import math
@@ -31,6 +32,7 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, String
 from std_srvs.srv import Trigger
 
+from alfie_bringup.gpu_mode import ModeFollower
 from alfie_msgs.msg import HeadState
 from alfie_msgs.srv import Detect
 from alfie_nav.objects import ObjectStore, map_path
@@ -53,6 +55,10 @@ MAX_RANGE_M = 4.0
 MAX_BOX_FRAC = 0.25          # bigger boxes are furniture-sized mistakes
 Z_RANGE = (-0.1, 2.2)        # m above the floor
 MISSES_TO_FORGET = 3
+# Depth runs at 2 Hz while he stands idle (alfie_bringup gpu_mode) and lands
+# ~0.2 s late; a scan waits for the head to be still, so a frame this old still
+# shows the same view.
+DEPTH_WITHIN_S = 0.7
 VIEW_MARGIN = 0.08           # a spot this close to the image edge isn't "in view"
 
 
@@ -86,6 +92,7 @@ class ObjectsNode(Node):
         self.cli = self.create_client(Detect, p('detect_service', 'nanoowl/detect').value,
                                       callback_group=work)
         self._now_event = threading.Event()
+        self.gpu = ModeFollower(self)
         self.create_service(Trigger, 'objects/scan', self._on_scan,
                             callback_group=ReentrantCallbackGroup())
         self.create_timer(0.5, self._tick, callback_group=work)
@@ -115,7 +122,8 @@ class ObjectsNode(Node):
         if self._pending is not None and now - self._pending < 5.0:
             return
         if not forced and (now - self._last < self.period or self._groot
-                           or self._generating or not self._head_still()):
+                           or self._generating or self.gpu.background_waits(now)
+                           or not self._head_still()):
             return
         if not self.cli.service_is_ready():
             return
@@ -146,7 +154,7 @@ class ObjectsNode(Node):
                 done.set()
 
     def _record(self, d):
-        depth = self.depth.frame_at(stamp_s(d.header))
+        depth = self.depth.frame_at(stamp_s(d.header), DEPTH_WITHIN_S)
         if depth is None:
             return 'no depth'
         found = []

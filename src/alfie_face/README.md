@@ -117,7 +117,7 @@ code above with its own thresholds:
 
 - **Find:** about once a second (`detect_hz`, 3 Hz while learning) it calls
   alfie_nanoowl's `nanoowl/detect` with `prompt` "a dog" (threshold 0.15,
-  ~10 ms on the GPU). It pauses while the agent is generating and while a
+  ~10 ms on the GPU). It pauses while the agent is generating or speaking and while a
   GR00T policy runs.
 - **Tell apart:** each box at least `min_box_px` (28) across is cut, padded
   to a square, out of the exact frame the detector used (matched by stamp).

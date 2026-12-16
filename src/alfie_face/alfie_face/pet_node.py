@@ -10,8 +10,10 @@ the first dog, so no VRAM is held until one turns up). Tracks, naming by vote
 and the gallery are face_node's (tracker.py, face_store.py) with their own
 thresholds and file: ``~/.alfie_face/petprints.json``.
 
-Detection pauses while the agent is generating (`generating`) and while a
-GR00T policy runs (`groot_client/status`): both want the GPU more than this.
+Detection pauses while the agent is generating (`generating`) or speaking
+(`gpu/mode`, alfie_bringup gpu_mode; not while an errand is looking for
+someone) and while a GR00T policy runs (`groot_client/status`): they want the
+GPU more than this.
 
 Topics (namespace /alfie):
   pets          alfie_msgs/Pets   every detection round that saw an animal (and
@@ -37,6 +39,7 @@ from sensor_msgs.msg import CompressedImage
 from std_msgs.msg import Bool, String
 from std_srvs.srv import Trigger
 
+from alfie_bringup.gpu_mode import ModeFollower
 from alfie_msgs.msg import Pet, Pets
 from alfie_msgs.srv import Detect, EnrollFace, RenamePerson
 
@@ -153,6 +156,7 @@ class PetNode(Node):
         self.create_subscription(Bool, 'generating',
                                  lambda m: setattr(self, '_generating', bool(m.data)), qos)
         self.create_subscription(String, 'groot_client/status', self._on_groot, qos)
+        self.gpu = ModeFollower(self)
         self.detect_cli = self.create_client(Detect, detect_service,
                                              callback_group=self._work)
         self.pets_pub = self.create_publisher(Pets, 'pets', qos)
@@ -195,7 +199,8 @@ class PetNode(Node):
         period = self.enroll_period if self._enrolling else self.detect_period
         if now - self._last_call < period:
             return
-        if (self._generating or self._groot) and not self._enrolling:
+        if (self._generating or self._groot or self.gpu.background_waits(now)) \
+                and not self._enrolling:
             return
         if not self._frames or not self.detect_cli.service_is_ready():
             return

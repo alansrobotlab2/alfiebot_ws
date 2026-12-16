@@ -32,7 +32,8 @@ from sensor_msgs.msg import CameraInfo, CompressedImage, Image
 from std_msgs.msg import Bool, String
 
 from alfie_bringup.stereo_camera_info_pub import load_camera_info
-from alfie_depth.groot_busy import GrootBusy
+from alfie_bringup.gpu_mode import ATTENDING, IDLE, REPLYING, ModeFollower
+from alfie_bringup.groot_busy import GrootBusy
 from alfie_depth.urdf_geometry import stereo_baseline_m
 
 PAIR_TOLERANCE_S = 0.010  # eyes are ~1 ms apart; frame period is 33 ms
@@ -52,6 +53,11 @@ def fabricated_info(width, height, hfov_deg, baseline_m, frame_id, right):
     info.p = [fx, 0.0, cx, -fx * baseline_m if right else 0.0,
               0.0, fx, cy, 0.0, 0.0, 0.0, 1.0, 0.0]
     return info
+
+
+def period_ns(rate_hz):
+    """Least time between pairs for ``rate_hz``, with half a camera frame of slack."""
+    return int(1e9 / rate_hz) - int(0.015 * 1e9)
 
 
 class StereoDecodeNode(Node):
@@ -88,6 +94,18 @@ class StereoDecodeNode(Node):
         # does not take the silence for a stall (supervise.py).
         self.declare_parameter('pause_during_groot', True)
         self.declare_parameter('groot_client', '/alfie/groot_client')
+        # The stereo network is the GPU's biggest constant load, so outside
+        # driving it runs only as often as someone needs depth (gpu_mode.py).
+        # 0 = rate_hz; never faster than rate_hz. Without gpu_mode: rate_hz.
+        # follow_gpu_mode can be switched while running, to compare.
+        self.declare_parameter('follow_gpu_mode', True)
+        self.declare_parameter('idle_rate_hz', 2.0)
+        # alfie_senses places people with it (body_node.DEPTH_STILL_S).
+        self.declare_parameter('attending_rate_hz', 4.0)
+        # Not 0: after 15 s without RTAB-Map updates the agent takes RTAB-Map
+        # for restarted and forgets that it is localized, and after 45 s the
+        # supervisor takes the pipeline for stalled.
+        self.declare_parameter('replying_rate_hz', 0.5)
 
         gp = lambda n: self.get_parameter(n).value  # noqa: E731
         self._offset_ns = int(round(gp('stamp_offset_s') * 1e9))
@@ -95,10 +113,14 @@ class StereoDecodeNode(Node):
         self._right_frame = gp('right_frame_id')
         # Half a camera frame of slack so 10 Hz on a 30 fps stream is every 3rd
         # frame (99.9 ms), not every 4th.
-        self._period_ns = int(1e9 / gp('rate_hz')) - int(0.015 * 1e9)
+        self._period_ns = period_ns(gp('rate_hz'))
         groot_rate = gp('groot_rate_hz')
-        self._groot_period_ns = (int(1e9 / groot_rate) - int(0.015 * 1e9)
-                                 if groot_rate > 0 else self._period_ns)
+        self._groot_period_ns = period_ns(groot_rate) if groot_rate > 0 else self._period_ns
+        self._mode_period_ns = {
+            mode: period_ns(gp(name)) for mode, name in (
+                (IDLE, 'idle_rate_hz'), (ATTENDING, 'attending_rate_hz'),
+                (REPLYING, 'replying_rate_hz')) if gp(name) > 0}
+        self._gpu = ModeFollower(self)
         self._groot = GrootBusy()
         self._was_busy = False
         self._groot_pause = gp('pause_during_groot')
@@ -161,6 +183,13 @@ class StereoDecodeNode(Node):
     def _now_s(self):
         return self.get_clock().now().nanoseconds * 1e-9
 
+    def _wait_ns(self):
+        """The least time between pairs for what Alfie is doing now."""
+        mode = self._gpu.state() if self.get_parameter('follow_gpu_mode').value else None
+        if mode is None:
+            return self._period_ns
+        return max(self._period_ns, self._mode_period_ns.get(mode.mode, 0))
+
     def _on_left(self, msg):
         self._last_left = msg
         self._try_pair()
@@ -187,7 +216,7 @@ class StereoDecodeNode(Node):
                 else 'GR00T run over: depth back to full rate')
         if busy and self._groot_pause:
             return
-        if t_left - self._last_pub_ns < (self._groot_period_ns if busy else self._period_ns):
+        if t_left - self._last_pub_ns < (self._groot_period_ns if busy else self._wait_ns()):
             return
         self._last_pub_ns = t_left
 

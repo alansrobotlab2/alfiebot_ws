@@ -16,7 +16,9 @@ for "a person" on the full-resolution left eye, then for each person:
 Names come from alfie_face's recognized faces inside the box.
 
 Publishes ``bodies`` (alfie_msgs/Bodies) every processed frame with people,
-and one empty message when the last leaves. Pauses while a GR00T policy runs.
+and one empty message when the last leaves. Pauses while a GR00T policy runs,
+and slows to ``replying_rate_hz`` while Alfie replies and stands still
+(alfie_bringup gpu_mode).
 Needs ``ros2 run alfie_senses fetch_models`` once (without ViTPose it still
 tracks, with no gestures).
 """
@@ -31,12 +33,20 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
 
+from alfie_bringup.gpu_mode import ModeFollower
 from alfie_msgs.msg import Bodies, Body, Faces
 from alfie_msgs.srv import Detect
 from alfie_senses import gestures as g
 from alfie_senses import models, pose
 from alfie_senses.bodytrack import BodyDet, BodyTracker
 from alfie_senses.common import DepthLocator, FrameBuffer, stamp_s
+
+
+# Depth comes at 4 Hz with someone in view (alfie_bringup gpu_mode), ~0.2 s
+# after its picture, so the frame at hand is often older than
+# common.DEPTH_MATCH_S. For someone who holds still (pointing, waving, lying)
+# one this old is as good.
+DEPTH_STILL_S = 0.45
 
 
 def square_crop(img, box, pad=0.1):
@@ -54,6 +64,8 @@ class BodyNode(Node):
         p = self.declare_parameter
         self.image_topic = p('image_topic', 'stereo_camera/left_full/image_raw/compressed').value
         self.period = 1.0 / max(0.2, float(p('rate_hz', 3.0).value))
+        # At least 1 Hz: a track not seen for 2.5 s is lost (bodytrack.LOST_S).
+        self.reply_period = 1.0 / max(1.0, float(p('replying_rate_hz', 1.5).value))
         self.prompt = p('prompt', 'a person').value
         self.threshold = float(p('threshold', 0.15).value)
         self.min_box_px = float(p('min_box_px', 40.0).value)       # box height, full pixels
@@ -99,6 +111,7 @@ class BodyNode(Node):
         self.depth = DepthLocator(self)
         self.create_subscription(Faces, 'faces', self._on_faces, qos)
         self.create_subscription(String, 'groot_client/status', self._on_groot, qos)
+        self.gpu = ModeFollower(self)
         self.cli = self.create_client(Detect, p('detect_service', 'nanoowl/detect').value,
                                       callback_group=work)
         self.pub = self.create_publisher(Bodies, 'bodies', qos)
@@ -135,7 +148,10 @@ class BodyNode(Node):
         now = time.monotonic()
         if self._pending is not None and now - self._pending < 3.0:
             return
-        if now - self._last < self.period or self._groot:
+        s = self.gpu.state(now)
+        slow = s is not None and s.replying and not s.driving
+        period = max(self.period, self.reply_period) if slow else self.period
+        if now - self._last < period or self._groot:
             return
         if not self.frames.frames or not self.cli.service_is_ready():
             return
@@ -189,6 +205,7 @@ class BodyNode(Node):
         now = time.monotonic()
         t_img = stamp_s(d.header)
         depth = self.depth.frame_at(t_img)
+        older = depth or self.depth.frame_at(t_img, DEPTH_STILL_S)
         with self._lock:
             seen = self.tracker.update(dets, now)
             ft, faces = self._faces
@@ -196,7 +213,7 @@ class BodyNode(Node):
                 self.tracker.name_from(faces)
             seen = [t for t in seen if t.hits >= self.confirm]
             for t in seen:
-                self._measure(t, depth, img.shape[1::-1] if img is not None else None)
+                self._measure(t, older if t.still else depth, img.shape[1::-1] if img is not None else None)
         if seen or self._had:
             self._publish(d, seen, img)
         self._had = bool(seen)

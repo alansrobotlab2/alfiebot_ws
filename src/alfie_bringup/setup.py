@@ -56,6 +56,7 @@ setup(
             'robot_init = alfie_bringup.robot_init:main',
             'pico_link_monitor = alfie_bringup.pico_link_monitor:main',
             'service_manager = alfie_bringup.service_manager:main',
+            'gpu_mode = alfie_bringup.gpu_mode:main',
         ],
     },
 )

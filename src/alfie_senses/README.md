@@ -16,8 +16,9 @@ there for testing. `senses_node` takes `enable_body`, `enable_sound` and
 `enable_objects` (all true by default) to turn a node off.
 
 body_node and objects_node pause while a GR00T policy runs; `objects_node`
-also pauses while the agent is generating and scans only while the head is
-still. sound_node keeps listening during a GR00T run; it is silent while Alfie
+also pauses while the agent is generating or speaking and scans only while the
+head is still. body_node slows to 1.5 Hz (`replying_rate_hz`) while Alfie
+replies standing still (alfie_bringup README, "Sharing the GPU"). sound_node keeps listening during a GR00T run; it is silent while Alfie
 speaks and for 1 s after. body_node and objects_node call alfie_nanoowl's
 `nanoowl/detect`, and must use the same eye as nanoowl: each camera branch
 stamps its own frames, and frames are matched by stamp. Bringup passes

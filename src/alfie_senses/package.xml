@@ -9,6 +9,7 @@
 
   <exec_depend>rclpy</exec_depend>
   <exec_depend>alfie_msgs</exec_depend>
+  <exec_depend>alfie_bringup</exec_depend>
   <exec_depend>alfie_nav</exec_depend>
   <exec_depend>alfie_room</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
