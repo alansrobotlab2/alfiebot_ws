@@ -50,7 +50,10 @@ Postures (config/postures.yaml)
     falling when the board's watchdog drops its torque.
   * Back watch: hanging arms need the back above the posture's minimum (from
     the meshes: hands clear of the wheels and the floor). If the back heads
-    below it while an arm hangs and the arms are free, the arm is folded.
+    below it while an arm hangs and the arms are free, the arm is folded. A
+    fold that would collide is retried every tick but logged once. While the
+    back reports itself uncalibrated (a board reboot: it reads 0 m wherever
+    it is) the back watch, back rest and idle postures all wait.
   * Rest clips: idle posture changes and rest:<posture> play the clip
     ``rest_<posture>`` (authored in the editor like any gesture); the catch
     and the back watch, which can't wait, move straight there.
@@ -214,6 +217,8 @@ class GestureNode(Node):
         self.arm_free_since = {a: time.monotonic() for a in M.ARMS}
         self.catch_armed = {a: None for a in M.ARMS}   # source that held the arm
         self.idle_retry_at = 0.0
+        self.back_uncalibrated = False
+        self.back_watch_why = None    # last reason the back watch couldn't fold (logged once)
 
         self.create_subscription(RobotLowState, 'robotlowstate', self.perf.on_low, be)
         self.create_subscription(Bool, 'estop_state', self._on_estop, latched)
@@ -417,7 +422,8 @@ class GestureNode(Node):
             T.check(plan, self.robot, self.collider, cur, stride=self.perf.check_stride)
         bad = T.blocking(plan.issues)
         if bad:
-            return self._refuse(f'rest:{posture}', bad[0]['what'], origin)
+            why = bad[0]['what']
+            return self._refuse(f'rest:{posture}', why, origin) if not quiet else (False, why, 0.0, 0)
         pid = self.perf.start(plan, name=f'rest:{posture}')
         self.get_logger().info(f'arms to {posture} ({", ".join(targets)}, {plan.duration:.1f} s)'
                                f'{" for " + origin if origin else ""}')
@@ -614,9 +620,21 @@ class GestureNode(Node):
             cur = self.perf.measured()
             if cur is None:
                 return
+            low = self.perf.low
+            # An uncalibrated back (it rebooted) reads 0 m wherever it is:
+            # every posture check and collision plan from it would be wrong
+            if low is not None and not low.back_state.is_calibrated:
+                if not self.back_uncalibrated:
+                    self.back_uncalibrated = True
+                    self.get_logger().warn('back not calibrated (reads 0 m): back watch, back '
+                                           'rest and idle postures paused until it is')
+                return
+            if self.back_uncalibrated:
+                self.back_uncalibrated = False
+                self.get_logger().info('back calibrated: back watch, back rest and idle '
+                                       'postures resumed')
             now = time.monotonic()
             back = float(cur['back'][0])
-            low = self.perf.low
             back_cmd = float(low.back_state.command_position) if low is not None else back
             free = [a for a in M.ARMS if not self.watch.fresh(a, BUSY_WITHIN_S, now)]
             # Back watch: a hanging arm, the back going below what hanging needs
@@ -626,9 +644,16 @@ class GestureNode(Node):
                 ok, why, _, _ = self._rest('folded', hanging, 'back watch', quiet=True,
                                            use_clip=False)
                 if ok:
+                    self.back_watch_why = None
                     self.get_logger().warn(f'back going to {back_cmd:.2f} m: folding the '
                                            f'hanging arm(s) ({", ".join(hanging)})')
+                elif why != self.back_watch_why:
+                    # Retried every tick (the back keeps moving), logged once per reason
+                    self.back_watch_why = why
+                    self.get_logger().warn(f'back going to {back_cmd:.2f} m: can\'t fold the '
+                                           f'hanging arm(s) ({", ".join(hanging)}): {why}')
                 return
+            self.back_watch_why = None
             if self._nav_active(now):
                 self.nav_until = now + self.idle_holdoff
                 if self.nav_posture and now >= self.nav_retry_at:
