@@ -83,6 +83,7 @@ CASES = [
     ("Scoot over to the left a bit.",
      {"tool": "skill", "name": "move_a_little", "direction": "left"}),
     ("Come back.", {"tool": "skill", "name": "go_back"}),
+    ("Come back to the office.", {"tool": "skill", "name": "go_to_place", "place": "office"}),
     ("Hold this for me.", {"tool": "skill", "name": "hold_this"}),
     ("Can you see who's at the door?", {"tool": "skill", "name": "check_door"}),
     ("Look at me.", {"tool": "turn_head", "target": "me"}),

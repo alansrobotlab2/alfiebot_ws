@@ -94,6 +94,8 @@ def test_search_ranks_by_shared_words(reg):
 
 @pytest.mark.parametrize("text, first", [
     ("go to the kitchen", "go_to_place"), ("take it to the lounge", "go_to_place"),
+    ("Come back to the office.", "go_to_place"), ("come back here to the office", "go_to_place"),
+    ("Come to the kitchen", "go_to_place"),
     ("tell Danny dinner is ready", "deliver_message"), ("ask Lisa if she's hungry", "ask_someone"),
     ("give it to Danny", "give_to_person"), ("Hold this for me.", "hold_this"),
     ("can you take this?", "hold_this")])
@@ -101,6 +103,11 @@ def test_a_match_pattern_puts_a_skill_first(reg, text, first):
     """Words like "go" and "this" say too little: a pattern offers the skill
     however many others share a word with the request."""
     assert reg.search(stems(text), text=text)[0]["name"] == first
+
+
+@pytest.mark.parametrize("text", ["Come back.", "go back", "come back here", "come to me"])
+def test_come_back_without_a_room_is_no_place_to_go(reg, text):
+    assert not reg.get("go_to_place")["match"].search(text)
 
 
 def test_take_this_to_someone_is_not_holding_it(reg):

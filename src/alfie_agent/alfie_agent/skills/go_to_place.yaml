@@ -3,11 +3,12 @@ title: go to the {place}
 kind: errand
 description: >-
   Drive to a place on your map and stay there. For "go to the kitchen",
-  "head to the family room", "go wait by the front door".
+  "head to the family room", "go wait by the front door", and also "come
+  back to the office": a room they name is where to go.
 triggers: [go, drive, head, move, wait]
 # 'go' alone is too common a word to match on, and a room's name may be in no
 # description ("go to the lounge").
-match: '\b(go|head|drive|run|walk|move|take (it|this|that|them))\b( \w+)? ((over|back|down|up|on|out) )?(in)?to (the|my|your|our|\w+''s)\b'
+match: '\b(go|come|head|drive|run|walk|move|take (it|this|that|them))\b( \w+)? ((over|back|down|up|on|out|here) )?(in)?to (the|my|your|our|\w+''s)\b'
 params:
   place: {type: string, description: "a room or spot you know, e.g. 'kitchen'"}
 steps:

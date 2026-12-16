@@ -565,7 +565,7 @@ word, the e-stop, VR takeover and the time limit (15 min, or the skill's
 | "Go tell Dani dinner is ready" | `deliver_message(who, message, place?)` | goes to the room (or where Dani was last seen), finds Dani, says "Danny, dinner is ready", comes back, says "I told Danny." |
 | "Go see if Gracie is in the kitchen" | `look_for(who, place?)` | goes, looks, comes back, reports either way |
 | "Go to the kitchen" | `go_to_place(place)` | goes and stays |
-| "Come back" | `go_back` | returns to where the last errand started |
+| "Come back" | `go_back` | returns to where the last errand started ("come back to the office" is `go_to_place`) |
 | "Remember this spot as the couch" | `remember_place(place)` | marks the spot on the map |
 | "Ask Dani if she'd like pizza" | `ask_someone(who, question, place?)` | finds Dani, asks, waits 12 s for the answer (asks once more if none), comes back, says "Danny said: ..." |
 | "Tell everyone dinner is ready" | `tell_everyone(message)` | drives to every place on the map, nearest first (taught places within 2.5 m of one already visited are skipped; rooms drawn on the map never are), says it in each, comes back |
