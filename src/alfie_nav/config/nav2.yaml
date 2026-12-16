@@ -47,8 +47,12 @@
     controller_plugins: ["FollowPath"]
     use_realtime_priority: false
     progress_checker:
-      plugin: "nav2_controller::SimpleProgressChecker"
+      # Turning counts as progress. SimpleProgressChecker only counted
+      # distance: 33 of 58 "Failed to make progress" aborts on the floor came
+      # while he had turned 30 deg or more in those 15 s (2026-12-14/15).
+      plugin: "nav2_controller::PoseProgressChecker"
       required_movement_radius: 0.3
+      required_movement_angle: 0.5
       movement_time_allowance: 15.0
     general_goal_checker:
       stateful: True

@@ -99,6 +99,17 @@ def test_controller_turns_first_and_only_drives_forward():
         assert critic in follow, critic
 
 
+def test_turning_counts_as_progress():
+    # He turns in place to face the path; a checker that only counts distance
+    # gave up on him in the middle of it.
+    server = _yaml('nav2.yaml')['/alfie/nav/controller_server']['ros__parameters']
+    for name in server['progress_checker_plugins']:
+        checker = server[name]
+        assert checker['plugin'] == 'nav2_controller::PoseProgressChecker'
+        # well within what he turns in the time allowed, even at 0.1 rad/s
+        assert 0.0 < checker['required_movement_angle'] <= 0.05 * checker['movement_time_allowance']
+
+
 def test_head_keeps_the_strip_ahead_in_view():
     # nav_head turns the head at most drive_yaw into a bend while driving; the
     # guard only passes a translation the camera looked along (GAZE_HALF).
