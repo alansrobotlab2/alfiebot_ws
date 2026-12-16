@@ -121,7 +121,13 @@ def parse_tool_calls(text, param_types=None):
         blobs = [text.split("<tool_call>", 1)[1]]
     calls = []
     for blob in blobs:
-        parsed = _loads_tolerant(blob)
+        # The native form first when it is one: an object-valued parameter
+        # (skill's args) is JSON inside it, and reading the blob as JSON would
+        # take that inner object for the whole call.
+        parsed = _loads_xml_call(blob, param_types) \
+            if blob.lstrip().startswith("<function=") else None
+        if parsed is None:
+            parsed = _loads_tolerant(blob)
         if not isinstance(parsed, dict):
             parsed = _loads_xml_call(blob, param_types)
         if not isinstance(parsed, dict) or "name" not in parsed:
