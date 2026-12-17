@@ -10,6 +10,7 @@ Custom Foxglove panels for Alfie, packaged as one Foxglove extension.
 | Gesture Editor | `alfie_gestures` gesture_editor node (HTTP API + SSE, port 7890) |
 | Alfie Services | `alfie_bringup` service_manager node (topics over the Foxglove bridge) |
 | Map Editor | `alfie_nav` map_filter node, in nav_helpers (topics over the Foxglove bridge) |
+| Alfie Status | `alfie_bringup` health_monitor node, in hw (a topic over the Foxglove bridge) |
 
 Servo Tool and Gesture Editor are the only front ends of their nodes: the
 nodes serve an API and no page of their own. The episode manager, servotool
@@ -173,6 +174,35 @@ moves the arms and back, `hw` drops the boards for a few seconds, `foxglove`
 disconnects the panel until it reconnects). Stopping `foxglove`, or
 everything, isn't offered: it would cut the panel off. Use `alfie` in a shell
 for those.
+
+## Alfie Status panel
+
+Is Alfie OK, and what is he doing? The strip at the top gives the verdict
+(green, amber, red), the worst problem or what he's doing ("bring a soda:
+walking to the kitchen", "VR teleop", "Idle"), the room, power draw, Wi-Fi
+and an **E-STOP** button. Below it are the open issues and a card for each
+part of him: the agent (task, plan, watches, timers, what he heard and said),
+which mux source drives each body part, GR00T, navigation, the five Picos
+(how long since each last spoke, USB resets), every servo's temperature
+(lit: torque on; hover for voltage, load, position and status bits), the back
+and base, the Jetson (memory is what the kernel can give, MemAvailable) and
+the service groups. The event log keeps what changed lately: state
+transitions and every WARN/ERROR any node logged, repeats folded into one
+line. Make the panel short (under 150 px) and it shows the strip alone, with
+the open issues as chips: a status bar for any layout.
+
+Everything comes from one latched topic, `/alfie/status` (std_msgs/String,
+JSON, 1 Hz), from `health_monitor` in the `hw` group, so there is nothing to
+configure. A card whose service group is stopped says so and raises nothing:
+groups like nav and GR00T are stopped on purpose. Silence from a group that
+runs is an issue. If `/alfie/status` stops, the panel greys out and says how
+long it has been.
+
+E-STOP publishes `/alfie/estop` (std_msgs/Empty), command_mux's latched stop:
+the arms and head go limp, the base stops, the back holds. It doesn't ask
+first. The panel has no reset: press the reSpeaker button (it holds its own
+stop, so it's the one that clears it), ask Alfie, or use the Gesture Editor
+panel. If the robot doesn't confirm the stop within 2 s, the strip says so.
 
 ## Map Editor panel
 
