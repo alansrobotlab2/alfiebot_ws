@@ -246,6 +246,10 @@ prompt.
   request — including one made during a silent tool phase — supersedes the running
   turn, and the next turn is told what the listener actually heard and not to
   resume or repeat the interrupted reply.
+  The history keeps what was heard, once: a reply is usually written, and
+  recorded, well before it has been spoken, so a cut-off shortens the recorded
+  turn (its tool exchange stays) instead of adding a second one, and takes it
+  out if nothing was heard. A reply heard to the end stays as it was.
 - **One thought, two utterances.** The turn model sometimes commits half a
   sentence, and the rest arrives as a second utterance while the first is
   being answered (23% of logged turns were cancelled this way, half of them
@@ -1006,15 +1010,15 @@ hit too. Measured over HTTP with the stack down: first delta 654 → 182 ms mean
 ([`alfie_llm/mlc_llm_serve_node.py`](../alfie_llm/alfie_llm/mlc_llm_serve_node.py)),
 each of which silently breaks the feature if wrong. Bringup
 (`bringup_agent.launch.py`, `alfie_chat.py`) sets the node's
-`prefix_cache_recycling_seqs: 1`, `fork_recycled: true`, `max_history_size: 4`:
+`prefix_cache_recycling_seqs: 2`, `fork_recycled: true`, `max_history_size: 4`:
 
 | Setting | Value | Why |
 |---|---|---|
 | `--enable-debug` | **on** | Without it the server *strips* `debug_config` from requests (a `server_context` gate), so the pin is silently dropped and every first turn re-prefills cold. This is why the pin "never worked" before and the earlier warm-parent hack existed. |
 | `max_num_sequence` | **2** | rnn_state slots = `max_num_sequence + recycling_seqs`; the pinned parent counts in **neither**, so it permanently steals one. Reserve a slot (1 live stream + 1 pin) or the engine's background loop dies with `rnn_state GetFreeSlot: sequence slot is full` and requests hang. |
-| `prefix_cache_max_num_recycling_seqs` | **1** (node default 0) | Hold the finished turn so the next one continues it. Before the 2026-11-28 engine fix a held prior turn *preempted* the pin-fork and sent distinct first turns down a slow path (measured **~1.87 s vs ~0.31 s**), which is why it used to be 0. Never `-1`: that sizes 0 KV slots and the engine reload deadlocks. |
+| `prefix_cache_max_num_recycling_seqs` | **2** (node default 0) | Hold the last two finished turns so the next one continues one of them. Two, because after he is cut off while speaking, the history holds only what was heard of the reply, so the last turn no longer matches and only the one before it does (worked out from a week of logs: next first token ~0.55 s, 1.4 s with one; ~250 MB). 2 needs an engine built 2026-12-17 or later; older ones evict the wrong one. Before the 2026-11-28 engine fix a held prior turn *preempted* the pin-fork and sent distinct first turns down a slow path (measured **~1.87 s vs ~0.31 s**), which is why it used to be 0. Never `-1`: that sizes 0 KV slots and the engine reload deadlocks. |
 | `fork_recycled` | **on** (node default off) | Sets `MLC_PREFIX_CACHE_FORK_RECYCLED`: the continuation is a fork rather than an in-place extension, so a turn cut off by a barge-in does not take the conversation's cache with it (next turn 155 ms vs 1004 ms to first token). Needs `max_num_sequence + recycling_seqs` ≥ 3: pin + parent + child. |
-| `max_history_size` | **4** (node default 16) | Sizes the rnn_state history ring that bounds a fork's rollback, ~61 MB per step for each of the 3 sequence slots. 4 is only valid with the agent's `pin_prefix_only` (nothing to roll back; 2.4 GB less GPU memory, ~16 ms less TTFT, measured 2026-12-08). With the `[system, 'hi']` pin anything under 14 (8 included) silently prefills every first turn cold. Change the two together, agent first. |
+| `max_history_size` | **4** (node default 16) | Sizes the rnn_state history ring that bounds a fork's rollback, ~61 MB per step for each of the 4 sequence slots. 4 is only valid with the agent's `pin_prefix_only` (nothing to roll back; 2.4 GB less GPU memory, ~16 ms less TTFT, measured 2026-12-08). With the `[system, 'hi']` pin anything under 14 (8 included) silently prefills every first turn cold. Change the two together, agent first. |
 
 **Pin the *base* prompt, not the per-episode one** — there is no unpin API, so
 pinning a changing prompt each episode would leak rnn_state slots until the

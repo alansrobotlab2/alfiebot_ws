@@ -515,7 +515,7 @@ class AgentNode(Node):
         self._active_text = ''      # what the user asked in the active turn
         self._active_who = None     # participants.Speaker of the active turn
         self._active_end = 0.0      # wall-clock end of that utterance
-        self._active_recorded = False  # the active turn's pair is in the history
+        self._active_record = None  # what that turn put in the history (_record_turn)
         self._active_tools = False  # the active turn has called a tool
         self._filler_said = []      # fillers of the active turn (not its reply)
         self._lost = 0              # replies in a row that said "I don't follow"
@@ -1066,7 +1066,7 @@ class AgentNode(Node):
         self._in_tools = False
         self._fillers = 0
         self._filler_said = []
-        self._active_recorded = False
+        self._active_record = None
         self._active_tools = False
         self._heard = []
         self._reply_said = []
@@ -1083,6 +1083,10 @@ class AgentNode(Node):
         ``merged``: its request is being joined to the utterance that
         followed (_unheard_request), so nothing of it is kept: no interrupt
         note, and its unheard reply comes back out of the history.
+
+        A turn still generating is not in the history yet: what was heard of
+        it goes in here. One that finished is (_record_turn), and is cut down
+        to what was heard, not added a second time.
         """
         with self._lock:
             self._turn += 1
@@ -1093,9 +1097,8 @@ class AgentNode(Node):
         heard = ' '.join(self._heard).strip()
         if merged:
             with self._lock:
-                t = self._episode_turns
-                if self._active_recorded and len(t) >= 2 and t[-2]['content'] == text:
-                    del t[-2:]
+                if self._active_record is not None:
+                    self._replace_recorded(None)
                     self._last_reply = ''
         elif self._said_any or self._turn_running:
             if heard:
@@ -1112,8 +1115,10 @@ class AgentNode(Node):
             # the model imitates its own past turns and starts *saying* the
             # marker; the interrupt note above already explains the cut-off.
             # Nothing heard -> no pair (turns must stay user/assistant pairs).
-            if heard:
-                with self._lock:
+            with self._lock:
+                if self._active_record is not None:
+                    self._cut_recorded(heard)
+                elif heard:
                     self._episode_turns.append(user_turn(text, who))
                     self._episode_turns.append(
                         {"role": "assistant", "content": heard + '—'})
@@ -1127,6 +1132,59 @@ class AgentNode(Node):
         self._turn_running = False
         self._timeline = None
         self.publish_generating(False)
+
+    def _record_turn(self, my_turn, pair, group, clauses, final):
+        """Put a finished turn in the history; False if it was cancelled first.
+
+        ``pair``: its (user, assistant) entries for the clean transcript;
+        ``group``: its messages as the model saw them; ``clauses``: the reply
+        as it is spoken, those from ``final`` on belonging to the last message
+        (the ones before it were said ahead of a tool call).
+        """
+        with self._lock:
+            if my_turn != self._turn:
+                return False    # _cancel_active has already recorded what was heard
+            # Bound active depth by tokens, not a fixed pair count.
+            self._episode_turns = harness.budget_trim(
+                self._episode_turns + list(pair), self.active_token_budget)
+            self._episode_model_groups = harness.budget_trim_groups(
+                self._episode_model_groups + [group], self.active_token_budget)
+            self._active_record = (pair, group, clauses, final)
+        return True
+
+    def _replace_recorded(self, text, final_text=''):
+        """Change the active turn's reply in the history to ``text`` (and the
+        last message the model sees to ``final_text``), or with None take the
+        turn out. Nothing happens if the history was reset since. Holds _lock."""
+        pair, group = self._active_record[:2]
+        turns, groups = self._episode_turns, self._episode_model_groups
+        if turns and turns[-1] is pair[1]:
+            turns[-2:] = [] if text is None else [
+                pair[0], {"role": "assistant", "content": text}]
+        if groups and groups[-1] is group:
+            groups[-1:] = [] if text is None else [
+                group[:-1] + [{"role": "assistant", "content": final_text}]]
+
+    def _cut_recorded(self, heard):
+        """Cut the finished active turn in the history down to what was heard.
+
+        Its tool exchange stays: the tools did run. Holds _lock."""
+        _pair, group, clauses, final = self._active_record
+        n = 0       # clauses of the reply heard; fillers are in _heard too
+        for h in self._heard:
+            if n < len(clauses) and strip_voice_tags(h) == clauses[n]:
+                n += 1
+        if n == len(clauses):
+            return              # heard to the end
+        if n:
+            text = ' '.join(clauses[:n])
+            self._replace_recorded(text + '—', (' '.join(clauses[final:n]) or text) + '—')
+        elif heard:             # only a filler
+            self._replace_recorded(heard + '—', heard + '—')
+        elif len(group) <= 2:
+            self._replace_recorded(None)
+        # else: nothing heard, but a tool ran. It stays whole, so that he knows
+        # what he did; the interrupt note says that the reply went unheard.
 
     def _say(self, clause, turn_id, filler=False, style=''):
         """Publish one clause of ``turn_id``'s reply to TTS, in ``style`` (the
@@ -1259,6 +1317,7 @@ class AgentNode(Node):
                            history=history, prefetch=st)
         clauses = ClauseStream()
         spoken = []
+        final = [0]    # clauses said before the last generation (ahead of a tool call)
         style = ['']   # set by a <style:...> marker, kept for the rest of the reply
         struck = ['']      # a second "I don't follow" in a row: unsaid, and he leaves
         # Web or relayed content entered the turn: its text may not move the
@@ -1295,6 +1354,7 @@ class AgentNode(Node):
         def on_tool(name):
             # Whatever the model said before the call is heard before it runs.
             say_all(clauses.flush())
+            final[0] = len(spoken)
             if name in tools.TAINTING_TOOLS:
                 tainted[0] = True
             if self._active_turn == my_turn:
@@ -1354,21 +1414,17 @@ class AgentNode(Node):
         # tags left there multiply.
         said = strip_voice_tags(take_style(raw)[1])
         if said:
+            if transcript.get("messages") and not transcript.get("tainted"):
+                group = transcript["messages"]
+            else:
+                group = [{"role": "user", "content": model_text},
+                         {"role": "assistant", "content": said}]
+                final[0] = 0    # the one message holds all that was said
+            if not self._record_turn(
+                    my_turn, (user_turn(text, who), {"role": "assistant", "content": said}),
+                    group, [strip_voice_tags(c) for c in spoken], final[0]):
+                return
             self._last_reply = said
-            with self._lock:
-                self._episode_turns.append(user_turn(text, who))
-                self._episode_turns.append({"role": "assistant", "content": said})
-                # Bound active depth by tokens, not a fixed pair count.
-                self._episode_turns = harness.budget_trim(
-                    self._episode_turns, self.active_token_budget)
-                if transcript.get("messages") and not transcript.get("tainted"):
-                    group = transcript["messages"]
-                else:
-                    group = [{"role": "user", "content": model_text},
-                             {"role": "assistant", "content": said}]
-                self._episode_model_groups = harness.budget_trim_groups(
-                    self._episode_model_groups + [group], self.active_token_budget)
-            self._active_recorded = True
             self.get_logger().info(f'Reply: {raw}')
             self._lost = self._lost + 1 if convo.is_lost_reply(said) else 0
             if 0 < self.lost_limit <= self._lost:

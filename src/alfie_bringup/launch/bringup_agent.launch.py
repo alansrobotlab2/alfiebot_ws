@@ -54,7 +54,13 @@ def generate_launch_description():
             # ONLY valid with the agent's pin_prefix_only below: with the old
             # [system, 'hi'] pin, anything under 14 silently sends the first
             # turn of every conversation cold. Change the two together.
-            parameters=[{'prefix_cache_recycling_seqs': 1,
+            # recycling 2: after he is cut off while speaking, the history holds
+            # only what was heard of the reply, so the last sequence no longer
+            # matches; the one before it does. Worked out from the logs of
+            # 12-10..12-16: first token of the next turn ~0.55 s, 1.4 s with 1.
+            # Costs ~250 MB, and needs an mlc-llm engine built 2026-12-17 or later:
+            # older ones evict the wrong one of the two and gain nothing.
+            parameters=[{'prefix_cache_recycling_seqs': 2,
                          'fork_recycled': True,
                          'max_history_size': 4}],
             # GPU share while other models are busy (alfie_bringup/gpu_priority.py).
