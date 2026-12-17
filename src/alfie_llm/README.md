@@ -129,6 +129,22 @@ from the directory; keep it intact. Other builds in `dist/` can be selected
 with `model` and `model_lib`, as long as both come from the same build (a
 `_fused` lib looks up tensor names that only exist in `_fused` weights).
 
+### Vision
+
+`dist/qwen4-35B-A3B-q4f16_1-dt-vl` is the same model with its vision tower. It
+answers text the same way and also takes pictures. Which of the two is served is
+the whole switch; bringup serves the vision one (`VISION` in
+`bringup_agent.launch.py`, which also sets the agent's `llm_vision`).
+
+- It costs 0.86 GB more GPU memory, and about 1 GB more once it has seen
+  pictures. Its weights are hard links to the text-only directory's: never edit
+  a `.bin` file in place in either.
+- Pictures are `image_url` parts with a `data:` URL, in user messages only; put
+  text after the last one (a prompt that ends in a picture is not cached), and
+  send the same bytes again on later turns.
+- Needs an mlc-llm engine built 2026-12-17 or later. How to build it, limits and
+  timings: `~/mlc-llm/vision_serving.md`.
+
 `scripts/convert.sh <Author/Model> <quantization>` is the generic MLC
 conversion: it clones the Hugging Face repo, then runs `mlc_llm convert_weight`,
 `gen_config` (`--max-batch-size 1 --context-window-size 16536 --conv-template

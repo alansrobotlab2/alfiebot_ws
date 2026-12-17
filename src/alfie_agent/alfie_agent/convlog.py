@@ -21,7 +21,8 @@ event kind), ``t`` (wall-clock seconds) and, where it belongs to a turn,
 
 It lives outside the vault (default ``~/.alfie_agent/conversations``, mode
 700/600): it holds who was recognized by voice and face, and the vault may be
-shared. Files older than ``keep_days`` are deleted when the log starts and
+shared. Pictures the model was shown are not kept, only their size
+(picture.redact). Files older than ``keep_days`` are deleted when the log starts and
 then once a day (`purge`).
 
 Logging is best-effort: a failed write is reported once and never breaks a
@@ -33,6 +34,8 @@ import shutil
 import threading
 import time
 from pathlib import Path
+
+from alfie_agent import picture
 
 
 class ConvLog:
@@ -114,7 +117,8 @@ class ConvLog:
                     os.chmod(self.root, 0o700)
                 new = not path.exists()
                 with open(path, 'a', encoding='utf-8') as f:
-                    f.write(json.dumps(record, ensure_ascii=False, default=str) + '\n')
+                    f.write(json.dumps(picture.redact(record), ensure_ascii=False,
+                                       default=str) + '\n')
                 if new:
                     os.chmod(path, 0o600)
                 self._failed = False

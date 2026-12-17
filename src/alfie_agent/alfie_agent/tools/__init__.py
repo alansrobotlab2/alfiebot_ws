@@ -44,9 +44,11 @@ _dispatch = {}
 def configure(vault_root, qmd_url=None, qmd_skip_rerank=False, room_url=None,
               see_detect=None, estop_reset=None, memory_max_bytes=1500,
               body=None, weather_location="", weather_units="fahrenheit",
-              lloyd_url="", lloyd_timeout=90.0, skills=None, people_backend=None):
+              lloyd_url="", lloyd_timeout=90.0, skills=None, people_backend=None,
+              see_picture=None):
     """Configure the underlying tool modules (vault root, QMD + room service URLs,
     the on-demand vision `detect` callback for `look`/`turn_head`, the
+    `see_picture` callback for `look` when the LLM can see, the
     `estop_reset` callback for `clear_estop`, the MEMORY.md byte cap, the
     ROS-side `body` and the `skills` registry for the robot tools, weather
     defaults and lloyd's URL)."""
@@ -58,7 +60,7 @@ def configure(vault_root, qmd_url=None, qmd_skip_rerank=False, room_url=None,
     people.configure(people_backend)
     qmd_search.configure(qmd_url, skip_rerank=qmd_skip_rerank)
     room.configure(room_url, body=body)
-    see.configure(detect=see_detect)
+    see.configure(detect=see_detect, picture=see_picture)
     estop.configure(reset=estop_reset)
 
 

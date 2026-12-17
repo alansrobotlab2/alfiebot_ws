@@ -24,10 +24,16 @@ as it streams (``SpokenFilter`` keeps ``<think>`` and ``<tool_call>`` blocks
 out of it), so the caller can speak while the model writes — including text the
 model says *before* a tool call ("Let me look."), which is heard before the
 tool runs. ``on_tool(name)`` fires just before each tool executes.
+
+Pictures: a tool result may carry a JPEG (picture.py). It is taken out of the
+result before that is logged or sent, and follows the tool messages as a user
+message, the only role the server accepts pictures in.
 """
 import json
 import re
 import time
+
+from alfie_agent import picture
 
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
@@ -228,9 +234,14 @@ def _tool_result_messages(pairs):
             for _name, result in pairs]
 
 
-def approx_tokens(text):
-    """Cheap token estimate (~4 chars/token) — no tokenizer needed on-device."""
-    return max(1, len(text or "") // 4)
+def approx_tokens(content):
+    """Cheap token estimate (~4 chars/token) — no tokenizer needed on-device.
+
+    ``content`` is a message's: text, or a list of text and picture parts."""
+    if isinstance(content, (list, tuple)):
+        return max(1, sum(approx_tokens(p.get("text", "")) if p.get("type") == "text"
+                          else picture.TOKENS for p in content))
+    return max(1, len(content or "") // 4)
 
 
 def budget_trim(turns, max_tokens):
@@ -492,7 +503,7 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
         # Record the model's tool-call turn (trimmed, as Qwen4's template does
         # with history), then run the tools and feed back one `tool` message each.
         messages.append({"role": "assistant", "content": raw.strip()})
-        pairs = []
+        pairs, pictures = [], []
         for call in calls:
             if not is_current():
                 return None
@@ -521,12 +532,17 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
                 result = call_tool(name, call["arguments"])
             except Exception as e:  # tools shouldn't raise, but never crash a turn
                 result = {"error": f"tool {name} raised: {e}"}
+            jpeg = result.pop(picture.KEY, None) if isinstance(result, dict) else None
+            if jpeg:
+                pictures.append(jpeg)
             note('tool', name=name, args=call["arguments"], result=result,
                  s=round(time.monotonic() - t_tool, 3))
             if name in taint_tools:
                 tainted = True
             pairs.append((name, result))
         messages.extend(_tool_result_messages(pairs))
+        if pictures:
+            messages.append(picture.message(pictures))
 
     # Budget exhausted — force a final, tool-free spoken answer.
     if not is_current():

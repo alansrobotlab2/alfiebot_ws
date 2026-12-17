@@ -85,7 +85,7 @@ from alfie_msgs.srv import Detect, EnrollFace, EnrollSpeaker, RenamePerson
 from std_srvs.srv import Trigger
 
 from alfie_agent import conversation as convo
-from alfie_agent import activity, harness, head_motion, memory, prompt_builder, tools
+from alfie_agent import activity, harness, head_motion, memory, picture, prompt_builder, tools
 from alfie_agent import plan as plans
 from alfie_agent.ambient import Ambient, where as where_in_view
 from alfie_agent.attention import Attention, FaceObs
@@ -177,6 +177,10 @@ class AgentNode(Node):
         # prompt and may warm the model, so keep it generous).
         self._nanoowl_timeout = float(
             self.declare_parameter('nanoowl_timeout', 10.0).value)
+        # llm_vision: the LLM served can see (alfie_llm README "Vision"), so
+        # `look` hands it the camera picture too. Set it together with the
+        # server's model: a text-only one refuses pictures.
+        self.llm_vision = bool(self.declare_parameter('llm_vision', False).value)
         # clear_estop refuses until the latch has been held this long, so Alfie
         # can't clear it on hearing its own "E-stop engaged" announcement, and
         # someone has had a moment to look at the robot first.
@@ -408,6 +412,7 @@ class AgentNode(Node):
         tools.configure(self.vault_root, qmd_url=qmd_url,
                         qmd_skip_rerank=qmd_skip_rerank, room_url=room_url,
                         see_detect=self._nanoowl_detect,
+                        see_picture=self._look_picture if self.llm_vision else None,
                         estop_reset=self._estop_reset,
                         memory_max_bytes=memory_max_bytes,
                         body=self.body, skills=self.skills,
@@ -1773,6 +1778,25 @@ class AgentNode(Node):
                     self._turn += 1      # a plan's step is thinking: it starts over
         else:
             self._announcements.append((text, note) if note else text)
+
+    def _look_picture(self):
+        """What the left eye sees now as the LLM gets it (picture.py), or None."""
+        t0 = time.monotonic()
+        try:
+            frame = self._grab_frame()
+            t1 = time.monotonic()
+            jpeg = picture.prepare(frame)
+        except Exception as e:   # noqa: BLE001 - `look` still has the detector
+            self.get_logger().warn(f'look: no picture: {e}')
+            return None
+        if jpeg is None:
+            self.get_logger().warn('look: no picture: no camera frame' if not frame
+                                   else 'look: no picture: unreadable frame')
+            return None
+        self.get_logger().info(
+            f'look: picture {len(jpeg) // 1024} KB, frame {t1 - t0:.2f}s, '
+            f'scaled {time.monotonic() - t1:.2f}s')
+        return jpeg
 
     def _grab_frame(self, timeout_s=2.0):
         """One JPEG of what the left eye sees now, or None (worker threads only)."""

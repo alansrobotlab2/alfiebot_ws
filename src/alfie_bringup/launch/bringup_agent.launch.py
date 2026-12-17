@@ -15,6 +15,12 @@ from launch_ros.actions import Node
 from alfie_bringup import agent_settings
 from alfie_bringup.gpu_priority import gpu_priority_env
 
+# The LLM can see: `look` hands it the camera picture as well as the detector's
+# list. False serves the text-only build, ~0.9 GB less GPU memory. Either way
+# `alfie restart agent` applies it (alfie_llm README "Vision").
+VISION = True
+LLM_DIR = 'dist/qwen4-35B-A3B-q4f16_1-dt' + ('-vl' if VISION else '')
+
 
 def generate_launch_description():
     return LaunchDescription([
@@ -60,7 +66,9 @@ def generate_launch_description():
             # 12-10..12-16: first token of the next turn ~0.55 s, 1.4 s with 1.
             # Costs ~250 MB, and needs an mlc-llm engine built 2026-12-17 or later:
             # older ones evict the wrong one of the two and gain nothing.
-            parameters=[{'prefix_cache_recycling_seqs': 2,
+            parameters=[{'model': LLM_DIR,
+                         'model_lib': f'{LLM_DIR}/lib.so',
+                         'prefix_cache_recycling_seqs': 2,
                          'fork_recycled': True,
                          'max_history_size': 4}],
             # GPU share while other models are busy (alfie_bringup/gpu_priority.py).
@@ -89,6 +97,8 @@ def generate_launch_description():
                          'warm_episode': True,
                          # Pairs with the LLM's max_history_size above.
                          'pin_prefix_only': True,
+                         # Pairs with the LLM's model above.
+                         'llm_vision': VISION,
                          # ~/.alfie_agent/settings.yaml: weather location, where
                          # messages go, lloyd (private, so not in git).
                          **agent_settings.load()}],

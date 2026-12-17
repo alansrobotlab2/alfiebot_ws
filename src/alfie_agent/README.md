@@ -73,7 +73,8 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
     curated `alfie/MEMORY.md` (byte-capped, injection-screened).
   - `facts.py` — lloyd-format fact files and the read-only `fact_get`.
   - `clock.py`, `calc.py`, `see.py`, `estop.py` — `current_datetime`,
-    `calculate`, `look`, `clear_estop`.
+    `calculate`, `look`, `clear_estop`. With `llm_vision`, `look` also shows the
+    model the camera picture ([What he sees](#what-he-sees)).
   - `room.py` — `learn_room`, `identify_room`, `forget_room`, `list_rooms` over
     the alfie_room service (`room_url`, default `http://localhost:8182/`).
     Learning sweeps the head 0 to -180, then back
@@ -163,6 +164,7 @@ prompt.
 | `qmd_url` | `http://localhost:8181/query` | QMD search daemon |
 | `qmd_skip_rerank` | `true` | skip the cross-encoder reranker (unneeded in agent use; much faster on CPU) |
 | `room_url` | `http://localhost:8182/` | alfie_room room-recognition HTTP service |
+| `llm_vision` | `False` | the LLM served can see: `look` shows it the camera picture too ([What he sees](#what-he-sees)); bringup turns it on together with the vision build |
 | `nanoowl_service` / `nanoowl_timeout` | `nanoowl/detect` / `10.0` | on-demand detector service and its time budget (s) |
 | `estop_reset_min_hold_sec` | `5.0` | `clear_estop` refuses until the latch has been held this long |
 | `max_tool_iters` | `4` | max tool round-trips per turn |
@@ -753,6 +755,11 @@ tools added that day (body, timer, task, weather, web, lloyd) took ~350 tokens
 of the pinned base prompt (~1370 total, 23 tools then).
 The set has since grown to 40 requests (39/40 on 2026-12-04, see `harness.py`
 above).
+On 2026-12-17, with 56 requests and the system prompt pinned first as the agent
+does: text-only model 50/56, vision model 50/56, vision model with the `look`
+wording that goes with pictures 49/56. Each differs from the next by one request,
+a different one each time. "Hey, look over here" misses in all three (`look`
+instead of `turn_head`); with the picture wording he at least turns afterwards.
 
 ## Speaker ID
 
@@ -877,6 +884,28 @@ utterance it weighs the voice (speaker ID), the face the speech came from
   comes out wrong.
 
 The roster lasts one conversation.
+
+## What he sees
+
+`look` runs one NanoOWL detection: names, rough positions, distances. With
+`llm_vision` (on in bringup; needs the LLM's vision build, alfie_llm README
+"Vision") it also hands the model the picture, so he can tell colours, count,
+read, and say what is going on.
+
+- The left eye's full frame (`stereo_camera/left_full`, 800x582) is scaled to
+  704x512, 352 tokens (`picture.py`). Bigger is much slower to read.
+- The server takes pictures in user messages only, so the harness takes the
+  picture out of the tool result and adds it as a user message after the tool
+  results, with a note saying what it is (`picture.NOTE`).
+- With `faithful_history` the picture stays in the conversation, byte for byte:
+  the server's prefix cache goes by its contents. It counts against
+  `active_token_budget`. A turn that read web or lloyd content is stored clean,
+  without its pictures, and so is the memory summary.
+- No frame, or no detector: `look` answers with the other one.
+- Pictures never leave the robot and are not in the conversation log, only their
+  size is.
+- Everything that moves him still goes by the detector, depth and the maps. The
+  model can describe a picture wrongly and sound sure of it.
 
 ## Conversation log
 
@@ -1044,7 +1073,7 @@ unpinned warm-up.
   zones, seen objects), `nav2_msgs`, `rtabmap_msgs`, `tf2_ros`; `alfie_gestures`
   for body gestures (optional at run time: without it only head gestures)
 - `requests` (LLM stream and QMD client), `yaml` (fact-file frontmatter, skill
-  files) and `numpy` (depth while looking)
+  files), `numpy` (depth while looking) and `cv2` (the picture for the LLM)
 - `ddgs` and `trafilatura` for the web tools, user-installed and pinned to the
   system's existing lxml / urllib3 / dateutil so nothing ROS uses is shadowed:
   ```bash
@@ -1155,6 +1184,7 @@ machines (it is not today: `~/obsidian` here is Alfie's own), and a WAL-mode
 SQLite file should arrive as a backup-API snapshot, not a file-sync copy; plus
 autonomy/workers, and inner voice (email, calendar and Discord go
 through `ask_lloyd`). Body: base motion outside Nav2 (the mux has no `agent`
-source on the base; errands drive through Nav2), stereo distance for `look`. A scene-describing vision model was tried on
-2026-12-15 (0.8B, 4.7 GB) and left out: NanoOWL covers what he needs. The tool-module
+source on the base; errands drive through Nav2), stereo distance for `look`. A separate scene-describing vision model was tried on
+2026-12-15 (0.8B, 4.7 GB) and left out; since 2026-12-17 the LLM itself can see
+([What he sees](#what-he-sees)). The tool-module
 interface is kept MCP-shaped so these can be added incrementally.

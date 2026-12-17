@@ -11,9 +11,18 @@ agent_node owns the ROS I/O and wires this module via ``configure(detect=...)``,
 where ``detect(prompt) -> snapshot dict`` performs the service call. If the
 detector isn't running, ``detect`` returns an ``{"error": ...}`` dict (or None)
 and this tool surfaces it cleanly, so a missing vision node never crashes a turn.
+
+When the language model served can see (agent parameter ``llm_vision``),
+``picture()`` is wired too and `look` also returns the camera picture itself
+(picture.py): the detector's list gives places and distances, the picture the
+rest (colours, counts, writing, what is going on). Either one alone will do.
 """
+import threading
+
+from alfie_agent import picture as pic
 
 _detect = None
+_picture = None
 
 _MAX_OBJECTS = 12      # cap the list handed back to the LLM
 
@@ -25,12 +34,15 @@ GENERAL_PROMPT = ('a person, a dog, a cat, a chair, a couch, a table, a desk, a 
                   'a pillow, a shoe, a toy, a plant, a picture on the wall, a Christmas tree, '
                   'a trash can')
 GENERAL_SCORE = 0.2
+_PICTURE_WAIT_S = 3.0
 
 
-def configure(detect=None):
-    """Wire the tool to the ROS side. ``detect(prompt) -> snapshot dict|error``."""
-    global _detect
+def configure(detect=None, picture=None):
+    """Wire the tool to the ROS side. ``detect(prompt) -> snapshot dict|error``;
+    ``picture() -> JPEG bytes or None``, only with a model that can see."""
+    global _detect, _picture
     _detect = detect
+    _picture = picture
 
 
 def _err(msg):
@@ -98,6 +110,27 @@ def _snapshot_to_result(snap, looked_for=None):
 
 
 def _look(params):
+    if _picture is None:
+        return _look_detector(params)
+    # Both at once: each waits for something else (a frame, the detector).
+    got = []
+    worker = threading.Thread(target=lambda: got.append(_picture()), daemon=True)
+    worker.start()
+    result = _look_detector(params)
+    worker.join(_PICTURE_WAIT_S)
+    jpeg = got[0] if got else None
+    if not jpeg:
+        return {**result, "note": "The camera picture didn't arrive; this is only the "
+                                  "detector's list."}
+    if result.get("error"):
+        result = {"detector": result["error"]}
+    elif not result["seeing"]:
+        # "Nothing matching in view" would be taken for an answer.
+        result["summary"] = "The detector picked nothing out; go by the picture."
+    return {**result, pic.KEY: jpeg}
+
+
+def _look_detector(params):
     params = params or {}
     if _detect is None:
         return _err("vision isn't available right now (detector not running).")
@@ -144,11 +177,25 @@ _TOOLS = [
     },
 ]
 
+# What the tool says of itself when it returns a picture as well.
+_PICTURE_DESCRIPTION = (
+    "Look through your camera right now (does not move your head): you get the "
+    "picture itself, and a list of objects picked out of it with a rough position "
+    "(left/ahead/right) and distance (close/mid-range/far). Use it for any "
+    "question about what is in front of you: 'what/who do you see?', 'what am I "
+    "holding?', 'is there a ...?', colours, counting, reading something, what "
+    "someone is doing; never guess. Pass look_for to pick out specific things by "
+    "name (e.g. 'a red mug, a laptop'). An earlier picture is how it was then: use "
+    "it for questions about that moment, and look again when things may have "
+    "changed. Takes a moment.")
+
 _HANDLERS = {"look": _look}
 
 
 def list_tools():
-    return list(_TOOLS)
+    if _picture is None:
+        return list(_TOOLS)
+    return [{**t, "description": _PICTURE_DESCRIPTION} for t in _TOOLS]
 
 
 def call_tool(name, arguments):
