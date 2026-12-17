@@ -2,7 +2,8 @@ import math
 
 import numpy as np
 
-from alfie_depth.depth_filter_node import (arm_mask, body_mask, dark_mask, edge_mask, floor_band, quat_matrix,
+from alfie_depth.depth_filter_node import (StampPairer, arm_mask, body_mask, dark_mask, edge_mask,
+                                           ess_gate_mask, floor_band, match_size, quat_matrix,
                                            rotation_angle, voxel_points)
 
 
@@ -210,3 +211,73 @@ def test_arm_mask_drops_a_forearm_held_forward_and_keeps_the_rest():
 def test_arm_mask_without_arms_is_empty():
     z = np.ones((10, 10), np.float32)
     assert not arm_mask(z, (10.0, 10.0, 5.0, 5.0), np.eye(3), (0, 0, 0), [], 0.09).any()
+
+
+def test_match_size_averages_the_valid_pixels_under_each_one():
+    e = np.array([[1.0, 3.0, 0.0, 0.0],
+                  [np.nan, 2.0, 0.0, 0.0]], np.float32)
+    m = match_size(e, (1, 2))
+    assert m.shape == (1, 2)
+    assert abs(m[0, 0] - 2.0) < 1e-5           # mean of 1, 3, 2; the NaN ignored
+    assert m[0, 1] == 0.0                      # nothing valid there
+
+
+def test_match_size_leaves_the_same_size_alone_but_for_nan():
+    e = np.array([[np.nan, 2.0], [0.0, 3.0]], np.float32)
+    assert match_size(e, (2, 2)).tolist() == [[0.0, 2.0], [0.0, 3.0]]
+
+
+def test_ess_gate_keeps_agreement_and_drops_the_rest():
+    z = np.full((2, 3), 2.0, np.float32)
+    z[1, 2] = 0.0                              # invalid in Fast-FS: never "removed"
+    light = np.array([[2.1, 3.0, 2.1],         # 5 % off: agrees; 50 % off: does not
+                      [0.0, 2.1, 2.1]], np.float32)     # not confident: nothing backs it
+    want = [[False, True, False], [True, False, False]]
+    assert ess_gate_mask(z, light, 0.10).tolist() == want
+    full = np.repeat(np.repeat(light, 2, 0), 2, 1)      # the 960x576 ESS
+    assert ess_gate_mask(z, full, 0.10).tolist() == want
+
+
+def test_ess_gate_drops_an_invented_surface_in_the_dark():
+    # Fast-FS puts a dark floor 75 cm up (half the distance); ESS has nothing there.
+    z = floor_depth(288, 480, 150.0) * 0.5
+    bad = ess_gate_mask(z, np.zeros((288, 480), np.float32), 0.10)
+    assert bad[z > 0].all()
+
+
+DEPTH, ESS = 0, 1
+
+
+def test_pairer_takes_either_order_of_arrival():
+    p = StampPairer()
+    assert p.add(ESS, 1, 'e1') is None
+    assert p.add(DEPTH, 1, 'd1') == ('d1', 'e1')
+    assert p.add(DEPTH, 2, 'd2') is None
+    assert p.add(ESS, 2, 'e2') == ('d2', 'e2')
+    assert p.dropped == 0
+
+
+def test_pairer_never_goes_back_in_time():
+    # ESS of frame 1 comes after frame 2 is out: depth went 2, then 1 (2026-12-16)
+    p = StampPairer()
+    p.add(DEPTH, 1, 'd1')
+    p.add(ESS, 2, 'e2')
+    assert p.add(DEPTH, 2, 'd2') == ('d2', 'e2')
+    assert p.add(ESS, 1, 'e1') is None
+    assert p.add(DEPTH, 1, 'd1 again') is None
+    assert p.add(DEPTH, 3, 'd3') is None and p.add(ESS, 3, 'e3') == ('d3', 'e3')
+
+
+def test_pairer_lets_nothing_through_without_ess_and_does_not_grow():
+    p = StampPairer(keep=4)
+    assert all(p.add(DEPTH, k, k) is None for k in range(100))
+    assert p.dropped == 96 and len(p._waiting[DEPTH]) == 4
+    assert p.add(ESS, 99, 'e') == (99, 'e')     # ESS is back
+    assert p.dropped == 99 and not p._waiting[DEPTH]
+
+
+def test_pairer_counts_depth_frames_only():
+    p = StampPairer(keep=2)
+    for k in range(10):
+        p.add(ESS, k, k)
+    assert p.dropped == 0

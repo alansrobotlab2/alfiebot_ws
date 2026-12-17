@@ -637,13 +637,13 @@ def create_health_checks() -> Dict[str, HealthCheck]:
     
     health_checks['jetson_cpu_temp'] = TemperatureMonitor(
         name='Jetson CPU Temp',
-        warn_temp=70.0,
+        warn_temp=75.0,
         critical_temp=85.0
     )
     
     health_checks['jetson_gpu_temp'] = TemperatureMonitor(
         name='Jetson GPU Temp',
-        warn_temp=70.0,
+        warn_temp=75.0,
         critical_temp=85.0
     )
     

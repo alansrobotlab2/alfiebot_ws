@@ -2,10 +2,12 @@
 """Hold Alfie's head at a fixed pose, for looking at depth in Foxglove.
 
     python3 src/alfie_depth/scripts/head_pose.py                 # 15 deg down, straight ahead
-    python3 src/alfie_depth/scripts/head_pose.py --pitch 25 --yaw -20 --duration 60
+    python3 src/alfie_depth/scripts/head_pose.py --pitch 25 --yaw -20 --duration 60   # 20 deg to his left
 
-Pitch is positive DOWN, yaw positive to Alfie's LEFT (head_pitch_joint and
+Pitch is positive DOWN, yaw positive to Alfie's RIGHT (head_pitch_joint and
 head_yaw_joint conventions; the joint states read the same as the servos).
+Checked 2026-12-16: --yaw 40 put the camera's axis toward base_footprint -y
+in TF, and the doorway ahead moved to the left of the image.
 Publishes on the command_mux head input `--source` (default agent, priority 30:
 above idle's wandering, below nav, GR00T and VR, so those still take over).
 Hold lasts until Ctrl+C or --duration; on exit idle gets the head back after the
@@ -27,7 +29,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--pitch', type=float, default=15.0, help='degrees, + = down (default 15)')
-    ap.add_argument('--yaw', type=float, default=0.0, help='degrees, + = left (default 0)')
+    ap.add_argument('--yaw', type=float, default=0.0, help='degrees, + = right (default 0)')
     ap.add_argument('--roll', type=float, default=0.0, help='degrees (default 0)')
     ap.add_argument('--duration', type=float, default=0.0, help='seconds; 0 = until Ctrl+C')
     ap.add_argument('--source', default='agent', help='command_mux head source (default agent)')

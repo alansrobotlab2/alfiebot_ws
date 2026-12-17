@@ -2,7 +2,7 @@
 its supervisor, and gpu_mode, which tells it (and the perception nodes) when
 something more important needs the GPU.
 
-Fast-FoundationStereo on the full-resolution eyes (paused while GR00T drives,
+Fast-FoundationStereo gated by ESS on the full-resolution eyes (paused while GR00T drives,
 slower while Alfie talks or stands idle: alfie_bringup gpu_mode.py), ~3 GB,
 first in line for the OOM killer. The supervisor restarts the whole pipeline after a container crash
 (launch respawn would bring the container back without its components).

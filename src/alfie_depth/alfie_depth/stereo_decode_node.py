@@ -34,6 +34,7 @@ from std_msgs.msg import Bool, String
 from alfie_bringup.stereo_camera_info_pub import load_camera_info
 from alfie_bringup.gpu_mode import ATTENDING, IDLE, REPLYING, ModeFollower
 from alfie_bringup.groot_busy import GrootBusy
+from alfie_bringup.spin import spin
 from alfie_depth.urdf_geometry import stereo_baseline_m
 
 PAIR_TOLERANCE_S = 0.010  # eyes are ~1 ms apart; frame period is 33 ms
@@ -264,7 +265,7 @@ def main(args=None):
     rclpy.init(args=args)
     node = StereoDecodeNode()
     try:
-        rclpy.spin(node)
+        spin(node)
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:

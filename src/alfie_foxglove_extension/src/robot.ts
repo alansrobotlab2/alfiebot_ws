@@ -87,3 +87,9 @@ export const MAP_EDITOR_REPLY_TOPIC = "/alfie/nav/map_editor/reply";
 export const MAP_EDITOR_POSE_TOPIC = "/alfie/nav/map_editor/pose";
 /** The localizer (alfie_nav): does he know where he is, std_msgs/String JSON, latched. */
 export const LOCALIZATION_TOPIC = "/alfie/nav/localization";
+
+/** health_monitor (alfie_bringup, hw group): std_msgs/String JSON, latched, 1 Hz. */
+export const STATUS_TOPIC = "/alfie/status";
+
+/** command_mux's latched e-stop: std_msgs/Empty engages it; only `estop_reset` clears it. */
+export const ESTOP_TOPIC = "/alfie/estop";

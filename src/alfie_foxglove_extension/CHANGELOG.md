@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.10.0
+
+- Alfie Status panel: is he OK and what is he doing, at a glance. A strip
+  with the verdict, what he's doing and an E-STOP button; the open issues;
+  cards for the agent, who drives each body part, GR00T, navigation, the
+  Picos, the servos, back and base, the Jetson and the service groups; and an
+  event log of what changed and what any node warned about. A short panel is
+  the strip alone. Needs the alfie_bringup health_monitor (hw group) of the
+  same change, and for every card the command_mux (`mux/state`),
+  pico_link_monitor (`low/pico_links`) and agent (`agent/activity`) of it.
+
 ## 0.9.0
 
 - Map Editor: a room can have several names, separated by commas ("family

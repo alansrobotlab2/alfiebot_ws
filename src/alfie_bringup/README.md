@@ -33,7 +33,7 @@ alfie disable agent             # not started at boot or by `alfie start`
 
 | Group | Launch file | What runs |
 |---|---|---|
-| `hw` | `bringup_hw.launch.py` | 5 micro-ROS agents, robot_state_publisher, master_low_status, pico_link_monitor, command_mux, idle_behavior, gesture_node (alfie_gestures), jetson_stats |
+| `hw` | `bringup_hw.launch.py` | 5 micro-ROS agents, robot_state_publisher, master_low_status, pico_link_monitor, command_mux, idle_behavior, gesture_node (alfie_gestures), jetson_stats, health_monitor |
 | `init` | `bringup_init.launch.py` | robot_init, once (head zero, arm tuck, back calibration) |
 | `camera` | `bringup_camera.launch.py` | stereo camera (gstreamer_camera_node), calibrated CameraInfo (stereo_camera_info_pub) |
 | `odom` | `bringup_odom.launch.py` | imu_bridge, odom_covariance_relay + EKF (or, `use_ekf:=false`, the plain odom_tf_broadcaster) |
@@ -168,10 +168,11 @@ Nodes (`ros2 run alfie_bringup <name>`):
 | Node | Group | Does |
 |---|---|---|
 | `master_low_status` | hw | merges the boards' state into `robotlowstate` and `joint_states`, republishes the drive board's state as `low/odom`, runs the health checks ([watchdog_checks.md](alfie_bringup/watchdog_checks.md)) and the servo-fault and tilt auto e-stops, and announces e-stop changes |
-| `command_mux` | hw | per-subsystem priority mux from `cmd/<subsystem>/<source>` to the boards, latched e-stop (`estop`, `estop_reset`, `estop_state`), base speed limits |
-| `pico_link_monitor` | hw | USB-resets a silent Pico or a stuck hub (Troubleshooting) |
+| `command_mux` | hw | per-subsystem priority mux from `cmd/<subsystem>/<source>` to the boards, latched e-stop (`estop`, `estop_reset`, `estop_state`), base speed limits; which source drives each subsystem on `mux/state` (latched JSON) |
+| `pico_link_monitor` | hw | USB-resets a silent Pico or a stuck hub (Troubleshooting); each board's link on `low/pico_links` (latched JSON, 1 Hz) |
 | `idle_behavior` | hw | lowest-priority eye glow, head "attend" (turn to voices, centre faces) and base turn toward who the head found |
 | `jetson_stats` | hw | Jetson temperatures, load, memory, disk and WiFi on `low/jetsonstate`, 1 Hz |
+| `health_monitor` | hw | rolls the stack's state into one latched `status` (JSON, 1 Hz): a verdict, open issues, what he's doing, an event log (transitions and every WARN/ERROR on `/rosout`); the Foxglove Alfie Status panel's backend |
 | `robot_init` | init | startup sequence: head zero, arm tuck, back calibration, startup sound |
 | `gstreamer_camera_node` | camera | the stereo USB camera: `left/right_wide`, `left/right_center` (352x256) and `left/right_full` (800x582) JPEG streams |
 | `stereo_camera_info_pub` | camera | calibrated CameraInfo from `config/stereo_calibration/left.yaml` / `right.yaml` on `stereo_camera/{left,right}/camera_info` |

@@ -62,8 +62,8 @@ The arm firmware already merges the derived shoulder-pitch servo, so each arm re
 
 | Property | Warning | Critical | Notes |
 |----------|---------|----------|-------|
-| **CPU Temp** | ≥ 70°C | ≥ 85°C | Jetson CPU temperature |
-| **GPU Temp** | ≥ 70°C | ≥ 85°C | Jetson GPU temperature |
+| **CPU Temp** | ≥ 75°C | ≥ 85°C | Jetson CPU temperature; 70°C is only the Orin's hot-surface alert, it throttles at 99°C |
+| **GPU Temp** | ≥ 75°C | ≥ 85°C | Jetson GPU temperature; 70°C is only the Orin's hot-surface alert, it throttles at 99°C |
 | **Thermal Junction** | ≥ 85°C | ≥ 95°C | jtop's `tj` zone |
 
 #### Resource Monitors
