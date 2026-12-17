@@ -82,7 +82,9 @@ MEM_AVAILABLE_GB = (4.0, 2.0)    # warn below, bad below: OOM kills start the de
 SWAP_USED_GB = 4.0               # warn above: 8 GB zram is only a safety net
 DISK_PCT = (90, 97)
 WIFI_DBM = -75                   # warn below, when on Wi-Fi
-HYSTERESIS = 3.0                 # a temperature must fall this far to clear
+HYSTERESIS = 3.0                 # dead band to clear: C for temperatures, points for disk %
+SERVO_VOLT_BAND = 0.3            # V: a sagging servo clears at 11.3, not 14
+MEM_BAND_GB = 1.0                # GB: low memory clears at 5 GB available
 
 # How old a periodic input may get before it counts as silent (s).
 STALE_S = {
@@ -369,16 +371,16 @@ class Health:
         return a is None or a > STALE_S.get(key, 10.0)
 
     def _hyst(self, key: str, value: Optional[float], warn: float, bad: float,
-              below: bool = False) -> str:
-        """Grade a value ok, warn or bad, with a HYSTERESIS dead band on the way down."""
+              below: bool = False, band: float = HYSTERESIS) -> str:
+        """Grade a value ok, warn or bad, with a dead band (in its own units) on the way back."""
         if value is None:
             return 'ok'
         v = -value if below else value
         w, b = (-warn, -bad) if below else (warn, bad)
         prev = self.latched_levels.get(key, 'ok')
-        if v >= b or (prev == 'bad' and v > b - HYSTERESIS):
+        if v >= b or (prev == 'bad' and v > b - band):
             lvl = 'bad'
-        elif v >= w or (prev in ('warn', 'bad') and v > w - HYSTERESIS):
+        elif v >= w or (prev in ('warn', 'bad') and v > w - band):
             lvl = 'warn'
         else:
             lvl = 'ok'
@@ -480,7 +482,8 @@ class Health:
                 name = SERVO_NAMES[i] if i < len(SERVO_NAMES) else f'servo {i}'
                 t_lvl = self._hyst(f'servo_t:{i}', s.get('temp'), *SERVO_TEMP)
                 v = s.get('volt')
-                v_lvl = self._hyst(f'servo_v:{i}', v if v else None, *SERVO_VOLT, below=True)
+                v_lvl = self._hyst(f'servo_v:{i}', v if v else None, *SERVO_VOLT,
+                                   below=True, band=SERVO_VOLT_BAND)
                 flags = [b for k, b in enumerate(SERVO_STATUS_BITS)
                          if int(s.get('status') or 0) & (1 << k)]
                 lvl = max((t_lvl, v_lvl, 'warn' if flags else 'ok'), key=RANK.get)
@@ -540,7 +543,8 @@ class Health:
 
         if memory:
             avail = memory.get('available_gb')
-            lvl = self._hyst('mem', avail, *MEM_AVAILABLE_GB, below=True)
+            lvl = self._hyst('mem', avail, *MEM_AVAILABLE_GB, below=True,
+                             band=MEM_BAND_GB)
             if lvl != 'ok':
                 issue(lvl, 'mem', f'Only {avail:.1f} GB of memory available')
             if (memory.get('swap_used_gb') or 0) > SWAP_USED_GB:

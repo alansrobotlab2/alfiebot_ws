@@ -149,6 +149,17 @@ def test_hot_servo_with_hysteresis():
     assert 'servo_t:0' not in keys(h.snapshot(103))
 
 
+def test_servo_voltage_sag_clears_in_volts():
+    h = Health()
+    healthy(h, 100)
+    h.inputs['low'] = (100, low(volt=10.8))   # a load sag
+    assert keys(h.snapshot(100))['servo_v:0'] == 'warn'
+    h.inputs['low'] = (101, low(volt=11.2))   # within the 0.3 V band
+    assert keys(h.snapshot(101))['servo_v:0'] == 'warn'
+    h.inputs['low'] = (102, low(volt=12.0))   # back to the idle bus
+    assert 'servo_v:0' not in keys(h.snapshot(102))
+
+
 def test_servo_status_bits_are_named():
     h = Health()
     healthy(h, 100)
