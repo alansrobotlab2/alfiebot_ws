@@ -2,8 +2,9 @@ import math
 
 import numpy as np
 
-from alfie_depth.depth_filter_node import (arm_mask, body_mask, dark_mask, edge_mask, floor_band, quat_matrix,
-                                           rotation_angle, voxel_points)
+from alfie_depth.depth_filter_node import (arm_mask, body_mask, dark_mask, edge_mask, ess_gate_mask,
+                                           floor_band, match_size, quat_matrix, rotation_angle,
+                                           voxel_points)
 
 
 def floor_depth(h=576, w=960, f=300.0, cam_h=1.1, horizon=100):
@@ -210,3 +211,48 @@ def test_arm_mask_drops_a_forearm_held_forward_and_keeps_the_rest():
 def test_arm_mask_without_arms_is_empty():
     z = np.ones((10, 10), np.float32)
     assert not arm_mask(z, (10.0, 10.0, 5.0, 5.0), np.eye(3), (0, 0, 0), [], 0.09).any()
+
+
+def test_match_size_averages_the_valid_pixels_of_each_block():
+    e = np.array([[1.0, 3.0, 0.0, 0.0],
+                  [np.nan, 2.0, 0.0, 0.0]], np.float32)
+    m = match_size(e, (1, 2))
+    assert m.shape == (1, 2)
+    assert m[0, 0] == np.float32(2.0)          # mean of 1, 3, 2; the NaN ignored
+    assert np.isnan(m[0, 1])                   # nothing valid in the block
+
+
+def test_match_size_uneven_sizes_and_same_size():
+    e = np.full((7, 9), 2.0, np.float32)
+    e[0, 0] = 0.0
+    assert match_size(e, (3, 4)).shape == (3, 4)
+    same = match_size(e, (7, 9))
+    assert np.isnan(same[0, 0]) and same[1, 1] == 2.0
+
+
+def test_ess_gate_keeps_agreement_and_drops_the_rest():
+    z = np.full((2, 3), 2.0, np.float32)       # Fast-FS: 480-wide stand-in
+    z[1, 2] = 0.0                              # invalid in Fast-FS: never "removed"
+    ess = np.full((4, 6), 2.1, np.float32)     # 2x the size, 5 % off: agrees
+    ess[0:2, 2:4] = 3.0                        # 50 % off: disagrees
+    ess[2:4, 0:2] = 0.0                        # ESS not confident: nothing to back it
+    bad = ess_gate_mask(z, ess, 0.10)
+    assert bad.tolist() == [[False, True, False], [True, False, False]]
+
+
+def test_ess_gate_drops_an_invented_surface_in_the_dark():
+    # Fast-FS puts a dark floor 75 cm up (half the distance); ESS has nothing there.
+    z = floor_depth(288, 480, 150.0) * 0.5
+    ess = np.zeros((576, 960), np.float32)
+    bad = ess_gate_mask(z, ess, 0.10)
+    assert bad[z > 0].all()
+
+
+def test_ess_veto_keeps_what_ess_cannot_see_and_drops_what_it_contradicts():
+    z = np.full((2, 3), 2.0, np.float32)
+    z[1, 2] = 0.0
+    ess = np.full((4, 6), 2.1, np.float32)
+    ess[0:2, 2:4] = 3.0                        # contradicts: dropped
+    ess[2:4, 0:2] = 0.0                        # ESS empty: kept with veto
+    bad = ess_gate_mask(z, ess, 0.10, veto=True)
+    assert bad.tolist() == [[False, True, False], [False, False, False]]

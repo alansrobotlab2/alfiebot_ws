@@ -2,7 +2,7 @@
 
 Map building, localization and autonomous driving for Alfie.
 
-- **RTAB-Map** does visual SLAM on the stereo depth (Fast-FoundationStereo by default). It uses the left image and depth from `alfie_depth`, plus wheel odometry. It builds a persistent, loop-closed map and publishes `map -> odom`.
+- **RTAB-Map** does visual SLAM on the stereo depth (Fast-FoundationStereo checked by ESS by default). It uses the left image and depth from `alfie_depth`, plus wheel odometry. It builds a persistent, loop-closed map and publishes `map -> odom`.
 - **Nav2** plans on that map. It avoids live obstacles from nvblox and drives the mecanum base through the command mux.
 
 ```
