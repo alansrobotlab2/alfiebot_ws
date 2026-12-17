@@ -202,3 +202,33 @@ def test_reset_runner_does_not_block_and_skips_busy_target():
     assert r.busy_since('stuck') is None
     assert ('hub', None) in results and ('bad', 'gone') in results
     assert calls.count('stuck') == 1
+
+
+def test_links_report(tmp_path):
+    """What pico_links says, from the monitor's own state (no ROS, no USB)."""
+    from types import SimpleNamespace
+    from alfie_bringup import pico_link_monitor as plm
+
+    tty = tmp_path / 'ttyAlfieB'
+    tty.write_text('')
+    w = LinkWatch(silent_sec=5)
+    w.heard('back', 100.0)
+    w.check('back', 106.0, True)          # silent, first reset
+    fake = SimpleNamespace(
+        watch=w, usb_nodes={'back': '/dev/bus/usb/001/010'}, ports={'back': '1-4.1.3'},
+        resets=plm.ResetRunner(lambda _n: None),
+        hub_watch=plm.HubWatch())
+    saved = dict(plm.PICOS)
+    plm.PICOS.clear()
+    plm.PICOS.update({'back': (str(tty), 'low/backstate', None),
+                      'head': (str(tmp_path / 'gone'), 'low/headstate', None)})
+    try:
+        rep = plm.PicoLinkMonitor.links_report(fake, 107.0)
+    finally:
+        plm.PICOS.clear()
+        plm.PICOS.update(saved)
+    assert rep['boards']['back'] == {'age': 7.0, 'present': True, 'port': '1-4.1.3',
+                                     'silent': True, 'resets': 1, 'gave_up': False,
+                                     'resetting': False}
+    assert rep['boards']['head']['age'] is None
+    assert rep['boards']['head']['present'] is False

@@ -1,7 +1,8 @@
 """Bringup group "hw": the body and its safety plumbing. The micro-ROS agents
 for the five Picos, robot_state_publisher, board status, the USB link
 monitor, the command mux (with its latched e-stop), the idle behaviour, the
-gesture node (gestures and idle arm postures) and Jetson stats. Everything else leans on it.
+gesture node (gestures and idle arm postures), Jetson stats and the health
+monitor (the Foxglove Status panel's backend). Everything else leans on it.
 
 Runs as the alfie@hw user service (systemd/README.md); alfie_bringup.py
 includes it for a one-shot manual launch.
@@ -148,6 +149,19 @@ def generate_launch_description():
             emulate_tty=True,
             sigterm_timeout='5',  # Wait 5 seconds for graceful shutdown
             sigkill_timeout='10',  # Force kill after 10 seconds
+            respawn=True
+        ),
+
+        # Rolls the stack's state up into one latched status/ JSON once a
+        # second, with an event log, for the Foxglove Status panel. Here so the
+        # log is kept while no panel is open.
+        Node(
+            package='alfie_bringup',
+            namespace='alfie',
+            executable='health_monitor',
+            name='health_monitor',
+            output='screen',
+            emulate_tty=True,
             respawn=True
         ),
     ])

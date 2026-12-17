@@ -49,11 +49,19 @@ count as silent again. The node logs each re-enumeration and, for the back,
 whether the board kept its calibration and whether its IMU is streaming,
 which tells a firmware reboot (calibration lost) from a USB re-attach (kept).
 
+Each second it publishes what it sees on `low/pico_links` (std_msgs/String,
+latched), JSON {"stamp", "boards": {name: {"age", "present", "port",
+"silent", "resets", "gave_up", "resetting"}}, "hubs": {hub: {"resets",
+"gave_up"}}}; `age` is seconds since the board's last state message (null:
+not heard since this node started). health_monitor and the Foxglove Status
+panel show it.
+
 The device reset needs write access to /dev/bus/usb/BBB/DDD, which
 99-alfie-pico.rules grants for the Pico vendor id (2e8a), so no sudo; the hub
 reset needs the rule's 214b:7250 hub entry.
 """
 import fcntl
+import json
 import os
 import threading
 import time
@@ -62,7 +70,9 @@ from typing import Callable, Dict, Optional
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
+                       ReliabilityPolicy, qos_profile_sensor_data)
+from std_msgs.msg import String
 
 from alfie_msgs.msg import ArmState, BackState, HeadState, MecanumState
 from alfie_bringup.spin import spin
@@ -391,6 +401,11 @@ class PicoLinkMonitor(Node):
         for name, (_, topic, msg_type) in PICOS.items():
             self.create_subscription(msg_type, topic, self._on_state(name),
                                      qos_profile_sensor_data)
+        self.links_pub = self.create_publisher(
+            String, 'low/pico_links',
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                       history=HistoryPolicy.KEEP_LAST))
         self.create_timer(1.0, self._tick)
         self.get_logger().info(
             f'watching {", ".join(PICOS)}; USB reset after '
@@ -455,6 +470,27 @@ class PicoLinkMonitor(Node):
                     continue
                 self._start_reset(usb, f'{name}: {detail}: reset {usb} ({tty})')
         self._tick_hubs(now, enabled)
+        self.links_pub.publish(String(data=json.dumps(self.links_report(now))))
+
+    def links_report(self, now: float) -> dict:
+        """What pico_links says: every board's link and every hub's resets."""
+        boards = {}
+        for name, (tty, _, _) in PICOS.items():
+            s = self.watch.links.get(name)
+            usb = self.usb_nodes.get(name)
+            boards[name] = {
+                'age': (round(now - s.last_msg, 2)
+                        if s is not None and s.last_msg is not None else None),
+                'present': os.path.exists(tty),
+                'port': self.ports.get(name),
+                'silent': s is not None and s.silent_since is not None,
+                'resets': s.resets if s is not None else 0,
+                'gave_up': s.gave_up if s is not None else False,
+                'resetting': usb is not None and self.resets.busy_since(usb) is not None,
+            }
+        hubs = {hub: {'resets': h.resets, 'gave_up': h.gave_up}
+                for hub, h in self.hub_watch.hubs.items()}
+        return {'stamp': time.time(), 'boards': boards, 'hubs': hubs}
 
     def _start_reset(self, node: str, what: str, hint: str = ''):
         log = self.get_logger()

@@ -57,6 +57,7 @@ setup(
             'pico_link_monitor = alfie_bringup.pico_link_monitor:main',
             'service_manager = alfie_bringup.service_manager:main',
             'gpu_mode = alfie_bringup.gpu_mode:main',
+            'health_monitor = alfie_bringup.health_monitor:main',
         ],
     },
 )

@@ -40,9 +40,16 @@ won. Both the raw winner and the limited output are republished on
 low/command_cmd_vel and low/current_cmd_vel (master_low_status folds them into
 RobotLowState for GR00T data capture).
 
+Who drives what: `mux/state` (std_msgs/String, latched) is JSON
+{"stamp", "estop", "owners": {subsystem: source name or null}}, sent when an
+owner changes (at most every OWNERS_MIN_S) and every OWNERS_HEARTBEAT_S. While
+e-stopped every owner is null. health_monitor and the Foxglove Status panel
+show it.
+
 Config: alfie_bringup/config/command_mux.yaml (overrides the built-in defaults).
 """
 
+import json
 import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional
@@ -57,7 +64,7 @@ from alfie_bringup.spin import spin
 
 from alfie_msgs.msg import ArmCmd, HeadCmd, BackCmd, EyeCmd, ServoCmd, RobotLowState
 from geometry_msgs.msg import Twist
-from std_msgs.msg import Empty, Bool
+from std_msgs.msg import Empty, Bool, String
 from std_srvs.srv import Trigger
 
 
@@ -96,6 +103,12 @@ SUB_OUTPUTS = {
     'back': 'low/backcmd',
     'base': 'low/mecanumdrive',
 }
+
+# mux/state: an owner change goes out at most this often, and the state is
+# repeated this often anyway (a source that flaps at the timeout edge can't
+# flood the topic).
+OWNERS_MIN_S = 0.2
+OWNERS_HEARTBEAT_S = 1.0
 
 # Built-in default source map (priority, timeout_sec). Overridden by YAML params.
 # "groot" is the GR00T policy (full-body: arms+head+back+base; no eyes).
@@ -246,6 +259,9 @@ class CommandMuxNode(Node):
         self.create_subscription(
             RobotLowState, 'robotlowstate', self._on_state, self.qos_cmd)
         self._publish_estop_state()  # latched initial "false"
+        self.owners_pub = self.create_publisher(String, 'mux/state', qos_latched)
+        self._owners_sent: Optional[dict] = None
+        self._owners_sent_ns = 0
 
         # ---- Forward loop ---------------------------------------------------
         self.create_timer(1.0 / self.forward_rate, self._forward)
@@ -400,25 +416,42 @@ class CommandMuxNode(Node):
         self._drain_estop()
         if self.estopped:
             self._publish_estop_commands()
+            self._publish_owners({})
             return
+
+        win = {sub: self._winner(sub) for sub in SUB_TYPES}
 
         # Arms: clamp servos, forward the winner (or starve -> firmware watchdog).
         for name in ('left_arm', 'right_arm'):
-            w = self._winner(name)
+            w = win[name]
             if w is not None:
                 self._cap_arm_torque(self._clamp_servos(w.msg.joint_cmd))
                 self.pub[name].publish(w.msg)
 
         # Back: forward the winner as-is.
-        w = self._winner('back')
+        w = win['back']
         if w is not None:
             self.pub['back'].publish(w.msg)
 
         # Base: clamp + slew the winner.
-        self._forward_base(self._winner('base'))
+        self._forward_base(win['base'])
 
         # Head + eyes: merge into a single low/headcmd (head owns servos + eyes).
-        self._publish_head(self._winner('head'), self._winner('eyes'))
+        self._publish_head(win['head'], win['eyes'])
+
+        self._publish_owners({sub: w.name for sub, w in win.items() if w is not None})
+
+    def _publish_owners(self, owners: Dict[str, str]) -> None:
+        """mux/state: which source each subsystem forwards (null: none)."""
+        full = {sub: owners.get(sub) for sub in SUB_TYPES}
+        now = self._now_ns()
+        since = (now - self._owners_sent_ns) / 1e9
+        changed = full != self._owners_sent
+        if not ((changed and since >= OWNERS_MIN_S) or since >= OWNERS_HEARTBEAT_S):
+            return
+        self._owners_sent, self._owners_sent_ns = full, now
+        self.owners_pub.publish(String(data=json.dumps(
+            {'stamp': time.time(), 'estop': self.estopped, 'owners': full})))
 
     def _forward_base(self, win: Optional[Source]) -> None:
         if win is None:

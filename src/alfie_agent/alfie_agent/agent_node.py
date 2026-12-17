@@ -6,7 +6,10 @@ runs an agentic turn against the local MLC-LLM server (Qwen4 35B-A3B) — which
 may call tools such as reading/writing notes in the obsidian vault — and
 publishes the spoken reply as `speechrequest`s for TTS, clause by clause while
 the model is still writing. It also publishes a `generating` flag (true while a
-turn is in flight) that drives the "thinking" LED.
+turn is in flight) that drives the "thinking" LED, and once a second the
+latched `agent/activity` (std_msgs/String JSON): `Body.activity()` (see
+activity.py) plus "turn" (a turn is generating), "speaking", "llm_ready" and
+"stamp", for health_monitor and the Foxglove Status panel.
 
 The thinking is delegated to `harness.run_turn`: MLC can't do native OpenAI
 tool-calling, so tools are described in the system prompt and Qwen emits
@@ -470,6 +473,10 @@ class AgentNode(Node):
                        durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self._open_sent = None      # last value published
         self._open_sent_t = 0.0
+        self.activity_pub = self.create_publisher(
+            String, 'agent/activity',
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL))
         # Shared with wakeword_node: LED ring flash and eye blink per event.
         self.detection_pub = self.create_publisher(
             String, 'wakeword/detection', wake_qos)
@@ -550,6 +557,7 @@ class AgentNode(Node):
         self.create_timer(2.0, self._on_idle_tick)
         # Barge-in decisions, fillers and progress lines.
         self.create_timer(TICK_S, self._on_tick)
+        self.create_timer(1.0, self._publish_activity)
 
         self.publish_generating(False)
         self.get_logger().info(
@@ -972,6 +980,16 @@ class AgentNode(Node):
         return now - self._wake_time <= dur + 2.0
 
     # --- ticks ---
+
+    def _publish_activity(self):
+        """agent/activity: what the body is doing and whether he is mid-turn."""
+        try:
+            snap = dict(self.body.activity())
+        except Exception as e:  # noqa: BLE001  a status line must not kill the node
+            snap = {'error': str(e)}
+        snap.update(turn=self._turn_running, speaking=self._speaking,
+                    llm_ready=self._llm_ready, stamp=time.time())
+        self.activity_pub.publish(String(data=json.dumps(snap, default=str)))
 
     def _on_tick(self):
         now = time.monotonic()

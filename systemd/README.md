@@ -29,7 +29,7 @@ Plain systemd works too: `systemctl --user restart alfie@depth`,
 
 | Group | What runs |
 |---|---|
-| `hw` | 5 micro-ROS agents, robot_state_publisher, master_low_status, pico_link_monitor, command_mux (e-stop), idle_behavior, gesture_node, jetson_stats |
+| `hw` | 5 micro-ROS agents, robot_state_publisher, master_low_status, pico_link_monitor, command_mux (e-stop), idle_behavior, gesture_node, jetson_stats, health_monitor |
 | `init` | robot_init, once: head zero, arm tuck, back calibration |
 | `camera` | stereo camera, calibrated CameraInfo |
 | `odom` | imu_bridge, EKF |

@@ -113,6 +113,7 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 | out | `tts/stop` | `std_msgs/Empty` — stop and drop queued clauses |
 | out | `generating` | `std_msgs/Bool` |
 | out | `conversation/open` | `std_msgs/Bool` (latched, repeated every second) — speech is taken without the wake word; the ring shows it |
+| out | `agent/activity` | `std_msgs/String` (latched, every second) — JSON: what the body is doing (`Body.activity()`: task, plan, policy, watches, timers, recent ends) plus `turn`, `speaking`, `llm_ready`; for health_monitor and the Foxglove Alfie Status panel |
 | out | `wakeword/detection` | `std_msgs/String` — `closed` when a conversation ends on an end word or by leaving (red flash, eye blink); `listening` when one opens without the wake word: a wave, a greeting or announcement that leaves him listening, a question he asks, an attention or transcript wake (green flash, eye blink, as for the wake word) |
 | in | `low/headstate` | `alfie_msgs/HeadState` — head pose for `turn_head` / `gesture` |
 | in | `robotlowstate` | `alfie_msgs/RobotLowState` — servos and back, for `robot_status` |
