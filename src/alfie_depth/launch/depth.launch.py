@@ -9,12 +9,12 @@ Stereo depth + occupancy mapping (C-Fast-FoundationStereo or Isaac ROS 4.6 ESS +
       -> RectifyNode x2  (GPU)
       -> stereo network  (format -> resize -> normalize -> TensorRT -> decoder)
                          model:=fast_foundationstereo_gated (default): C-Fast-FoundationStereo
-                         at 480x288 plus ESS at 960x576 on the same pair (depth_raw_ess),
+                         at 480x288 plus light ESS on the same resized pair (depth_raw_ess),
                          full stream only; depth_filter keeps Fast-FS where ESS agrees;
                          model:=fast_foundationstereo: Fast-FS alone, no confidence output;
                          model:=ess: ESS at 960x576 (full) or light ESS at 480x288 (wide)
       -> DisparityToDepth (depth_raw)
-      -> depth_filter    (ESS gate + dark + edge + self filters -> depth, points; + motion gate
+      -> depth_filter    (ESS gate or dark, edge, self filters -> depth, points; + motion gate
                           -> depth_mapped)
       -> nvblox          (depth_mapped; TSDF in odom -> floor-plan grid on /alfie/depth/occupancy_grid)
 
@@ -122,18 +122,24 @@ MODELS['fast_foundationstereo_960'] = {
 # rectified pair; a Fast-FS pixel is kept only where ESS is confident and agrees
 # within ess_gate_rel. Fast-FS invents surfaces in the dark and ESS leaves them
 # empty: offline 2026-12-16, in the darkest of 6 views Fast-FS put 21 % of the
-# open floor into nvblox's obstacle slice after the dark filter, gated 0 %. ESS
-# adds ~11 ms of GPU a pair to Fast-FS's ~70 (GPU to itself).
+# open floor into nvblox's obstacle slice after the dark filter, gated 0 %.
 # Live 2026-12-16, a strip of floor known to be clear: Fast-FS alone put
-# obstacle-height points there in 9 % of frames in a dim view and 41-93 % in a
-# dark corner, gated 0 %. The cost: in that dark corner the gate also emptied
-# real shelf edges and a bin lid ESS could not confirm (unknown, not occupied).
-# 5 Hz: at 8 the two networks backed up the container after a few minutes
-# (latency 0.4-0.8 s, a third of the frames without their ESS depth, pairs
-# dropped in both TensorPairSyncs); at 5, 170 ms and none missing.
+# obstacle-height points there in 41-97 % of frames in a dark corner, gated in
+# 1 of 271. The cost: in that corner the gate also emptied real shelf edges and
+# a bin lid ESS could not confirm (unknown, not occupied). README, "Models".
+# No dark filter: it only dropped pixels ESS had confirmed (depth_filter_node.py).
+# 5 Hz: at 8, with the full ESS, the two networks backed up the container after a
+# few minutes (latency 0.4-0.8 s, a third of the frames without their ESS depth).
 MODELS['fast_foundationstereo_gated'] = {
-    **MODELS['fast_foundationstereo'], 'gate': 'ess', 'gate_size': (960, 576),
-    'rate_hz': 5.0}
+    **MODELS['fast_foundationstereo'], 'gated': True, 'dark_filter': False, 'rate_hz': 5.0}
+
+# The ESS that gates Fast-FS (gate_model): engine file, input size. Light ESS
+# takes Fast-FS's own resized pair, so it needs no resize of its own. Offline on
+# the same 6 views without the dark filter, light against full ESS: 66 against
+# 61 % of pixels kept, 61 against 51 % of the real obstacles, 0.18 against 0.11 %
+# of the open floor in the obstacle slice (Fast-FS alone 3.8 %); 3.5 against
+# 9.7 ms, and its 480x288 pools are a quarter of the size.
+GATES = {'light_ess': (480, 288), 'ess': (960, 576)}
 
 # Isaac ROS 4.x nodes each preallocate an output pool, by default 40 blocks of
 # 9.2 MB (a 1920x1200 RGBA frame): 369 MB per node, ~3 GB for this pipeline
@@ -160,37 +166,41 @@ def frame_bytes(model_size):
             'depth': w * h * 4}            # float32 depth / disparity
 
 
-def ess_side(side, image, model_size, net, tag=''):
+def eye_chain(side, image, model_size, net, tag='', resize=True):
     """Format -> resize -> normalize -> tensor -> planar -> reshape for one eye.
     ``tag``: a second network on the same eye (the ESS gate) gets its own node
-    and topic names from the resize on (``left/ess/image_resize``), shares the
-    format node, and its resized image is not held by nvblox."""
+    and topic names (``left/ess/tensor``) and shares the format node. Without
+    ``resize`` it takes the first network's resized image too; with it, its own
+    (``left/ess/image_resize``), which nvblox does not hold."""
     (img_w, img_h), (mw, mh) = image, model_size
     b = frame_bytes(model_size)
     t = f'{tag}/' if tag else ''
+    r = t if resize else ''
 
     def node(name, package, plugin, parameters, remappings):
         return ComposableNode(name=f'{side}_{tag}{"_" if tag else ""}{name}', namespace=NS,
                               package=package, plugin=plugin, parameters=[parameters],
                               remappings=remappings)
 
-    fmt = [] if tag else [
+    head = [] if tag else [
         node('format', 'isaac_ros_image_proc',
              'nvidia::isaac_ros::image_proc::ImageFormatConverterNode',
              {'image_width': img_w, 'image_height': img_h, 'encoding_desired': 'rgb8'},
              [('image_raw', f'{side}/image_rect'), ('image', f'{side}/image_rgb')])]
-    return fmt + [
-        node('resize', 'isaac_ros_image_proc', 'nvidia::isaac_ros::image_proc::ResizeNode',
-             {'output_width': mw, 'output_height': mh, 'keep_aspect_ratio': False,
-              **pool(b['rgb'], PASSED_BLOCKS if tag else HELD_BLOCKS)},
-             [('image', f'{side}/image_rgb'), ('camera_info', f'{side}/camera_info_rect'),
-              ('resize/image', f'{side}/{t}image_resize'),
-              ('resize/camera_info', f'{side}/{t}camera_info_resize')]),
+    if resize:
+        head.append(node(
+            'resize', 'isaac_ros_image_proc', 'nvidia::isaac_ros::image_proc::ResizeNode',
+            {'output_width': mw, 'output_height': mh, 'keep_aspect_ratio': False,
+             **pool(b['rgb'], PASSED_BLOCKS if tag else HELD_BLOCKS)},
+            [('image', f'{side}/image_rgb'), ('camera_info', f'{side}/camera_info_rect'),
+             ('resize/image', f'{side}/{r}image_resize'),
+             ('resize/camera_info', f'{side}/{r}camera_info_resize')]))
+    return head + [
         node('normalize', 'isaac_ros_image_proc',
              'nvidia::isaac_ros::image_proc::ImageNormalizeNode',
              {'mean': net['mean'], 'stddev': net['stddev'],
               **pool(b['tensor'], PASSED_BLOCKS)},
-             [('image', f'{side}/{t}image_resize'),
+             [('image', f'{side}/{r}image_resize'),
               ('normalized_image', f'{side}/{t}image_normalize')]),
         node('tensor', 'isaac_ros_tensor_proc',
              'nvidia::isaac_ros::dnn_inference::ImageToTensorNode',
@@ -211,12 +221,14 @@ def ess_side(side, image, model_size, net, tag=''):
     ]
 
 
-def stereo_net(net, model_file, image, model_size, threshold, tag=''):
+def stereo_net(net, model_file, image, model_size, threshold, tag='', resize=True):
     """Both eyes' preprocessing, the TensorRT network, the decoder and
     DisparityToDepth, publishing ``depth_raw`` (``depth_raw_<tag>`` for a
-    tagged second network, whose chain topics all live under ``<tag>/``)."""
+    tagged second network, whose chain topics all live under ``<tag>/``).
+    ``resize``: see ``eye_chain``."""
     b = frame_bytes(model_size)
     t = f'{tag}/' if tag else ''
+    r = t if resize else ''
     sfx = f'_{tag}' if tag else ''
     # The chain's own topics (the nodes' defaults): sync -> tensor_pub -> TensorRT
     # -> tensor_sub -> decoder -> disparity -> DisparityToDepth -> depth.
@@ -229,8 +241,8 @@ def stereo_net(net, model_file, image, model_size, threshold, tag=''):
         decoder = {'disparity_tensor_name': 'disparity'}
     trt_plugin = ({'custom_plugin_lib': os.path.join(net['dir'], net['plugin'])}
                   if net['plugin'] else {})
-    return (ess_side('left', image, model_size, net, tag)
-            + ess_side('right', image, model_size, net, tag) + [
+    return (eye_chain('left', image, model_size, net, tag, resize)
+            + eye_chain('right', image, model_size, net, tag, resize) + [
         ComposableNode(
             name=f'tensor_pair_sync{sfx}', namespace=NS, package='isaac_ros_tensor_proc',
             plugin='nvidia::isaac_ros::dnn_inference::TensorPairSyncNode',
@@ -269,7 +281,7 @@ def stereo_net(net, model_file, image, model_size, threshold, tag=''):
                          'min_disparity': 0.0,
                          'max_disparity': 10000.0,
                          'cache_camera_info': True}],
-            remappings=[('right/camera_info', f'right/{t}camera_info_resize'),
+            remappings=[('right/camera_info', f'right/{r}camera_info_resize'),
                         ('tensor_sub', chain['tensor_sub']),
                         ('disparity', chain['disparity'])]),
         # The gate's depth only goes to depth_filter (another process, copied
@@ -296,7 +308,10 @@ def build(context):
         raise RuntimeError(f'{model} runs on the {"/".join(net["streams"])} stream only')
     model_file = os.path.join(net['dir'], net.get('file', cfg['model']))
     image, model_size = cfg['image'], net.get('model_size', cfg['model_size'])
-    b = frame_bytes(model_size)
+    gated = net.get('gated', False)
+    gate = LaunchConfiguration('gate_model').perform(context)
+    if gate not in GATES:
+        raise RuntimeError(f"gate_model must be one of {sorted(GATES)}, not {gate!r}")
 
     calib_dir = os.path.join(
         get_package_share_directory('alfie_bringup'), 'config', 'stereo_calibration')
@@ -309,6 +324,9 @@ def build(context):
     allow_uncalibrated = LaunchConfiguration('allow_uncalibrated')
     threshold = LaunchConfiguration('threshold')
     use_nvblox = LaunchConfiguration('use_nvblox')
+    # The dark filter's default is the model's: off when ESS gates it.
+    dark = LaunchConfiguration('dark_filter').perform(context).lower()
+    dark = net.get('dark_filter', True) if dark == '' else dark in ('true', '1')
     param = lambda name, kind: ParameterValue(LaunchConfiguration(name),  # noqa: E731
                                               value_type=kind)
 
@@ -333,10 +351,9 @@ def build(context):
         package='alfie_depth', executable='depth_filter', name='depth_filter',
         namespace=NS, output='screen', emulate_tty=True, remappings=TF_REMAPS,
         parameters=[{
-            'ess_gate': bool(net.get('gate')),
+            'ess_gate': gated,
             'ess_gate_rel': param('ess_gate_rel', float),
-            'ess_gate_mode': LaunchConfiguration('ess_gate_mode'),
-            'dark_filter': param('dark_filter', bool),
+            'dark_filter': dark,
             'dark_below': param('dark_below', float),
             'dark_min_match': param('dark_min_match', float),
             'edge_filter': param('edge_filter', bool),
@@ -367,12 +384,10 @@ def build(context):
         for side in ('left', 'right')
     ]
 
-    ess = stereo_net(net, model_file, image, model_size, threshold)
-    gate = net.get('gate')
-    if gate:
-        gnet = MODELS[gate]
-        ess += stereo_net(gnet, os.path.join(gnet['dir'], cfg['model']), image,
-                          net['gate_size'], threshold, tag=gate)
+    networks = stereo_net(net, model_file, image, model_size, threshold)
+    if gated:
+        networks += stereo_net(MODELS['ess'], os.path.join(ESS_DIR, gate), image, GATES[gate],
+                               threshold, tag='ess', resize=GATES[gate] != model_size)
 
     # TF remaps on the container process, not the component: nvblox's
     # TransformListener spins its own internal node, which ignores per-component
@@ -398,7 +413,7 @@ def build(context):
         # (2026-12-11; 0.3 s when cached). Its own cache keeps them.
         additional_env={'CUDA_CACHE_PATH': os.path.expanduser('~/.nv/ComputeCache_depth'),
                         'CUDA_CACHE_MAXSIZE': str(2 * 1024 ** 3)},
-        composable_node_descriptions=rectify + ess,
+        composable_node_descriptions=rectify + networks,
     )
 
     nvblox = LoadComposableNodes(
@@ -430,8 +445,7 @@ def build(context):
     return [LogInfo(msg=f"depth: {stream} stream {image[0]}x{image[1]} -> "
                         f"{os.path.basename(model_file)} {model_size[0]}x{model_size[1]} "
                         f"at {rate_hz} Hz"
-                        + (f", gated by {net['gate']} {net['gate_size'][0]}x{net['gate_size'][1]}"
-                           if net.get('gate') else "")
+                        + (f", gated by {gate} {GATES[gate][0]}x{GATES[gate][1]}" if gated else "")
                         + (f", {groot_rate_hz} Hz during GR00T runs"
                            if float(groot_rate_hz) > 0 else "")),
             stereo_decode, depth_filter, container, nvblox, on_container_exit]
@@ -469,9 +483,9 @@ def generate_launch_description():
                                           'YAMLs are missing (NOT metric).'),
         DeclareLaunchArgument('threshold', default_value='0.4',
                               description='ESS confidence threshold; below -> invalid.'),
-        DeclareLaunchArgument('ess_gate_mode', default_value='confirm',
-                              description='fast_foundationstereo_gated: confirm (keep only what '
-                                          'ESS backs) or veto (drop only what ESS contradicts).'),
+        DeclareLaunchArgument('gate_model', default_value='light_ess',
+                              description='fast_foundationstereo_gated: the ESS that checks '
+                                          'Fast-FS, light_ess (480x288) or ess (960x576).'),
         DeclareLaunchArgument('ess_gate_rel', default_value='0.10',
                               description='fast_foundationstereo_gated: keep a Fast-FS pixel '
                                           'where ESS agrees within this fraction.'),
@@ -482,9 +496,10 @@ def generate_launch_description():
                                           'stamps it (camera latency vs joint states).'),
         # Fast-FS has no confidence output, and in the dark it invents surfaces
         # (depth_filter_node.py, 2026-12-12).
-        DeclareLaunchArgument('dark_filter', default_value='true',
+        DeclareLaunchArgument('dark_filter', default_value='',
                               description='Drop depth in dark parts of the image '
-                                          'unless the two eyes confirm it.'),
+                                          'unless the two eyes confirm it (default: the '
+                                          'model\'s: off when ESS gates it, else on).'),
         DeclareLaunchArgument('dark_below', default_value='40.0',
                               description='Dark filter: image brightness (window mean, '
                                           'of 255) below which depth must be confirmed.'),

@@ -57,8 +57,8 @@ a CUDA driver update) took 156 s on 2026-12-11.
   -> tensor_rt            the stereo network (TensorRT engine)
   -> dnn_stereo_decoder   disparity
   -> disparity_to_depth   depth_raw (32FC1, metres)
-     (gated model, from the same rectified pair: resize 960x576 -> ESS -> depth_raw_ess)
-  -> depth_filter         ESS gate, dark, edge and self filters, floor band -> depth, points
+     (gated model, from the same resized pair: normalize ... -> light ESS -> depth_raw_ess)
+  -> depth_filter         ESS gate or dark filter, edge, self, floor band   -> depth, points
                           + motion gate                                     -> depth_mapped
   -> nvblox               TSDF in odom -> ESDF slice, occupancy grid
 ```
@@ -84,7 +84,7 @@ stretched image.
 
 | `model:=` | Network | Model size | Streams | `rate_hz` | During GR00T (`groot_rate_hz`) |
 |---|---|---|---|---|---|
-| `fast_foundationstereo_gated` (default) | C-Fast-FoundationStereo, kept where ESS agrees (`depth_filter` "ESS gate") | 480x288, ESS 960x576 | full | 5 | 0.1 |
+| `fast_foundationstereo_gated` (default) | C-Fast-FoundationStereo, kept where ESS agrees (`depth_filter` "ESS gate") | 480x288, light ESS 480x288 | full | 5 | 0.1 |
 | `fast_foundationstereo` | C-Fast-FoundationStereo, disparity only | 480x288 | full | 8 | 0.1 |
 | `fast_foundationstereo_960` | the same at full size | 960x576 | full | 2 | 0.1 |
 | `ess` | Isaac ROS ESS (`dnn_stereo_disparity` v4.1.0), disparity + confidence | 960x576 (full), light ESS 480x288 (wide) | full, wide | 10 | 0 (= `rate_hz`) |
@@ -109,7 +109,7 @@ resolution.
 
 Fast-FS has no confidence output, so `threshold` (ESS confidence, 0.4) does
 nothing for it, and in the dark it invents surfaces. The dark filter in
-`depth_filter` covers part of that, the ESS gate the rest.
+`depth_filter` covers part of that; the ESS gate does it better and replaces it.
 
 Measured again 2026-12-16 (6 head poses, 30 pairs each, dusk with 40-63 % of
 each image dark; current camera mode and calibration; the floor from TF as the
@@ -132,19 +132,53 @@ measured 10-14 cm below the floor with every network: the reflection is matched
 correctly, so no network fixes it (the guard's drop-off limit is 35 cm).
 
 The gated model runs both and keeps a Fast-FS pixel only where ESS agrees
-within 10 %. Live on the same frames (2026-12-16), a strip of floor known to be
-clear got obstacle-height points from Fast-FS alone in 9 % of frames in a dim
-view and 41-93 % in the dark corner, gated in none. The coverage it costs: 61
-against 73 % of pixels in a lit view, 33 against 55 % in the dim one, 9 against
-33 % in the dark corner, where real shelf edges and a bin lid ESS could not
-confirm went with the phantoms (unknown to nvblox, not occupied). A veto rule
-(`ess_gate_mode:=veto`, drop only what ESS contradicts) kept more of them but
-still put phantoms in the clear strip in 79 % of the dark-corner frames: there
-ESS is empty, not contradicting. At 8 Hz the two networks backed the container
-up after a few minutes (0.4-0.8 s latency, a third of the frames without their
-ESS depth); at 5 Hz, 170 ms from the camera stamp and none missing. Fast-FS
-alone at 8 Hz drops pairs too (`TensorPairSyncNode` "unsynchronized tensor
-pair", 4407 on 2026-12-16): 8 is more than it keeps up with.
+within 10 %. Which ESS, and whether to keep the dark filter, on those 6 views
+(means; "real" is the share of real obstacle pixels kept):
+
+| | Pixels kept | Real | Open floor in the obstacle slice (worst view) | ESS time per pair |
+|---|---|---|---|---|
+| Fast-FS + dark filter, no gate | 61.0 % | 61.7 % | 3.76 % (21.34 %) | |
+| ESS 960x576 + dark filter | 45.3 % | 45.0 % | 0.04 % (0.11 %) | 9.7 ms |
+| ESS 960x576 | 61.2 % | 51.4 % | 0.11 % (0.32 %) | 9.7 ms |
+| light ESS + dark filter | 47.7 % | 50.8 % | 0.08 % (0.15 %) | 3.5 ms |
+| **light ESS (default)** | 65.9 % | 61.3 % | 0.18 % (0.50 %) | 3.5 ms |
+
+The dark filter on top of the gate only cost coverage: 16 % of all pixels were
+ones ESS had confirmed, and Fast-FS at 960x576 agreed with 95 % of those. With
+light ESS an agreement of 8 % instead of 10 % gave 0.13 % (worst 0.28 %) on the
+floor for 57.2 % of the real obstacles.
+
+Live on the same frames (2026-12-16 evening, 5 Hz), a strip of floor known to
+be clear (0.5-2 m ahead, 0.6 m wide), judged by the guard's own rule
+(alfie_nav `lookahead.obstacle_cells`):
+
+| Head pose (pitch, yaw) | Frames with an obstacle there: Fast-FS + dark filter | gated | Pixels kept: Fast-FS + dark filter | gated |
+|---|---|---|---|---|
+| level, ahead | 0 of 273 | 0 | 73 % | 75 % |
+| 15 down | 0 of 269 | 0 | 65 % | 83 % |
+| 30 down | 0 of 414 | 0 | 54 % | 83 % |
+| 20 down, 40 right | 0 of 283 | 0 | 66 % | 84 % |
+| 20 down, 40 left (dim) | 3 of 421 | 0 | 55 % | 63 % |
+| 35 down, 60 left (dark shelves) | 263 of 271 | 1 | 33 % | 12 % |
+
+Fast-FS alone varies from run to run: counting any 20 pixels in the strip, it
+had them in 0-11 % of frames 30 degrees down, 0-9 % in the dim view and 41-93 %
+in the dark corner. By that count light ESS let 2 frames of 579 through in the
+dim view (a patch of floor half a metre away read 8 % near), the 960x576 ESS
+none of 561. In the dark corner the gate also drops real shelf edges and a bin
+lid that ESS could not confirm (unknown to nvblox, not occupied). Not checked:
+whether it hides a dark stairwell from the guard's drop-off check.
+
+Dropping only what ESS contradicts does not work: in the dark corner ESS is
+empty, not contradicting, and phantoms stayed in 79 % of the frames.
+
+The rate: 12 minutes at 5 Hz with the rest of the stack up held 4.8 Hz, 145-153 ms
+from the camera stamp (median; about 60 ms more in the dark corner), and after
+startup no frame went without its ESS depth. At 8 Hz with the 960x576 ESS the
+container backed up after a few minutes (0.4-0.8 s latency, a third of the frames
+without their ESS depth); light ESS has not been tried at 8. Fast-FS alone at
+8 Hz drops pairs too (`TensorPairSyncNode` "unsynchronized tensor pair", 4407 on
+2026-12-16): 8 is more than it keeps up with.
 
 Why the full stream: depth error grows as z^2 / (f * baseline) per pixel of
 disparity error. On the 352-wide stream (f about 130 px, 6 cm baseline) 2 m is
@@ -160,7 +194,8 @@ nvblox, the point cloud and RTAB-Map hold on to (the resized colour image, the
 depth) keep 40 blocks: 10 ran out on the live cameras within 27 s and the
 container aborted. Tensors the next node consumes at once get 12.
 
-The gated model's container measured 4.5 GB resident (2026-12-16).
+The gated model's container measures 3.4 GB resident (2026-12-16); with the
+960x576 ESS (`gate_model:=ess`) and its resize nodes it was 4.4 GB.
 
 The container runs under `choom -n 1000`, first in line for the OOM killer
 (on 2026-12-05 it pushed the stack past 64 GB and the kernel killed the LLM
@@ -179,8 +214,8 @@ All under `/alfie/depth`.
 | `left/image_resize`, `right/image_resize` | Image (rgb8) | resize | rectified colour at the model size |
 | `left/camera_info_resize`, `right/camera_info_resize` | CameraInfo | resize | intrinsics of the depth image; the right eye's `P[0,3] = -fx * baseline` |
 | `depth_raw` | Image (32FC1, m) | disparity_to_depth | unfiltered |
-| `depth_raw_ess` | Image (32FC1, m) | disparity_to_depth_ess | gated model: ESS's depth of the same pair (960x576), confident pixels only; its chain uses `{left,right}/ess/...`, `ess/tensor_pub`, `ess/tensor_sub`, `ess/disparity` |
-| `depth` | Image (32FC1, m) | depth_filter | filtered; every frame. Invalid pixels are 0 |
+| `depth_raw_ess` | Image (32FC1, m) | disparity_to_depth_ess | gated model: ESS's depth of the same pair (480x288; 960x576 with `gate_model:=ess`), confident pixels only; its chain uses `{left,right}/ess/...`, `ess/tensor_pub`, `ess/tensor_sub`, `ess/disparity` |
+| `depth` | Image (32FC1, m) | depth_filter | filtered; every frame (gated model: every frame ESS has checked), never out of order. Invalid pixels are 0 |
 | `depth_mapped` | Image (32FC1, m) | depth_filter | `depth` minus the frames taken while turning or without a dark-filter check: nvblox only |
 | `points` | sensor_msgs/PointCloud2 | depth_filter | coloured, one point per 5 cm cube out to 3 m, camera frame |
 | `nvblox_node/static_map_slice` | nvblox_msgs/DistanceMapSlice | nvblox | the ESDF slice Nav2's costmap layers read |
@@ -218,19 +253,19 @@ How navigation uses the map, its decay and its blind spots are in the
 ## depth_filter
 
 Between `depth_raw` and everything that reads depth. The filters, in order
-(each has an on/off parameter, all on by default except the gate, which the
-gated model turns on):
+(each has an on/off parameter; the gated model turns the ESS gate on and the
+dark filter off, the others the reverse):
 
 - **ESS gate** (`ess_gate`). Fast-FS has no confidence output and in the dark
   invents whole surfaces; ESS is noisier but leaves a pixel empty when it cannot
-  match it. A Fast-FS pixel is kept only where ESS has a depth too (its
-  960x576 depth averaged over each 2x2 block) and the two agree within
-  `ess_gate_rel` (10 %). 5 % cut coverage to 28-47 % of pixels offline; at 20 %
-  phantoms came back in a dim view. `ess_gate_mode:=veto` drops only what ESS
-  contradicts (see "Models" for why that is not the default). A Fast-FS frame
-  waits up to `ess_wait_s` (0.5 s) for its ESS depth; without it the frame
-  still goes out on `depth`, but not to nvblox.
-
+  match it. A Fast-FS pixel is kept only where ESS has a depth too and the two
+  agree within `ess_gate_rel` (10 %); at 5 % a quarter of the pixels went, at
+  20 % phantoms came back in a dim view. The numbers are in "Models". The two
+  depths are paired by stamp, in either order of arrival (`StampPairer`). A
+  Fast-FS frame that never gets its ESS depth is dropped, from `depth` too,
+  because the guard brakes for what it sees there; the stats line counts them.
+  If ESS dies, `depth` stops and the supervisor restarts the pipeline (tested by
+  unloading `tensor_rt_ess`: no unchecked frame, depth back after 62 s).
 - **Dark filter.** Where the image is nearly black the network has nothing to
   match and invents a smooth surface. Measured 2026-12-12 in a room lit by
   monitors: the dark floor came out at about half its distance, 0.4-0.7 m above
@@ -239,7 +274,7 @@ gated model turns on):
   confirm it: the left window and the right window its depth points to must
   correlate (ZNCC >= `dark_min_match`, 0.6). On 6 frames of that scene it
   dropped 93 % of the wrong obstacle-height pixels and 18 % of the right ones.
-  Lit pixels are left alone. Without the image pair for a frame the check
+  Lit pixels are left alone. Off with the ESS gate. Without the image pair for a frame the check
   cannot run: the frame still goes out on `depth`, but not to nvblox.
 - **Edge filter.** A learned stereo network smooths depth across an object's
   silhouette, leaving "flying pixels" between the object and what is behind
@@ -417,9 +452,10 @@ input (`/alfie/cmd/head/agent`) so idle face tracking does not move it.
 | `groot_rate_hz` | the model's (0.1 / 0.1 / 0.1 / 0) | pairs per second during a GR00T run when the pause is off; 0 = `rate_hz` |
 | `allow_uncalibrated` | false | fabricate CameraInfo without calibration YAMLs (not metric) |
 | `threshold` | 0.4 | ESS confidence threshold (the gated model's ESS too) |
-| `ess_gate_mode`, `ess_gate_rel` | confirm, 0.10 | gated model: keep only what ESS backs (confirm) or drop only what it contradicts (veto); agreement as a fraction of the ESS depth |
+| `gate_model` | `light_ess` | gated model: the ESS that checks Fast-FS, `light_ess` (480x288) or `ess` (960x576) |
+| `ess_gate_rel` | 0.10 | gated model: agreement, as a fraction of the ESS depth |
 | `stamp_offset_s` | 0.03 | stamp depth this much earlier than the camera did |
-| `dark_filter`, `dark_below`, `dark_min_match` | true, 40.0, 0.6 | |
+| `dark_filter`, `dark_below`, `dark_min_match` | the model's (gated: false, else true), 40.0, 0.6 | |
 | `edge_filter`, `edge_rel` | true, 0.05 | |
 | `motion_gate`, `max_map_rate` | true, 1.0 rad/s | |
 | `use_nvblox` | true | |
@@ -440,7 +476,6 @@ input (`/alfie/cmd/head/agent`) so idle face tracking does not move it.
 | Param | Default | |
 |---|---|---|
 | `ess_gate` | false | set by the launch for the gated model; reads `depth_raw_ess` |
-| `ess_wait_s` | 0.5 | how long a Fast-FS frame waits for its ESS depth |
 | `dark_window_px` | 9 | ZNCC window, tuned at 480x288 |
 | `edge_dilate_px` | 1 | |
 | `self_filter`, `body_frame` | true, `base_footprint` | |
@@ -543,7 +578,7 @@ python3 -m pytest -q src/alfie_depth/test
 
 | File | Covers |
 |---|---|
-| `test_depth_filter.py` | ESS gate (confirm and veto, size matching), edge, dark, body, arm and floor-band masks, motion rate, voxel cloud |
+| `test_depth_filter.py` | ESS gate (agreement, size matching), pairing by stamp (late, missing and dead ESS), edge, dark, body, arm and floor-band masks, motion rate, voxel cloud |
 | `test_calib.py` | detection and solve against a rendered board with known cameras (`synthetic_board.py`), checks, YAML round trip |
 | `test_calib_guide.py` | what Alfie says for boards at known poses |
 | `test_supervise.py` | when a running launch counts as stalled, GR00T runs included |

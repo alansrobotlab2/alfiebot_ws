@@ -23,22 +23,25 @@ chair in front of Alfie is dark too, but it does match). Lit pixels are left
 alone: there the net is right on plain walls, where the windows hold only
 noise and do not correlate.
 Without the image pair of a depth frame the check cannot run: the frame still
-goes out on ``depth``, but not to nvblox.
+goes out on ``depth``, but not to nvblox. Off with the ESS gate, where it only
+cost coverage: 16 % of all pixels were ones ESS had confirmed and the dark
+filter still dropped, and Fast-FS at 960x576 agreed with 95 % of those.
 
 ESS gate (``ess_gate``, launched with model:=fast_foundationstereo_gated).
 C-Fast-FoundationStereo has no confidence output and in the dark it invents
 whole surfaces; ESS is noisier but leaves a pixel empty when it cannot match
 it. Both run on the same rectified pair, and a Fast-FS pixel is kept only
 where ESS has a depth too and the two agree within ``ess_gate_rel`` of the
-ESS depth (``ess_gate_mode`` confirm); with veto, ESS only removes a pixel it
-has a different depth for, and where ESS is empty Fast-FS stays. Measured offline 2026-12-16 (6 head poses at dusk, 30 pairs each):
-in the darkest view Fast-FS put 21 % of the open floor into nvblox's obstacle
-slice in every frame even after the dark filter, the gate 0 %; elsewhere the
-gate left about ESS's coverage (35-60 % of pixels) with Fast-FS's noise. 5 %
-cut coverage to 28-47 %; at 20 % phantoms came back in a dim view. The ESS
-depth arrives on ``depth_raw_ess`` (its own size, here 960x576) with the same
-stamp; a Fast-FS frame waits up to ``ess_wait_s`` for it, and without it goes
-out on ``depth`` but not to nvblox.
+ESS depth. Measured offline 2026-12-16 (6 head poses at dusk, 30 pairs each;
+the numbers are in the README, "Models"): in the darkest view Fast-FS put 21 %
+of the open floor into nvblox's obstacle slice in every frame even after the
+dark filter, gated 0 %. An agreement of 5 % cut coverage by a quarter; at 20 %
+phantoms came back in a dim view. Only dropping what ESS contradicts does not
+work: in the dark ESS is empty, not contradicting.
+The ESS depth arrives on ``depth_raw_ess`` with the same stamp, in either
+order (``StampPairer``). A Fast-FS frame that never gets one is dropped, from
+``depth`` too: the guard holds the base for what it sees there. If ESS dies,
+``depth`` stops and the supervisor restarts the pipeline.
 
 Edge filter. A learned stereo net (ESS, FoundationStereo) smooths depth across an
 object's silhouette, so the pixels at a depth jump land in the air between the
@@ -96,7 +99,6 @@ both 0 and NaN).
 """
 
 import math
-import time
 
 import numpy as np
 import cv2
@@ -107,6 +109,8 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image, PointCloud2, PointField
 from tf2_ros import Buffer, TransformException, TransformListener
+
+from alfie_bringup.spin import spin
 
 
 def edge_mask(z, edge_rel, dilate_px):
@@ -134,36 +138,63 @@ def edge_mask(z, edge_rel, dilate_px):
     return bad & valid
 
 
+class StampPairer:
+    """Two streams paired by stamp: ``add`` returns ``(a, b)`` when both sides
+    of a stamp are there, in either order of arrival, else None.
+
+    Pairs only come out forward in time. Once one is out, whatever is older is
+    dropped, so a partner that arrives late cannot put an old frame after a
+    newer one. ``dropped`` counts the ``a`` frames that went without a pair."""
+
+    def __init__(self, keep=4):
+        self._waiting = ({}, {})
+        self._keep = keep
+        self._last = None
+        self.dropped = 0
+
+    def add(self, side, key, value):
+        """``side``: 0 for an ``a``, 1 for a ``b``. ``key`` orders in time."""
+        if self._last is not None and key <= self._last:
+            self.dropped += side == 0
+            return None
+        mine, other = self._waiting[side], self._waiting[1 - side]
+        mine[key] = value
+        if key in other:
+            pair = self._waiting[0].pop(key), self._waiting[1].pop(key)
+            self._last = key
+            self._forget(key)
+            return pair
+        if len(mine) > self._keep:
+            self._forget(sorted(mine)[-self._keep])
+        return None
+
+    def _forget(self, before):
+        for side, waiting in enumerate(self._waiting):
+            for key in [k for k in waiting if k < before]:
+                del waiting[key]
+                self.dropped += side == 0
+
+
 def match_size(z, shape):
-    """Depth ``z`` brought to ``shape``: the mean of the valid pixels of each
-    block when the sizes divide evenly, nearest neighbour otherwise. Invalid
-    pixels (0 or NaN in, NaN out)."""
+    """Depth ``z`` (0 or NaN = invalid) brought down to ``shape``: the mean of
+    the valid pixels that fall on each one, 0 where there are none."""
+    ok = np.isfinite(z) & (z > 0)
+    z = np.where(ok, z, 0.0).astype(np.float32)
     if z.shape == tuple(shape):
-        return np.where(np.isfinite(z) & (z > 0), z, np.nan).astype(np.float32)
-    h, w = shape
-    if z.shape[0] % h == 0 and z.shape[1] % w == 0:
-        fy, fx = z.shape[0] // h, z.shape[1] // w
-        b = z.reshape(h, fy, w, fx).astype(np.float32)
-        ok = np.isfinite(b) & (b > 0)
-        n = ok.sum(axis=(1, 3))
-        s = np.where(ok, b, 0.0).sum(axis=(1, 3))
-        with np.errstate(invalid='ignore', divide='ignore'):
-            return np.where(n > 0, s / n, np.nan).astype(np.float32)
-    zz = np.where(np.isfinite(z) & (z > 0), z, np.nan).astype(np.float32)
-    return cv2.resize(zz, (w, h), interpolation=cv2.INTER_NEAREST)
+        return z
+    size = (shape[1], shape[0])
+    share = cv2.resize(ok.astype(np.float32), size, interpolation=cv2.INTER_AREA)
+    total = cv2.resize(z, size, interpolation=cv2.INTER_AREA)
+    return np.where(share > 0, total / np.maximum(share, 1e-6), 0.0).astype(np.float32)
 
 
-def ess_gate_mask(z, ess, rel, veto=False):
-    """True where a valid pixel of ``z`` is not backed by ESS: ESS has a depth
-    that differs from it by more than ``rel`` of the ESS depth, or (unless
-    ``veto``) ESS has no depth there at all."""
+def ess_gate_mask(z, ess, rel):
+    """True where ESS does not back a valid pixel of ``z``: it has no depth
+    there, or one that differs by more than ``rel`` of the ESS depth."""
     e = match_size(ess, z.shape)
     valid = np.isfinite(z) & (z > 0)
-    has = np.isfinite(e)
     with np.errstate(invalid='ignore'):
-        agree = has & (np.abs(z - e) <= rel * e)
-    if veto:
-        return valid & has & ~agree
+        agree = (e > 0) & (np.abs(z - e) <= rel * e)
     return valid & ~agree
 
 
@@ -338,8 +369,6 @@ class DepthFilterNode(Node):
         self.declare_parameter('dark_window_px', 9)       # tuned at 480x288
         self.declare_parameter('ess_gate', False)
         self.declare_parameter('ess_gate_rel', 0.10)
-        self.declare_parameter('ess_gate_mode', 'confirm')   # or 'veto'
-        self.declare_parameter('ess_wait_s', 0.5)
         self.declare_parameter('edge_filter', True)
         self.declare_parameter('edge_rel', 0.05)
         self.declare_parameter('edge_dilate_px', 1)
@@ -378,8 +407,6 @@ class DepthFilterNode(Node):
         self._dark_win = int(gp('dark_window_px'))
         self._ess_gate = gp('ess_gate')
         self._ess_rel = float(gp('ess_gate_rel'))
-        self._ess_veto = gp('ess_gate_mode') == 'veto'
-        self._ess_wait = float(gp('ess_wait_s'))
         self._edge = gp('edge_filter')
         self._edge_rel = gp('edge_rel')
         self._dilate = int(gp('edge_dilate_px'))
@@ -393,7 +420,7 @@ class DepthFilterNode(Node):
         self._band = (float(gp('floor_band_m')), float(gp('floor_band_per_m')))
         self._k = None
         self._fb = None
-        self._gate = gp('motion_gate')
+        self._motion_gate = gp('motion_gate')
         self._max_rate = gp('max_map_rate')
         self._window = Duration(seconds=gp('gate_window_s'))
         self._fixed = gp('fixed_frame')
@@ -419,38 +446,37 @@ class DepthFilterNode(Node):
         if self._dark or self._points:
             self.create_subscription(Image, 'left/image_resize',
                                      lambda m: self._on_eye('left', m), out_qos)
+        # The intrinsics of the depth image (the network's size), and for the
+        # dark filter the baseline: the right eye's P[0, 3] is -fx * baseline.
+        self.create_subscription(CameraInfo, 'left/camera_info_resize', self._on_info, out_qos)
         if self._dark:
             self.create_subscription(Image, 'right/image_resize',
                                      lambda m: self._on_eye('right', m), out_qos)
-        # The intrinsics of the depth image (the network's size), and the
-        # baseline: the right eye's P[0, 3] is -fx * baseline.
-        self.create_subscription(CameraInfo, 'left/camera_info_resize', self._on_info, out_qos)
-        self.create_subscription(CameraInfo, 'right/camera_info_resize', self._on_right_info,
-                                 out_qos)
+            self.create_subscription(CameraInfo, 'right/camera_info_resize',
+                                     self._on_right_info, out_qos)
         # Reliable in: a 960x576 float depth is 2.2 MB, and best-effort lost
         # 60% of them between processes (measured 2026-12-11: 2.9 of 7.2 Hz).
-        self.create_subscription(Image, 'depth_raw', self._on_depth, out_qos)
-        # ESS's depth of the same pair (ess_gate): the last few by stamp, and
-        # the Fast-FS frames still waiting for theirs.
-        self._ess = {}
-        self._pending = {}
         if self._ess_gate:
-            self.create_subscription(Image, 'depth_raw_ess', self._on_ess, out_qos)
-            self.create_timer(0.1, self._flush_pending)
+            self._pairs = StampPairer()
+            self.create_subscription(Image, 'depth_raw', lambda m: self._on_pair(0, m), out_qos)
+            self.create_subscription(Image, 'depth_raw_ess', lambda m: self._on_pair(1, m),
+                                     out_qos)
+        else:
+            self.create_subscription(Image, 'depth_raw', self._process, out_qos)
 
         self._n = self._gated = self._no_tf = self._self_frames = self._self_px = 0
-        self._no_pair = self._no_ess = 0
+        self._no_pair = 0
         self._removed = self._dark_removed = self._floored = self._ess_removed = 0.0
         self.create_timer(gp('stats_period_s'), self._stats)
         self.get_logger().info(
             f'depth_filter: ESS gate {"on" if self._ess_gate else "off"} '
-            f'({"veto" if self._ess_veto else "confirm"}, within {self._ess_rel:.0%}), dark filter {"on" if self._dark else "off"} (below '
+            f'(within {self._ess_rel:.0%}), dark filter {"on" if self._dark else "off"} (below '
             f'{self._dark_below:.0f}, match {self._dark_match}), '
             f'edges {"on" if self._edge else "off"} (rel {self._edge_rel}, '
             f'dilate {self._dilate}), self filter {"on" if self._self else "off"} '
             f'({self._body} box {self._box}, arms {"on" if self._arms else "off"} '
             f'r {self._arm_r}), floor band '
-            f'{"on" if self._floor else "off"} ({self._band[0]} m + {self._band[1]} per m), map gate {"on" if self._gate else "off"} '
+            f'{"on" if self._floor else "off"} ({self._band[0]} m + {self._band[1]} per m), map gate {"on" if self._motion_gate else "off"} '
             f'(> {self._max_rate} rad/s), points {"on" if self._points else "off"}')
 
     def _on_info(self, msg):
@@ -519,52 +545,28 @@ class DepthFilterNode(Node):
     def _key(msg):
         return (msg.header.stamp.sec, msg.header.stamp.nanosec)
 
-    def _on_ess(self, msg):
-        if msg.encoding != '32FC1':
-            return
-        key = self._key(msg)
-        self._ess[key] = np.frombuffer(msg.data, np.float32).reshape(msg.height, msg.width)
-        for old in sorted(self._ess)[:-6]:
-            del self._ess[old]
-        waiting = self._pending.pop(key, None)
-        if waiting is not None:
-            self._process(waiting[1], self._ess[key])
+    def _on_pair(self, side, msg):
+        pair = self._pairs.add(side, self._key(msg), msg)
+        if pair is not None:
+            self._process(*pair)
 
-    def _flush_pending(self):
-        now = time.monotonic()
-        for key in sorted(self._pending):
-            if now - self._pending[key][0] > self._ess_wait:
-                self._process(self._pending.pop(key)[1], None)
-
-    def _on_depth(self, msg):
-        if not self._ess_gate:
-            self._process(msg, None)
-            return
-        key = self._key(msg)
-        if key in self._ess:
-            self._process(msg, self._ess[key])
-            return
-        self._pending[key] = (time.monotonic(), msg)
-        for old in sorted(self._pending)[:-3]:      # never let them pile up
-            self._process(self._pending.pop(old)[1], None)
-
-    def _process(self, msg, ess):
+    def _process(self, msg, ess=None):
         self._n += 1
         out = msg
         stamp = self._key(msg)
         left = self._eyes['left'].get(stamp)
         right = self._eyes['right'].get(stamp)
         checked = not self._dark        # the dark filter ran (or is off)
-        ess_checked = not self._ess_gate
         z = None
         if msg.encoding == '32FC1':
             z = np.frombuffer(msg.data, np.float32).reshape(msg.height, msg.width)
             bad = np.zeros(z.shape, bool)
-            if self._ess_gate and ess is not None:
-                gate = ess_gate_mask(z, ess, self._ess_rel, self._ess_veto)
-                self._ess_removed += gate.mean()
-                bad |= gate
-                ess_checked = True
+            if ess is not None:
+                unbacked = ess_gate_mask(
+                    z, np.frombuffer(ess.data, np.float32).reshape(ess.height, ess.width),
+                    self._ess_rel)
+                self._ess_removed += unbacked.mean()
+                bad |= unbacked
             if (self._dark and self._fb and left is not None and right is not None
                     and left[0].shape == z.shape == right[0].shape):
                 dark = dark_mask(z, left[0], right[0], self._fb, self._dark_below,
@@ -602,13 +604,10 @@ class DepthFilterNode(Node):
                 and left is not None and left[1].shape[:2] == z.shape):
             self._publish_points(z, left[1], msg.header)
 
-        if not ess_checked:
-            self._no_ess += 1
-            return
         if not checked:
             self._no_pair += 1
             return
-        if self._gate:
+        if self._motion_gate:
             rate = self._rate(msg.header.frame_id, msg.header.stamp)
             if rate is None:
                 self._no_tf += 1
@@ -632,7 +631,13 @@ class DepthFilterNode(Node):
             point_step=16, row_step=16 * len(xyz), data=cloud.tobytes(), is_dense=True))
 
     def _stats(self):
+        no_ess = 0
+        if self._ess_gate:
+            no_ess, self._pairs.dropped = self._pairs.dropped, 0
         if not self._n:
+            if no_ess:
+                self.get_logger().warn(f'no depth out: {no_ess} frames dropped, none had an '
+                                       f'ESS depth')
             return
         self.get_logger().info(
             f'{self._n} frames: filters removed {100 * self._removed / self._n:.1f}% '
@@ -641,10 +646,10 @@ class DepthFilterNode(Node):
             f'put {100 * self._floored / self._n:.1f}% on the floor; '
             f'{self._self_frames} saw Alfie himself ({self._self_px} px removed); '
             f'{self._gated} held back from the map (turning), {self._no_pair} (no image '
-            f'pair to check the dark parts), {self._no_ess} (no ESS depth), '
-            f'{self._no_tf} without TF')
+            f'pair to check the dark parts), {self._no_tf} without TF'
+            + (f'; {no_ess} dropped (no ESS depth)' if self._ess_gate else ''))
         self._n = self._gated = self._no_tf = self._self_frames = self._self_px = 0
-        self._no_pair = self._no_ess = 0
+        self._no_pair = 0
         self._removed = self._dark_removed = self._floored = self._ess_removed = 0.0
 
 
@@ -652,7 +657,7 @@ def main(args=None):
     rclpy.init(args=args)
     node = DepthFilterNode()
     try:
-        rclpy.spin(node)
+        spin(node)
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:
