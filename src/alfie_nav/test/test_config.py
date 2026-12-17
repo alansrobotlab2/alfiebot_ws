@@ -41,9 +41,9 @@ def test_costmaps_share_footprint_and_obstacle_source():
     glob = nav2['/alfie/nav/global_costmap/global_costmap']['ros__parameters']
     assert local['footprint'] == glob['footprint']
     # the same nvblox layer, but for the frame each is told to draw it in
-    frame = 'nav2_costmap_global_frame'
-    assert ({k: v for k, v in local['nvblox_layer'].items() if k != frame}
-            == {k: v for k, v in glob['nvblox_layer'].items() if k != frame})
+    own = 'nav2_costmap_global_frame'
+    assert ({k: v for k, v in local['nvblox_layer'].items() if k != own}
+            == {k: v for k, v in glob['nvblox_layer'].items() if k != own})
     # the planning map: RTAB-Map's grid through map_filter (specks, Map Editor edits)
     assert glob['static_layer']['map_topic'] == '/alfie/nav/map_planning'
     assert glob['trinary_costmap'] is False   # keeps the editor's soft value
@@ -72,31 +72,44 @@ def test_frames_agree():
 
 def test_velocity_limits_match_controller():
     nav2 = _yaml('nav2.yaml')
-    mppi = nav2['/alfie/nav/controller_server']['ros__parameters']['FollowPath']
+    follow = nav2['/alfie/nav/controller_server']['ros__parameters']['FollowPath']
     smoother = nav2['/alfie/nav/velocity_smoother']['ros__parameters']
-    assert smoother['max_velocity'] == [mppi['vx_max'], mppi['vy_max'], mppi['wz_max']]
+    assert smoother['max_velocity'][0] == follow['desired_linear_vel']
+    # Pure pursuit turns at speed x curvature, at most 2 sin(a) / lookahead for
+    # a point just under the angle it turns in place for. The smoother must not
+    # cut that: he would drive a wider bend than the one checked.
+    bend = 2 * math.sin(follow['rotate_to_heading_min_angle']) / follow['lookahead_dist']
+    speed = max(follow['desired_linear_vel'] / (bend * follow['regulated_linear_scaling_min_radius']),
+                follow['regulated_linear_scaling_min_speed'])
+    assert speed * bend <= smoother['max_velocity'][2]
     # Only the backup recovery reverses, slowly; nothing moves sideways.
     assert -0.10 <= smoother['min_velocity'][0] < 0.0
     assert smoother['min_velocity'][1] == smoother['max_velocity'][1] == 0.0
 
 
 def test_controller_turns_first_and_only_drives_forward():
-    # One forward camera: the base turns in place to face the path
-    # (RotationShimController), then MPPI drives it forward. Strafing or
-    # reversing goes where the camera is not pointed.
-    nav2 = _yaml('nav2.yaml')
-    follow = nav2['/alfie/nav/controller_server']['ros__parameters']['FollowPath']
-    assert follow['plugin'] == 'nav2_rotation_shim_controller::RotationShimController'
-    assert follow['primary_controller'] == 'nav2_mppi_controller::MPPIController'
-    assert follow['motion_model'] == 'DiffDrive'
-    assert follow['vx_min'] == 0.0 and follow['vy_max'] == 0.0
-    assert follow['rotate_to_goal_heading'] is True
-    assert 0.0 < follow['angular_disengage_threshold'] < follow['angular_dist_threshold']
+    # One forward camera: the base turns in place to face the path, then drives
+    # forward along it. Reversing goes where the camera is not pointed.
+    from alfie_nav import lookahead
+    server = _yaml('nav2.yaml')['/alfie/nav/controller_server']['ros__parameters']
+    follow = server['FollowPath']
+    assert follow['plugin'] == ('nav2_regulated_pure_pursuit_controller::'
+                                'RegulatedPurePursuitController')
+    assert follow['allow_reversing'] is False
+    assert follow['use_rotate_to_heading'] is True
+    # what he starts to drive toward is inside what the guard calls looked at
+    assert 0.0 < follow['rotate_to_heading_min_angle'] < lookahead.GAZE_HALF
     # nvblox is given no frame taken while the camera turns faster than 1 rad/s
     assert follow['rotate_to_heading_angular_vel'] < 1.0
-    assert follow['rotate_to_heading_angular_vel'] <= follow['wz_max']
-    for critic in follow['critics']:
-        assert critic in follow, critic
+
+
+def test_something_on_the_path_is_waited_out():
+    # Pure pursuit does not steer round what is not in the plan. It must stand
+    # long enough for the behavior tree to plan again (checked every second).
+    server = _yaml('nav2.yaml')['/alfie/nav/controller_server']['ros__parameters']
+    assert server['FollowPath']['use_collision_detection'] is True
+    assert (2.0 <= server['failure_tolerance']
+            < server['progress_checker']['movement_time_allowance'])
 
 
 def test_turning_counts_as_progress():
@@ -439,3 +452,12 @@ def test_a_goal_keeps_its_path_until_it_is_blocked():
     assert int(valid.get('server_timeout')) >= 100        # 20 ms default times out
     assert [e.tag for e in keep.iter('Inverter')][0] == 'Inverter'
     assert next(keep.iter('GlobalUpdatedGoal')) is not None
+    # Arriving, the path is kept while the controller copes with it: a replan
+    # that ends a cell elsewhere sent him back out of the final turn.
+    near, checked = list(next(e for e in keep.iter('Fallback')))
+    assert [e.tag for e in near] == ['GoalReached', 'Inverter'] and checked.tag == 'IsPathValid'
+    assert near[1][0].tag == 'WouldAControllerRecoveryHelp'
+    nav2 = _yaml('nav2.yaml')
+    checker = nav2['/alfie/nav/controller_server']['ros__parameters']['general_goal_checker']
+    tol = nav2['/alfie/nav/bt_navigator']['ros__parameters']['goal_reached_tol']
+    assert checker['xy_goal_tolerance'] + 0.05 < tol <= 0.35

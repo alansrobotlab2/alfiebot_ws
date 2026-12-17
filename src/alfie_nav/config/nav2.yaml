@@ -30,6 +30,9 @@
     # up within 0.3 s of the first stall, its 6 retries unused.
     default_server_timeout: 500
     wait_for_service_timeout: 1000
+    # Nearer than this the tree stops replanning (GoalReached, "Arriving"). The
+    # goal itself is reached at the goal checker's 0.15 m.
+    goal_reached_tol: 0.25
     action_server_result_timeout: 900.0
     navigators: ["navigate_to_pose", "navigate_through_poses"]
     navigate_to_pose:
@@ -48,7 +51,11 @@
     min_x_velocity_threshold: 0.001
     min_y_velocity_threshold: 0.001   # holonomic: vy is real
     min_theta_velocity_threshold: 0.001
-    failure_tolerance: 0.3
+    # How long the controller may find no way on before the goal's recoveries
+    # (a backup first). It finds none whenever something stands on the path:
+    # at 0.3 s a person walking through ended the attempt. Meanwhile he stands,
+    # and within a second or so the behavior tree has planned round it.
+    failure_tolerance: 3.0
     progress_checker_plugins: ["progress_checker"]
     goal_checker_plugins: ["general_goal_checker"]
     controller_plugins: ["FollowPath"]
@@ -67,117 +74,45 @@
       xy_goal_tolerance: 0.15
       yaw_goal_tolerance: 0.2
     FollowPath:
-      # Turn first: whenever the path 0.5 m ahead lies more than
-      # angular_dist_threshold off his heading (a new goal, a sharp corner),
-      # the shim turns him in place until it is within
-      # angular_disengage_threshold, and only then hands over to MPPI. At the
-      # goal it turns him in place to the goal's heading. Until 2026-12-12 MPPI
-      # ran alone with the Omni model: it strafed and backed up to 0.10 m/s
-      # into space the camera was not pointed at. At 0.4 rad (23 deg) the
-      # 1 Hz replans around inflation kept tripping it: stop, turn, look, go,
-      # every 10-25 s on a cross-house goal (2026-12-14). Under 0.7 MPPI
-      # curves onto the path while driving; the head looks up to 0.45 rad
-      # into the bend and the guard accepts 40 deg, so the camera still
-      # covers where he goes.
-      plugin: "nav2_rotation_shim_controller::RotationShimController"
-      primary_controller: "nav2_mppi_controller::MPPIController"
-      angular_dist_threshold: 0.7
-      angular_disengage_threshold: 0.15
-      forward_sampling_distance: 0.5
+      # Pure pursuit: he drives along the plan toward a point 0.4 m ahead on it.
+      # Until 2026-12-16 this was MPPI behind a RotationShimController, and MPPI
+      # kept parking him: it weighs sampled motions against each other, and from
+      # a standstill, near furniture or within 0.5 m of the goal, "stay" often
+      # won, until the progress checker gave up and the backup moved him. That
+      # evening 13 such stalls took 258 s, 168 s of it within 0.3 m of the goal.
+      # Replayed in simulation from 9 of them, MPPI reached 11 of 27 goals and
+      # this 27 of 27, at 2 cm less clearance in a 75 cm doorway (19 cm).
+      # The price: he no longer bends round something that is not in the plan.
+      # He stops for it, and the behavior tree plans again (IsPathValid, 1 Hz).
+      plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
+      desired_linear_vel: 0.25
+      use_velocity_scaled_lookahead_dist: false
+      lookahead_dist: 0.4
+      transform_tolerance: 0.3  # depth/TF arrive ~0.1-0.2 s late
+      # Forward only: he cannot see behind, and the base's strafing would take
+      # him where the camera is not pointed.
+      allow_reversing: false
+      # Turn in place whenever the point ahead lies more than this off his
+      # heading (a new goal, a sharp corner), and at the goal to its heading.
+      # Under it he curves onto the path while driving; the guard accepts 0.7
+      # rad between gaze and travel, so the camera still covers where he goes.
+      use_rotate_to_heading: true
+      rotate_to_heading_min_angle: 0.6
       # Under depth_filter's 1 rad/s motion gate, so nvblox keeps getting
       # frames while he turns.
       rotate_to_heading_angular_vel: 0.6
       max_angular_accel: 2.0
-      simulate_ahead_time: 1.0
-      rotate_to_goal_heading: true
-      # Only at the start of a goal (a replanned path to the same goal does
-      # not count). Re-armed on every path, it fought MPPI at corners: MPPI
-      # turned him into the new corridor early, the shim saw the path 0.5 m
-      # ahead still running the old way and turned him back, six times in
-      # 90 s at one corner (2026-12-14). MPPI takes the corners.
-      rotate_to_heading_once: true
-      # --- MPPI (the shim's primary controller reads the same namespace) ---
-      time_steps: 56
-      model_dt: 0.05
-      batch_size: 1000          # half the default: shares the CPU with the LLM/GR00T stack
-      ax_max: 1.0               # command mux slews at 1.0 m/s^2 / 3.0 rad/s^2 anyway
-      ax_min: -1.0
-      ay_max: 1.0
-      ay_min: -1.0
-      az_max: 2.0
-      vx_std: 0.2
-      vy_std: 0.1
-      wz_std: 0.4
-      vx_max: 0.25
-      vx_min: 0.0               # never backwards: he cannot see there
-      vy_max: 0.0               # never sideways (DiffDrive does not sample vy)
-      wz_max: 0.8
-      iteration_count: 1
-      prune_distance: 1.5
-      transform_tolerance: 0.3  # depth/TF arrive ~0.1-0.2 s late
-      temperature: 0.3
-      gamma: 0.015
-      motion_model: "DiffDrive"  # the mecanum base could strafe; the camera could not follow
-      visualize: false
-      regenerate_noises: true
-      TrajectoryVisualizer:
-        trajectory_step: 5
-        time_step: 3
-      AckermannConstraints:
-        min_turning_r: 0.2
-      # No PreferForward / Twirling: nothing left for them to weigh. No
-      # GoalAngleCritic: the shim turns him to the goal's heading once he is
-      # there (rotate_to_goal_heading). From 0.5 m out the critic already held
-      # him to that heading, and as he neither strafes nor reverses he then
-      # stood beside the goal, 0.2-0.35 m off, until every retry was used up
-      # (2026-12-16: 4 min beside a waypoint on open floor). In simulation, on
-      # an empty floor, every approach without it ends at the first try. Close
-      # to furniture he can still stop short: that is for the recoveries.
-      critics: [
-        "ConstraintCritic", "CostCritic", "GoalCritic",
-        "PathAlignCritic", "PathFollowCritic", "PathAngleCritic"]
-      ConstraintCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 4.0
-      GoalCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 5.0
-        threshold_to_consider: 1.4
-      CostCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 3.81
-        near_collision_cost: 253
-        critical_cost: 300.0
-        consider_footprint: true   # rectangular base, not a circle
-        collision_cost: 1000000.0
-        near_goal_distance: 1.0
-        trajectory_point_step: 2
-      PathAlignCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 14.0
-        max_path_occupancy_ratio: 0.05
-        trajectory_point_step: 4
-        threshold_to_consider: 0.5
-        offset_from_furthest: 20
-        use_path_orientations: false
-      PathFollowCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 5.0
-        offset_from_furthest: 5
-        threshold_to_consider: 1.4
-      PathAngleCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 2.0
-        offset_from_furthest: 4
-        threshold_to_consider: 0.5
-        max_angle_to_furthest: 1.0
-        mode: 0
+      # Slower in bends tighter than 0.5 m, and over the last 0.5 m.
+      use_regulated_linear_velocity_scaling: true
+      regulated_linear_scaling_min_radius: 0.5
+      regulated_linear_scaling_min_speed: 0.1
+      approach_velocity_scaling_dist: 0.5
+      min_approach_linear_velocity: 0.05
+      # Not slower near obstacles: the guard does that from the live depth.
+      use_cost_regulated_linear_velocity_scaling: false
+      # Stop if the footprint would touch an obstacle within 1 s on this arc.
+      use_collision_detection: true
+      max_allowed_time_to_collision_up_to_carrot: 1.0
 
 # Base footprint from the URDF meshes (base_footprint frame, x forward):
 # chassis + wheels +-0.124 x +-0.116 m, shoulders of the tucked arms +-0.138 m.

@@ -48,8 +48,8 @@ while the global costmap waited for RTAB-Map's map frame (`after_clock_sync`
 in `launch/nav.launch.py`).
 
 **Processes.** Nav2's servers share one `component_container_isolated`
-(`nav2_container`), except `controller_server`: loaded into the shared
-container, MPPI segfaults while it creates its critics, so it runs alone.
+(`nav2_container`), except `controller_server`: in the shared container the
+MPPI controller used until 2026-12-16 segfaulted, so it runs alone.
 `guard`, `nav_head`, `view_frame`, `map_filter` and `localizer` share one
 Python process (`nav_helpers`) with one TF buffer; with `use_nav2:=false` only
 `view_frame` runs, as its own node. `guard`, `nav_head`, `view_frame` and
@@ -141,12 +141,12 @@ Alfie sees only where the head points, and nvblox forgets what he saw about
 40 s later (see "Known limits"), so he drives the way he looks:
 
 - **Turn, look, then drive.** With a new goal (when the path leads off more
-  than 0.7 rad) the base turns in place to face the path
-  (`RotationShimController`, once per goal), then MPPI drives it forward and
-  takes the corners. At the goal it turns
-  in place to the goal's heading.
-- **Forward only.** MPPI runs the DiffDrive model with `vx_min` 0: no strafing,
-  no reversing. Up to 0.25 m/s and 0.8 rad/s (0.6 rad/s for turns in place).
+  than 0.6 rad) the base turns in place to face the path, then follows it
+  forward (`RegulatedPurePursuitController`: toward the point 0.4 m ahead on
+  the plan). Sharp corners are turned in place too. At the goal it turns in
+  place to the goal's heading.
+- **Forward only.** No strafing, no reversing. Up to 0.25 m/s, slower in tight
+  bends and over the last 0.5 m, and 0.6 rad/s for turns in place.
   Only Nav2's backup recovery reverses (0.15 m at 0.08 m/s; the velocity
   smoother caps reverse at 0.10 m/s), after the head has looked behind.
 - **The head leads** (`nav_head`). Standing or turning, it looks along the
@@ -158,10 +158,17 @@ Alfie sees only where the head points, and nvblox forgets what he saw about
 - **The guard checks the live depth** before any translation passes (see
   "Safety"). So setting off takes about a second after the turn: the head tips
   down, two frames show the floor ahead, then he goes.
-- **The path is kept until something blocks it.** A goal is planned once and replanned only when an obstacle lands on the path (checked every second) or the goal changes (`behavior_trees/`). Replanned every second, the planner flipped between two routes of nearly equal length round the furniture, and he turned back and forth until the progress checker gave up. Waypoints (navigate_through_poses) still replan every 3 s.
+- **He keeps to the plan.** He does not bend round something that is not in it: he stops (the costmap says the next second would touch it, or the guard sees it), and a new plan goes round it. If there is none within 3 s (`failure_tolerance`), the recoveries start.
+- **The path is kept until something blocks it.** A goal is planned once and replanned only when an obstacle lands on the path (checked every second) or the goal changes (`behavior_trees/`). Replanned every second, the planner flipped between two routes of nearly equal length round the furniture, and he turned back and forth until the progress checker gave up. Within 0.25 m of the goal (`goal_reached_tol`) the path is kept even if it is blocked, unless the controller fails on it: beside furniture the plan's end shifts a few centimetres with every replan, and he turned back and forth at the goal. Waypoints (navigate_through_poses) still replan every 3 s.
 - **Giving up.** Nav2 ends an attempt when he has neither moved 0.3 m nor turned 0.5 rad in 15 s (`PoseProgressChecker`), then tries its recoveries. Until 2026-12-15 only distance counted, and over half of those aborts came in the middle of a turn.
-- **Recoveries**, in turn: back up 0.15 m, clear both costmaps, wait 3 s (the head looks again along the path). Backing up is first because the controller only drives forward: nose-in to furniture he creeps or stands until he has backed off (2026-12-16). There is no Spin: the stock one turns 90° left whichever side the path is on (`behavior_trees/`, see the comment in each).
+- **Recoveries**, in turn: back up 0.15 m, clear both costmaps, wait 3 s (the head looks again along the path). Backing up is first because the controller only drives forward: nose-in to furniture he needs room to turn. There is no Spin: the stock one turns 90° left whichever side the path is on (`behavior_trees/`, see the comment in each).
 - VR, joystick and GR00T all outrank `nav` in the mux. Taking the controls stops Nav2 driving, and the mux's e-stop gate applies as usual.
+
+Until 2026-12-16 the controller was MPPI, behind a rotation shim. From a
+standstill near furniture, and within 0.5 m of the goal, it often chose to
+stay where it was until the backup recovery moved him: 13 stalls in half an
+hour of goals, 258 s. Replayed in simulation (the recorded costmaps and plans,
+the real controller_server), MPPI reached 11 of 27 goals, pure pursuit all 27.
 
 Until 2026-12-12 MPPI ran the Omni model: it strafed and reversed at up to
 0.10 m/s toward wherever the path led, with the head (limited to ±0.8 rad)
@@ -460,7 +467,7 @@ position check.
   - Both costmaps take nvblox's ESDF slice through `nvblox::nav2::NvbloxCostmapLayer`. The global costmap adds RTAB-Map's map through the static layer.
   - Each nvblox layer is told its costmap's frame (`nav2_costmap_global_frame`: `odom` local, `map` global). The layer does not read it from the costmap. Left at its default (`odom`) in the global costmap, the obstacles were drawn as if `map` and `odom` were one frame: right only while Alfie was started where the map began (2026-12-12).
   - Both costmaps add `drop_layer` (the guard's `drops`) and the `keepout_filter`.
-  - The controller is `RotationShimController` around MPPI (DiffDrive, forward only); see "Navigating". The velocity smoother allows no sideways motion and 0.10 m/s in reverse, for the backup recovery.
+  - The controller is `RegulatedPurePursuitController` (forward only); see "Navigating". The velocity smoother allows no sideways motion and 0.10 m/s in reverse, for the backup recovery.
 
 ## Cost (measured 2026-12-05, idle)
 
@@ -476,5 +483,5 @@ position check.
 - **Low things close in.** With the head down the floor shows from 0.5 m ahead of the base. Something under 0.10 m tall, or thinner than about 3 pixels (a chair leg), is not seen by the depth at all.
 - **Head pitch alone adds nothing.** Only the heading counts. Looking up or down from the same heading does not trigger a new view, and looking within about 17° of straight up or down holds the last heading.
 - **Odometry.** The bringup fuses the wheels with the BNO085 gyro by default (`use_ekf`, alfie_bringup README "Odometry"): yaw from the gyro, distance from the wheels (calibrated to about 1-2 %; strafing not measured). RTAB-Map corrects the remaining drift visually between nodes and at loop closures.
-- **Dark parts of the view are not seen.** Where the image is nearly black (a dark floor in a room lit by monitors, under a desk at night) the stereo network invents surfaces. The depth filter drops depth there unless the two eyes confirm it (alfie_depth `depth_filter`, dark filter; [alfie_depth README](../alfie_depth/README.md), "depth_filter"), so nvblox and the costmaps get nothing from those parts: neither phantom obstacles nor real ones. Light the room to navigate.
+- **Dark parts of the view are not seen.** Where the image is nearly black (a dark floor in a room lit by monitors, under a desk at night) the stereo network invents surfaces. The depth filter keeps only depth that a second network, ESS, confirms ([alfie_depth README](../alfie_depth/README.md), "depth_filter"), and in the dark ESS is mostly empty, so nvblox and the costmaps get little from those parts: neither phantom obstacles nor real ones. Light the room to navigate.
 - **Stereo range.** nvblox maps depth out to 2.5 m (alfie_depth README, "nvblox"), RTAB-Map's 2D grid out to 2 m, its visual features out to 4 m; the look-ahead checks 1.5 m. Featureless walls give little depth or visual matching, and long bare corridors can fail to localize.

@@ -7,8 +7,8 @@ Mapping, localization and navigation for Alfie.
         -> rtabmap  (/alfie/nav)  map->odom TF, map, cloud_map  |
            tracks view_footprint (view_frame): turning the head adds views
                                                                 v
-    Nav2 (/alfie/nav): planner on map + nvblox slice, MPPI controller on the
-      nvblox slice -> velocity_smoother -> guard (drop-offs) -> /alfie/cmd/base/nav
+    Nav2 (/alfie/nav): planner on map + nvblox slice, pure pursuit along the
+      plan, checked on the nvblox slice -> velocity_smoother -> guard (drop-offs) -> /alfie/cmd/base/nav
       -> command mux; guard also publishes the no-go zones (keepout filter)
 
 Needs the bringup (cameras, odom->base_footprint, robot TF, command mux) and
@@ -55,9 +55,9 @@ TF_REMAPS = [('/tf', '/alfie/tf'), ('/tf_static', '/alfie/tf_static')]
 CLOCK_SYNCED = '/run/systemd/timesync/synchronized'
 CLOCK_WAIT_S = 90    # offline there is no sync: start anyway after this
 
-# The controller runs as its own process: loaded into the shared container,
-# MPPI segfaults while creating its critics (2026-12-06, Jazzy on the Orin;
-# fine on its own). The rest share one container.
+# The controller runs as its own process: loaded into the shared container, the
+# MPPI controller used until 2026-12-16 segfaulted while creating its critics.
+# Pure pursuit has not been tried in there. The rest share one container.
 CONTROLLER = ('nav2_controller', 'controller_server', 'controller_server',
               [('cmd_vel', 'cmd_vel_nav')])
 NAV2_NODES = [

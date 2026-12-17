@@ -19,6 +19,13 @@
   at Nav2's stock 20 ms the planner server's answers time out (as the costmap
   clears did), which reads as invalid and brings back the replan every second.
 
+  Arriving: within goal_reached_tol (nav2.yaml, 0.25 m) of the goal the path is kept even
+  if it is no longer valid, unless the controller has failed on it. Beside furniture it is
+  invalid most of the time, and each replan may end a cell or two elsewhere. On 2026-12-16
+  he stopped 15 cm from an end that had moved 5 cm, was turning to the goal's heading when
+  it moved back, stood 1 cm outside the tolerance, and turned 100 deg back to creep 2 cm
+  nearer: 14 s more at the goal.
+
   Recoveries, in turn: back up 0.15 m; clear both costmaps; wait 3 s.
   - BackUp first (2026-12-16). The controller drives forward only, so nose-in to
     furniture he creeps at 1 cm/s or stands. At the start of two drives that day
@@ -50,7 +57,15 @@
                 <Inverter>
                   <GlobalUpdatedGoal/>
                 </Inverter>
-                <IsPathValid path="{path}" server_timeout="200"/>
+                <Fallback name="ArrivingOrValid">
+                  <Sequence name="Arriving">
+                    <GoalReached goal="{goal}"/>
+                    <Inverter>
+                      <WouldAControllerRecoveryHelp error_code="{follow_path_error_code}"/>
+                    </Inverter>
+                  </Sequence>
+                  <IsPathValid path="{path}" server_timeout="200"/>
+                </Fallback>
               </ReactiveSequence>
               <ComputePathToPose goal="{goal}" path="{path}" planner_id="{selected_planner}" error_code_id="{compute_path_error_code}"/>
             </Fallback>
