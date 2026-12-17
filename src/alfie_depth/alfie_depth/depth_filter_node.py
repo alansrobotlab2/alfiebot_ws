@@ -368,6 +368,7 @@ class DepthFilterNode(Node):
         self.declare_parameter('dark_min_match', 0.6)     # ZNCC
         self.declare_parameter('dark_window_px', 9)       # tuned at 480x288
         self.declare_parameter('ess_gate', False)
+        self.declare_parameter('shared_images', [''])     # see the launch file
         self.declare_parameter('ess_gate_rel', 0.10)
         self.declare_parameter('edge_filter', True)
         self.declare_parameter('edge_rel', 0.05)
@@ -446,6 +447,17 @@ class DepthFilterNode(Node):
         if self._dark or self._points:
             self.create_subscription(Image, 'left/image_resize',
                                      lambda m: self._on_eye('left', m), out_qos)
+        # Images that two nodes of the depth container share. Subscribing from
+        # here keeps those two from crashing it (shared_images in
+        # depth.launch.py); the images themselves are not used, so they are not
+        # even deserialized.
+        read = {f'{side}/image_resize' for side, on in (
+            ('left', self._dark or self._points), ('right', self._dark)) if on}
+        for topic in self.get_parameter('shared_images').value:
+            if topic and topic not in read:
+                self.create_subscription(
+                    Image, topic, lambda _: None,
+                    QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT), raw=True)
         # The intrinsics of the depth image (the network's size), and for the
         # dark filter the baseline: the right eye's P[0, 3] is -fx * baseline.
         self.create_subscription(CameraInfo, 'left/camera_info_resize', self._on_info, out_qos)

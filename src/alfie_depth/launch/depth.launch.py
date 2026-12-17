@@ -221,6 +221,31 @@ def eye_chain(side, image, model_size, net, tag='', resize=True):
     ]
 
 
+def shared_images(model_size, gate_size=None):
+    """The images that two nodes of the container read: the resized left one
+    (normalize, nvblox), and what the gate's network takes from the first.
+
+    Each needs a reader outside the container (depth_filter ``shared_images``),
+    or the container can crash. The first reader of a GPU image creates its read
+    state (NitrosBuffer::get_read_handle, Isaac ROS 4.6) without a lock, and two
+    at once free it under each other: on 2026-12-16 both networks' normalize
+    nodes did, on a right image, in the middle of a drive. For a subscriber in
+    another process the publisher reads the image itself, before it hands it to
+    the nodes in here (rclcpp Publisher::publish), and the state is there. The
+    left image always had such readers; the right one had none.
+
+    A chain of its own for the gate, from image_raw on, shares nothing but costs
+    more: at 5 Hz with the GPU under 60 % it got 94 % of the pairs through at
+    0.23-0.39 s (2 samples of 40-45 s), sharing 97-100 % at 0.15-0.18 s (9).
+    Either way a GPU kept near 90 % by something else loses about a tenth of the
+    pairs, at ~0.5 s (2026-12-16)."""
+    shared = ['left/image_resize']
+    if gate_size is not None:
+        stage = 'image_resize' if gate_size == model_size else 'image_rgb'
+        shared += [f'{side}/{stage}' for side in ('left', 'right')]
+    return sorted(set(shared))
+
+
 def stereo_net(net, model_file, image, model_size, threshold, tag='', resize=True):
     """Both eyes' preprocessing, the TensorRT network, the decoder and
     DisparityToDepth, publishing ``depth_raw`` (``depth_raw_<tag>`` for a
@@ -352,6 +377,7 @@ def build(context):
         namespace=NS, output='screen', emulate_tty=True, remappings=TF_REMAPS,
         parameters=[{
             'ess_gate': gated,
+            'shared_images': shared_images(model_size, GATES[gate] if gated else None),
             'ess_gate_rel': param('ess_gate_rel', float),
             'dark_filter': dark,
             'dark_below': param('dark_below', float),

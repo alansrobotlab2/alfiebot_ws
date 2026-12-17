@@ -67,6 +67,16 @@ a CUDA driver update) took 156 s on 2026-12-11.
 Everything from rectify to nvblox is a composable node in one container,
 `/alfie/depth/depth_container` (`component_container_mt`).
 
+**An image that two nodes of the container read needs a reader outside it.**
+Isaac ROS 4.6 creates an image's read state at the first read, without a lock,
+and two nodes reading at once free it under each other. Both networks take the
+same resized pair, and on 2026-12-16 that segfaulted the container in the middle
+of a drive (~20 s without depth). For a subscriber in another process the
+publisher reads the image first, on its own, so `depth_filter` subscribes to
+every shared image (`shared_images()` in the launch file, checked by
+`test/test_launch.py`). A separate chain for ESS was tried instead and lost
+more pairs (`shared_images()` has the numbers).
+
 `stereo_decode` restamps the right eye with the left eye's stamp (the camera
 node stamps each eye on its own GStreamer branch, ~1 ms apart) because Isaac ROS
 syncs on exact stamps. It throttles here, not downstream, so decode, the network
