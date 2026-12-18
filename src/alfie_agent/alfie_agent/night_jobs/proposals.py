@@ -179,3 +179,43 @@ def update(state_dir, item_id, **fields):
                 _write(path, doc)
                 return item
     return None
+
+
+def set_status(state_dir, item_ids, status, expect, **fields):
+    """Set ``status`` on the items that still have status ``expect``.
+
+    One locked read-change-write per file, checked under the lock: the apply
+    job may have applied a pending item since ``memory_review`` read it, and
+    an unchecked write would turn an applied item back into an approved one.
+    Returns ``(changed ids, {id: status found, or 'gone'})``. Raises
+    ``Corrupt`` when a file cannot be read.
+    """
+    if status not in STATUSES:
+        raise ValueError(f"unknown status: {status}")
+    by_file = {}
+    for item_id in item_ids:
+        by_file.setdefault(str(item_id).rsplit("-", 1)[0], set()).add(item_id)
+    changed, moved_on = [], {}
+    for name, ids in by_file.items():
+        with _locked(state_dir):
+            path = _path(state_dir, name)
+            doc = _read(path)
+            if doc is None:
+                moved_on.update({i: "gone" for i in ids})
+                continue
+            hit = False
+            for item in doc["items"]:
+                if item.get("id") not in ids:
+                    continue
+                if item.get("status") != expect:
+                    moved_on[item.get("id")] = item.get("status")
+                    continue
+                item["status"] = status
+                item.update(fields)
+                changed.append(item.get("id"))
+                hit = True
+            for missing in ids - {i.get("id") for i in doc["items"]}:
+                moved_on[missing] = "gone"
+            if hit:
+                _write(path, doc)
+    return changed, moved_on

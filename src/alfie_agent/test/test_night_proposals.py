@@ -62,3 +62,16 @@ def test_file_is_plain_json(tmp_path):
     proposals.append(tmp_path, "2026-12-18", [_expire()])
     doc = json.loads((proposals.directory(tmp_path) / "2026-12-18.json").read_text())
     assert doc["name"] == "2026-12-18" and doc["items"][0]["kind"] == "expire"
+
+
+def test_set_status_only_changes_items_still_as_expected(tmp_path):
+    proposals.append(tmp_path, "2026-12-18", [_expire(), _expire("pref-003")])
+    proposals.update(tmp_path, "2026-12-18-002", status="applied")
+    changed, moved_on = proposals.set_status(
+        tmp_path, ["2026-12-18-001", "2026-12-18-002", "2026-12-18-009", "2026-12-20-001"],
+        "approved", "pending", reviewed_at="now")
+    assert changed == ["2026-12-18-001"]
+    assert moved_on == {"2026-12-18-002": "applied", "2026-12-18-009": "gone",
+                        "2026-12-20-001": "gone"}
+    assert proposals.find(tmp_path, "2026-12-18-001")[1]["reviewed_at"] == "now"
+    assert proposals.find(tmp_path, "2026-12-18-002")[1]["status"] == "applied"
