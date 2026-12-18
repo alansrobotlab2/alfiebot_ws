@@ -9,6 +9,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from alfie_gestures import clip as C            # noqa: E402
+from alfie_gestures import handpath as HP       # noqa: E402
 from alfie_gestures import model as M           # noqa: E402
 from alfie_gestures import trajectory as T      # noqa: E402
 from alfie_gestures.geometry import Collider    # noqa: E402
@@ -94,6 +95,7 @@ def test_plan_lead_clip_return(kit):
         'head': {'keys': [{'t': 0, 'q': [0, 0, 0.1]}]}}})
     s = start_pose(postures, 'folded')
     p = T.build(c, s, robot, postures)
+    assert p.hand_line == {'lead': 0.0, 'return': 0.0}     # nothing swings from folded
     assert p.lead > 0.3 and p.duration > p.clip_end > p.lead
     # starts where the robot is, ends back at rest; the head returns too
     assert p.tracks['right_arm'][0] == pytest.approx(s['right_arm'], abs=1e-6)
@@ -167,7 +169,11 @@ def test_check_finds_collisions_and_limits(kit):
     assert any(i['kind'] == 'limit' for i in T.check(p, robot, collider, s))
 
 
-def test_shipped_clips_are_clean(kit):
+@pytest.mark.parametrize('hand_line,profile', [(1.0, 'smooth'), (1.0, 'brisk'),
+                                               (0.5, 'smooth'), (0.0, 'smooth')])
+def test_shipped_clips_are_clean(kit, hand_line, profile):
+    """Every clip and its mirror plays from both rest postures, whatever
+    config/planner.yaml is set to."""
     robot, collider, postures = kit
     good, bad = Library(CLIPS).all()
     assert not bad
@@ -175,12 +181,224 @@ def test_shipped_clips_are_clean(kit):
     for start in ('folded', 'hanging'):
         s = start_pose(postures, start)
         for name, c in good.items():
-            p = T.build(c, s, robot, postures)
-            issues = T.check(p, robot, collider, s)
-            assert not T.blocking(issues), (name, start, issues)
-            for mirrored in (C.mirrored(c),):
-                p = T.build(mirrored, s, robot, postures)
-                assert not T.blocking(T.check(p, robot, collider, s)), (name, 'mirrored', start)
+            for tag, clip in (('', c), ('mirrored', C.mirrored(c))):
+                p = T.plan(clip, s, robot, postures, collider, hand_line=hand_line,
+                           profile=profile)
+                assert not T.blocking(p.issues), (name, tag, start, T.blocking(p.issues))
+                # the lead-in and the return never ask a joint for more than it has
+                late = [i for i in p.issues if i['kind'] == 'speed'
+                        and (i['t0'] < p.lead - 0.05 or i['t1'] > p.clip_end + 0.05)]
+                assert not late, (name, tag, start, late)
+
+
+def hand_forward(robot, plan, start, arm):
+    """(n,) how far forward the arm's hand is at each sample of a plan."""
+    n = len(plan.t)
+    pose = {t: plan.tracks[t] if t in plan.tracks else np.tile(start[t], (n, 1))
+            for t in M.ARMS + ('back',)}
+    link = f'{M.SIDES[arm]}_hand_link'
+    return robot.fk(pose, links=[link])[link][:, 0, 3]
+
+
+def swing_of(robot, plan, start, arm):
+    """How far the hand goes forward of both ends of the lead-in."""
+    x = hand_forward(robot, plan, start, arm)[:int(round(plan.lead / plan.dt)) + 1]
+    return x.max() - max(x[0], x[-1])
+
+
+@pytest.mark.parametrize('name', ['salute', 'facepalm', 'wave', 'flex', 'scratch_head'])
+def test_hand_rises_along_the_body(kit, name):
+    """From hanging, a hand raised to the head swings 0.2-0.4 m out in front
+    joint by joint; on the hand line it stays within a few cm."""
+    robot, collider, postures = kit
+    c = Library(CLIPS).get(name)
+    s = start_pose(postures, 'hanging')
+    old = T.plan(c, s, robot, postures, collider, hand_line=0.0, profile='smooth')
+    half = T.plan(c, s, robot, postures, collider, hand_line=0.5, profile='smooth')
+    new = T.plan(c, s, robot, postures, collider, hand_line=1.0, profile='smooth')
+    assert old.hand_line == {'lead': 0.0, 'return': 0.0}
+    assert new.hand_line == {'lead': 1.0, 'return': 1.0}
+    assert swing_of(robot, old, s, 'right_arm') > 0.15
+    assert swing_of(robot, new, s, 'right_arm') < 0.07
+    assert swing_of(robot, new, s, 'right_arm') < swing_of(robot, half, s, 'right_arm') \
+        < swing_of(robot, old, s, 'right_arm')
+    # more joint travel at the same top speed: it takes longer
+    assert old.lead < half.lead < new.lead < 2.5 * old.lead
+    # the same clip in between: only the way in and out changed
+    assert new.clip_end - new.lead == pytest.approx(old.clip_end - old.lead)
+    for tau in np.linspace(0.0, old.clip_end - old.lead, 40):
+        assert new.sample(new.lead + tau)['right_arm'] == pytest.approx(
+            old.sample(old.lead + tau)['right_arm'], abs=0.005)      # sampled between steps
+    assert new.tracks['right_arm'][0] == pytest.approx(s['right_arm'], abs=1e-6)
+    assert new.tracks['right_arm'][-1][:5] == pytest.approx(postures.poses['hanging']['right_arm'][:5])
+
+
+def test_hand_line_zero_is_the_plain_joint_move(kit):
+    """Strength 0 with the smooth profile is what the planner did before the
+    hand line: each joint minimum-jerk from where it is to the first key."""
+    robot, _, postures = kit
+    c = Library(CLIPS).get('salute')
+    s = start_pose(postures, 'hanging')
+    p = T.build(c, s, robot, postures, hand_line=0.0, profile='smooth')
+    first = np.array(c['tracks']['right_arm']['keys'][0]['q'])
+    assert p.lead == pytest.approx(
+        max(c['lead'], T.mj_time(first - s['right_arm'], M.MAX_SPEED['right_arm'], 0.0)))
+    n = int(p.lead / p.dt)
+    a = T._min_jerk(p.t[:n] / p.lead)[:, None]
+    assert p.tracks['right_arm'][:n] == pytest.approx(s['right_arm'] + a * (first - s['right_arm']),
+                                                      abs=1e-9)
+
+
+def test_moves_that_reach_out_anyway_are_left_alone(kit):
+    """A point or a handshake from hanging doesn't swing past where it ends,
+    and from folded a hand to the head is already close in: no hand line, no
+    extra time."""
+    robot, collider, postures = kit
+    lib = Library(CLIPS)
+    for name, start in (('point_forward', 'hanging'), ('offer_handshake', 'hanging'),
+                        ('beckon', 'hanging'), ('salute', 'folded'), ('wave', 'folded')):
+        s = start_pose(postures, start)
+        new = T.plan(lib.get(name), s, robot, postures, collider, hand_line=1.0, profile='smooth')
+        old = T.plan(lib.get(name), s, robot, postures, collider, hand_line=0.0, profile='smooth')
+        assert new.hand_line == {'lead': 0.0, 'return': 0.0}, (name, start)
+        assert new.duration == pytest.approx(old.duration)
+        assert new.tracks['right_arm'] == pytest.approx(old.tracks['right_arm'], abs=1e-9)
+
+
+@pytest.mark.parametrize('profile', T.PROFILES)
+def test_lead_in_and_return_keep_the_top_speed(kit, profile):
+    """A straightened move is timed by its joint travel: no joint passes its
+    top speed, and the busiest one reaches it (the move is as quick as the
+    profile allows)."""
+    robot, _, postures = kit
+    s = start_pose(postures, 'hanging')
+    p = T.build(Library(CLIPS).get('salute'), s, robot, postures, hand_line=1.0, profile=profile)
+    v = np.abs(np.diff(p.tracks['right_arm'], axis=0)) / p.dt
+    i0, i1 = (int(round(x / p.dt)) for x in (p.lead, p.clip_end))
+    top = M.MAX_SPEED['right_arm']
+    for part in (v[:i0], v[i1:]):
+        assert 0.97 * top < part.max() <= top * 1.001
+    assert p.profile == profile
+
+
+def test_brisk_is_quicker_at_the_same_top_speed(kit):
+    robot, _, postures = kit
+    s = start_pose(postures, 'hanging')
+    c = Library(CLIPS).get('salute')
+    smooth = T.build(c, s, robot, postures, hand_line=1.0, profile='smooth')
+    brisk = T.build(c, s, robot, postures, hand_line=1.0, profile='brisk')
+    assert brisk.lead / smooth.lead == pytest.approx(T.PROFILE_PEAK['brisk'] / T.MJ_PEAK, abs=0.02)
+    tau = np.linspace(0.0, 1.0, 4001)
+    for name in T.PROFILES:
+        a = T._progress(tau, name)
+        speed = np.diff(a) / np.diff(tau)
+        assert a[0] == 0.0 and a[-1] == pytest.approx(1.0)
+        assert speed.min() >= -1e-12                                   # never backwards
+        assert speed.max() == pytest.approx(T.PROFILE_PEAK[name], rel=1e-3)
+        assert speed[0] < 0.01 and speed[-1] < 0.01                    # starts and ends at rest
+
+
+def test_a_hand_line_that_collides_falls_back(kit, monkeypatch):
+    """From folded, a straight line to the head passes through the head and
+    the back's column (which is why moves that don't swing are left alone).
+    Forced on, ``plan`` weakens it until the move is clear."""
+    robot, collider, postures = kit
+    monkeypatch.setattr(HP, 'SWING_ALLOWED', -1.0)       # straighten every move
+    c = Library(CLIPS).get('facepalm')
+    s = start_pose(postures, 'folded')
+    strict = T.build(c, s, robot, postures, hand_line=1.0, profile='smooth')
+    assert strict.hand_line == {'lead': 1.0, 'return': 1.0}
+    assert T.blocking(T.check(strict, robot, collider, s))
+    p = T.plan(c, s, robot, postures, collider, hand_line=1.0, profile='smooth')
+    assert not T.blocking(p.issues)
+    assert p.hand_line['lead'] < 1.0 and p.hand_line['return'] < 1.0
+    # a clip that collides however the arm gets there is still reported
+    crossed = C.normalize({'name': 'x', 'tracks': {
+        'left_arm': {'keys': [{'t': 0, 'q': [-0.785, -1.2, -0.9, 0, 0, 0]}]},
+        'right_arm': {'keys': [{'t': 0, 'q': [0.785, -1.2, -0.9, 0, 0, 0]}]}}})
+    assert T.blocking(T.plan(crossed, start_pose(postures, 'hanging'), robot, postures,
+                             collider, hand_line=1.0).issues)
+
+
+def test_arm_plane_matches_the_urdf(kit):
+    """The two-link model behind the hand line: the solver undoes the model,
+    and a path it makes keeps the URDF's wrist on a straight line."""
+    robot, _, postures = kit
+    rng = np.random.default_rng(5)
+    for arm in M.ARMS:
+        plane = HP.plane_for(robot, arm)
+        assert plane is not None and plane is HP.plane_for(robot, arm)
+        q = rng.uniform(plane.lo, plane.hi, (500, 2))
+        q = q[q[:, 1] < 1.35]                 # past straight the elbow has a twin
+        sp, e = plane.solve(plane.wrist(q[:, 0], q[:, 1]))
+        assert sp == pytest.approx(q[:, 0], abs=1e-6) and e == pytest.approx(q[:, 1], abs=1e-6)
+        # out of reach: the arm straight at it, not an error
+        far = plane.wrist(np.array([-1.0]), np.array([1.42])) * 3.0
+        sp, e = plane.solve(far)
+        assert np.isfinite(sp).all() and e[0] == pytest.approx(1.42, abs=0.03)
+        # hanging -> hand at the head, with the arm turned out: the wrist link
+        # of the URDF travels a straight line in space
+        q0 = postures.poses['hanging'][arm].copy()
+        q1 = np.array([q0[0], -1.25, -0.9, 0.2, 0.0, 0.0])
+        q0[0] = q1[0] = 0.3 * M.ARM_MIRROR_SIGN[0] if arm == 'left_arm' else 0.3
+        path, on_line = HP.arm_path(plane, q0, q1)
+        assert on_line and path[0] == pytest.approx(q0) and path[-1] == pytest.approx(q1)
+        link = f'{M.SIDES[arm]}_wrist_link'
+        w = robot.fk({arm: path, 'back': np.full((len(path), 1), 0.34)}, links=[link])[link][:, :3, 3]
+        chord = (w[-1] - w[0]) / np.linalg.norm(w[-1] - w[0])
+        off = np.linalg.norm(np.cross(w - w[0], chord), axis=1)
+        assert off.max() < 0.002
+        assert HP.swing(plane, path) < 1e-6
+        plain, on_line = HP.arm_path(plane, q0, q1, strength=0.0)
+        assert not on_line and HP.swing(plane, plain) > 0.15
+        # timed by the busiest joint's travel: about twice the plain move's
+        assert 1.5 < HP.travel(path)[-1] / HP.travel(plain)[-1] < 2.6
+        assert HP.along(path, HP.travel(path), [0.0, 1.0]) == pytest.approx(np.array([q0, q1]))
+
+
+def test_collision_pruning_changes_nothing(kit):
+    """The bounding-box shortcut in Collider.hits finds exactly what testing
+    every arm link against every box at every sample finds."""
+    robot, collider, postures = kit
+    rng = np.random.default_rng(3)
+    n = 250
+    pose = {a: rng.uniform(*robot.limits[a], (n, 6)) for a in M.ARMS}
+    pose['head'] = rng.uniform(*robot.limits['head'], (n, 3))
+    pose['back'] = rng.uniform(0.0, 0.35, (n, 1))
+    for ignore in (True, False):
+        slow = collider.hits(pose, ignore=ignore, prune=False)
+        fast = collider.hits(pose, ignore=ignore)
+        assert len(slow) > 20 and len(slow) == len(fast)
+        for a, b in zip(slow, fast):
+            assert (a['kind'], a['link'], a['box'], a['what']) == (b['kind'], b['link'], b['box'], b['what'])
+            assert np.array_equal(a['i'], b['i'])
+
+
+def test_planner_settings_file(tmp_path, monkeypatch):
+    path = tmp_path / 'planner.yaml'
+    monkeypatch.setattr(T, '_settings', {'path': str(path), 'mtime': None,
+                                         'values': dict(T.SETTINGS)})
+    assert T.settings() == T.SETTINGS                       # no file yet
+    path.write_text('hand_line: 0.5\nprofile: brisk\n')
+    assert T.settings() == {'hand_line': 0.5, 'profile': 'brisk'}
+    # read again when it changes; what it can't use stays at the default
+    path.write_text('hand_line: 7\nprofile: fastest\n')
+    os.utime(path, (1, 1))
+    assert T.settings() == {'hand_line': 1.0, 'profile': T.SETTINGS['profile']}
+    path.write_text('hand_line: [1\n')
+    os.utime(path, (2, 2))
+    assert T.settings() == T.SETTINGS
+
+
+def test_shipped_planner_settings():
+    import yaml
+    path = T.default_planner_path()
+    assert path and os.path.samefile(path, os.path.join(os.path.dirname(__file__), '..',
+                                                        'config', 'planner.yaml'))
+    with open(path) as f:
+        cfg = yaml.safe_load(f)
+    assert cfg['profile'] in T.PROFILES and 0.0 <= cfg['hand_line'] <= 1.0
+    assert set(cfg) == set(T.SETTINGS)
 
 
 def test_posture_classify(kit):

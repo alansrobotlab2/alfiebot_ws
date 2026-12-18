@@ -82,7 +82,7 @@ class Performer:
     def __init__(self, node, source, robot, postures, collider, *,
                  arm_speed=5.0, head_speed=4.0, arm_torque=600.0, gripper_torque=200.0,
                  head_torque=500.0, back_velocity=0.048, back_accel=0.35,
-                 rest_hold_s=0.4, check_stride=5, log=None):
+                 rest_hold_s=0.4, check_stride=2, log=None):
         self.node, self.source = node, source
         self.robot, self.postures, self.collider = robot, postures, collider
         self.arm_speed, self.head_speed = arm_speed, head_speed
@@ -147,12 +147,14 @@ class Performer:
 
     # --- planning --------------------------------------------------------------
 
-    def plan_clip(self, clip, start, speed=1.0, amplitude=1.0, end=None, check=True, base=None):
-        plan = T.build(clip, start, self.robot, self.postures, speed=speed,
-                       amplitude=amplitude, end=end, base=base)
+    def plan_clip(self, clip, start, speed=1.0, amplitude=1.0, end=None, check=True, base=None,
+                  hand_line=None, profile=None):
+        kw = dict(speed=speed, amplitude=amplitude, end=end, base=base,
+                  hand_line=hand_line, profile=profile)
         if check:
-            T.check(plan, self.robot, self.collider, start, stride=self.check_stride)
-        return plan
+            return T.plan(clip, start, self.robot, self.postures, self.collider,
+                          stride=self.check_stride, **kw)
+        return T.build(clip, start, self.robot, self.postures, **kw)
 
     # --- starting and stopping ----------------------------------------------------
 

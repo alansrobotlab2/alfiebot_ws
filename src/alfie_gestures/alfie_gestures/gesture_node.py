@@ -139,7 +139,9 @@ class GestureNode(Node):
         g('gripper_torque', 200.0)
         g('head_torque', 500.0)
         g('rest_hold_s', 0.4)
-        g('check_stride', 5)
+        # Collisions are tested at every 2nd command (0.04 s, as the editor's
+        # preview does): a plan takes 20-60 ms. Every 5th missed brief grazes.
+        g('check_stride', 2)
         g('idle_postures_enabled', True)
         g('active_posture', 'hanging')
         g('quiet_posture', 'folded')

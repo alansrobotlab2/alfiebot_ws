@@ -299,9 +299,8 @@ class EditorBridge:
         except (C.ClipError, ValueError) as e:
             return {'ok': False, 'error': str(e)}
         t0 = time.monotonic()
-        p = T.build(clip, start, self.robot, self.postures,
-                    speed=float(payload.get('speed') or 1.0), dt=PREVIEW_DT)
-        T.check(p, self.robot, self.collider, start, stride=1)
+        p = T.plan(clip, start, self.robot, self.postures, self.collider, stride=1,
+                   speed=float(payload.get('speed') or 1.0), dt=PREVIEW_DT)
         out = p.to_json()
         out['ok'] = True
         out['start_pose'] = {k: np.asarray(v).round(5).tolist() for k, v in start.items()}

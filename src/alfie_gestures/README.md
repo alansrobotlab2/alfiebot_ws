@@ -10,9 +10,10 @@ gesture clips, the **gesture node** that plays them on the robot, and the
 |---|---|
 | `clips/*.yaml` | The gesture library: one clip per file, in git. The editor saves here; the gesture node reads here on every play (no rebuild, no restart). |
 | `config/postures.yaml` | The rest postures, `folded` (the GR00T start pose) and `hanging` (arms down at the sides). How the arms get there is the clip `rest_<posture>`. |
+| `config/planner.yaml` | How the arms travel to a clip's first key and back to rest: how straight the hand goes (`hand_line`) and how the move speeds up (`profile`). Read again by both nodes whenever it changes. |
 | `gesture_node` | Runtime player, in the `hw` service group. Plays clips for the agent, its reply tags and reflexes; keeps the arms in an idle posture; catches an arm a task or VR lets go of. |
 | `gesture_editor` | The editor's backend (HTTP API on port 7890) for the **Gesture Editor** panel in Foxglove (`alfie_foxglove_extension`): 3D view from the URDF meshes, timeline, key values, play on the robot. A bench tool like servotool. |
-| `alfie_gestures/{model,geometry,clip,trajectory,library,performer}.py` | The shared core: both nodes plan and check with the same code, so what the editor shows is what runs. |
+| `alfie_gestures/{model,geometry,clip,handpath,trajectory,library,performer}.py` | The shared core: both nodes plan and check with the same code, so what the editor shows is what runs. |
 
 ## Clips
 
@@ -23,8 +24,8 @@ tags: [social, greeting]
 spoken: true          # replies may carry <g:wave>
 end: start            # arms finish in: start (their posture before) | folded | hanging
 while_driving: false
-lead: 0.8             # optional: s to reach the first key
-return: 0.9           # optional: s back to rest after the last key
+lead: 0.8             # optional: s to reach the first key (longer if the joints can't)
+return: 0.9           # optional: s back to rest after the last key (the same)
 tracks:
   right_arm:          # absolute, ArmCmd order: shoulder_yaw, shoulder_pitch,
     keys:             # elbow_pitch, wrist_pitch, wrist_roll, gripper (rad)
@@ -48,6 +49,41 @@ A played clip is: a lead-in from wherever the robot is to the first key, the
 keys, then a return: arms to their end posture, head and back to where they
 started. Eyes are not returned: the gesture node stops publishing them and the
 idle glow comes back.
+
+### The lead-in and the return
+
+In both, an arm's wrist travels on a straight line (`handpath.py`). Joint by
+joint, an arm raised from `hanging` unfolds its forearm while the shoulder is
+half way up, and the hand sweeps 0.2-0.4 m out in front before it comes back
+in. On the line the hand rises along the body: the elbow goes back first (to
+at most 5 cm behind the base's rear edge, at hip height), then swings forward
+under the shoulder.
+
+Only moves that swing are changed: those whose hand would go more than 4 cm
+farther out than where it starts or ends. From `hanging` that is every clip
+that raises a hand to the chest or higher, and the change between the two
+rest postures. A point, a handshake or a beckon reaches out anyway and is
+left alone, and so is every clip from `folded`, where the hand is already
+close in.
+
+The straight way is about twice the joint travel, and a move is timed by its
+joint travel: it takes the clip's `lead` / `return`, or as long as the joints'
+top speed (4 rad/s) needs. From `hanging`, a hand to the head takes about 2 s
+to get there instead of 1 s. Two settings in `config/planner.yaml` trade that
+off; both nodes read the file again whenever it changes:
+
+| | |
+|---|---|
+| `hand_line` | 0 to 1, how straight. `1` (shipped): the hand within 6 cm of the line. `0.5`: half the swing for about half the extra time. `0`: joint by joint. |
+| `profile` | `smooth` (shipped): minimum-jerk, top speed 1.9x the average. `brisk`: a quarter of the time speeding up, a quarter slowing down, top speed 1.3x the average, so a move the top speed limits takes 0.7x as long (and starts and stops harder). |
+
+`salute` from `hanging`, seconds to the first key: 1.0 joint by joint, 1.5 at
+`hand_line: 0.5`, 2.2 at `1`; with `brisk` 0.7, 1.1 and 1.6.
+
+A straightened move that would collide is planned again at half the strength,
+then joint by joint, the lead-in and the return each on their own
+(`trajectory.plan`). The moves that can't wait (the catch, the back watch, a
+stop) stay direct joint moves.
 
 Clips are authored at the back's rest height, 0.34 m: the gesture node puts
 the back there before a gesture when nothing else holds it (see the gesture
@@ -106,7 +142,7 @@ Clips that use only the right arm play on the left when mirrored.
 |  | `peekaboo` | yes | Hands over the face, then thrown open: peekaboo! |
 |  | `shiver` | yes | Arms hugged in, trembling: brr, it is cold. |
 |  | `startle` |  | Flinch at a sudden noise: arms jerk up, head back, eyes wide. |
-|  | `yawn_stretch` |  | Arms up and out, head back, eyes squeezed: a big yawn and stretch, sleepy. |
+|  | `yawn_stretch` |  | Arms up and apart, head back, eyes squeezed: a big yawn and stretch, sleepy. |
 | Tasks | `flex` | yes | Both arms up in a muscle flex: strong, proud, I did it. |
 |  | `oops` | yes | Both hands to the head: oops, oh no, that went wrong. |
 |  | `shade_eyes` |  | Hand flat over the brow, head scanning left and right: looking for something far away. |
@@ -238,6 +274,8 @@ turns the torque off: no holding current, no heat.
 ## Tests
 
 `python3 -m pytest test/` from the package directory, with ROS sourced (one
-test imports `gesture_node`; no running nodes needed; about a minute): the
-clip format, interpolation, planning and checks, the posture back limits, and
-every shipped clip (and its mirror) clean from `folded` and `hanging` at 0.34 m.
+test imports `gesture_node`; no running nodes needed; about half a minute): the
+clip format, interpolation, planning and checks, the posture back limits, the
+hand line (the swing it removes, its timing and top speed, the fallback when
+it collides), and every shipped clip (and its mirror) clean from `folded` and
+`hanging` at 0.34 m at every `hand_line` and `profile`.
