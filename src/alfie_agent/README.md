@@ -738,8 +738,27 @@ cache of voice, face and pet names and refreshes it hourly. Undoing those
 takes the snapshot above or the code.
 
 The runner, the jobs and the wiring are tested on fakes
-(`test/test_night*.py`); the consolidation and digest prompts are to be tuned
-against the real model with the agent stopped, like every eval.
+(`test/test_night*.py`). On the real model (2026-12-17, agent stopped,
+temperature 0; `~/alfie_data/llm_eval/2026-12-17-night/`):
+
+- `eval/consolidate_eval.py` on the hand-labelled set (171 real facts, kept
+  outside the repository): 12 requests in 41 s, no reply line unparsed, 122
+  proposed, 68 of the 74 scored right (92 %); "not worth keeping" 31 of 31.
+  Recall 60 %. Of the 23 items armed mode would apply, 12 of the 13 scored are
+  right and the miss retires the other copy of a true duplicate.
+- A whole pass on a copy of the vault (414 facts): 64 s, 19 requests, 146
+  proposals, three day digests. In armed mode on another copy: 18 facts
+  retired, all repeats, 7 held by the caps.
+- `eval/memory_eval.py --arms messy,tidy --pin`: 18 of 23 questions right on a
+  memory with stale, repeated and split facts, 23 of 23 once it is tidy.
+- On the robot: a pass through `night/run` (plan mode), then a spoken turn
+  during a pass: the night's request was cut 0.56 s after the turn was heard,
+  the reply took 2.6 s, and the pass went on by itself 5 minutes later.
+
+The two prompts were kept as first written, but for one sentence in the
+digest's; what the first run changed is the unattended rule above, the
+temperature (the night asks at 0, not the conversation's 0.7) and the order
+the digest takes the days in.
 
 ## Body tools
 
