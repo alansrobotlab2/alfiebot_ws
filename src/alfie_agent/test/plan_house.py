@@ -45,6 +45,7 @@ class Agent:
     _seeing_line = staticmethod(AgentNode._seeing_line)
     _state = AgentNode._state
     _held, _quiet_until, quiet_during_groot = None, 0.0, True
+    night_ctl = AgentNode.night_ctl     # no night runner: its stop does nothing
 
     def __init__(self, tmp, llm, system_prompt='SYS', things=None, places=None, look=None):
         self.said, self.lines = [], []

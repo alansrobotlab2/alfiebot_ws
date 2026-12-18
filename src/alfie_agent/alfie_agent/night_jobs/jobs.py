@@ -33,18 +33,7 @@ ORDER = (
 
 
 def build(config=None):
-    """The job list for ``night.Runner``, in pass order.
-
-    ``config`` may carry ``night_cap_<name>_s`` to change one job's time cap
-    (for a hand run); the jobs themselves read the rest of the ``night_*``
-    settings from ``ctx.config``.
-    """
-    config = config or {}
-    out = []
-    for name, module, needs_llm, cap_s in ORDER:
-        try:
-            cap_s = float(config.get(f"night_cap_{name}_s", cap_s))
-        except (TypeError, ValueError):
-            pass
-        out.append(night.Job(name, module.run, needs_llm=needs_llm, cap_s=cap_s))
-    return out
+    """The job list for ``night.Runner``, in pass order. ``config`` is not
+    read here: the jobs read the ``night_*`` settings from ``ctx.config``."""
+    return [night.Job(name, module.run, needs_llm=needs_llm, cap_s=cap_s)
+            for name, module, needs_llm, cap_s in ORDER]

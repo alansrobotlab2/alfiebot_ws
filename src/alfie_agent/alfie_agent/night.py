@@ -15,7 +15,8 @@ exceptions); the ``Runner`` that decides when a pass is due and keeps the run
 records follows it. Its files live in the state dir, outside the vault:
 ``state.json`` (the pass and each job's stamps and cursor), ``runs.jsonl`` (one
 row per job run), ``overnight.json`` (the counts line for the morning) and
-``lock``.
+``lock``. ``state.json`` also names the vault the runner works on
+(``vault``), for the review command.
 """
 import fcntl
 import json
@@ -195,20 +196,28 @@ class Runner:
     ``ask(messages, max_tokens=...)`` is the agent's BACKGROUND, preemptible
     model request; it raises ``Paused`` when a spoken turn cut it.
     ``may_run()`` says Alfie is free (no conversation, GR00T run, errand,
-    plan). ``clock()`` gives the aware local time. Nothing here raises into
-    the caller: ``tick`` runs on the agent's ROS timer.
+    plan). ``clock()`` gives the aware local time. ``window``: the hours
+    ``(start, end)`` a pass may start in, ``0 <= start < end <= 24`` (a
+    window across midnight never opened, so it is refused here). Nothing here
+    raises into the caller once built: ``tick`` runs on the agent's ROS timer.
     """
 
     def __init__(self, state_dir, jobs, *, vault, ask=None, may_run=None, clock=None,
                  config=None, convlog_dir=None, window=(1, 5), idle_s=1200.0,
                  catchup_idle_s=1800.0, resume_idle_s=300.0, max_failures=3, log=None,
                  unavailable_wait_s=1800.0):
+        start, end = window
+        if not 0 <= start < end <= 24:
+            raise ValueError(
+                f"night window {start}:00-{end}:00 would never open: the start hour "
+                "must be below the end hour, both from 0 to 24 (a window across "
+                "midnight is not supported)")
         self.state_dir = Path(state_dir)
         self.jobs = list(jobs)
         self.vault = Path(vault)
         self.config = dict(config or {})
         self.convlog_dir = convlog_dir
-        self.window = tuple(window)
+        self.window = (start, end)
         self.idle_s = float(idle_s)
         self.catchup_idle_s = float(catchup_idle_s)
         self.resume_idle_s = float(resume_idle_s)
@@ -221,7 +230,8 @@ class Runner:
         self._mu = threading.Lock()         # guards _busy and the state dict's shape
         self._busy = False
         self._stop = threading.Event()
-        self._thread = None
+        self.stopped_at = float("-inf")     # time.monotonic() of the last stop()
+        self._thread = None                 # the thread of the last pass start_pass began
         self._lock_retry_at = None          # tick waits after finding the lock held
         self.state_path = self.state_dir / "state.json"
         self.runs_path = self.state_dir / "runs.jsonl"
@@ -231,6 +241,8 @@ class Runner:
         try:
             self.state_dir.mkdir(parents=True, exist_ok=True)
             self._state = self._load_state()
+            if self._state.get("vault") != str(self.vault):
+                self._save_state()      # the review command finds the vault here
         except Exception as e:      # never raise into the agent's start-up
             self.log(f"night: state not read: {e}")
 
@@ -261,24 +273,33 @@ class Runner:
     def tick(self, idle_for_s):
         """Called about once a second. Starts a pass on its own daemon thread
         when one is due; True when it started one. Never raises."""
-        claimed = False
         try:
             if self._lock_retry_at is not None and self._clock() < self._lock_retry_at:
                 return False
             if self.running() or not self.due(idle_for_s):
                 return False
-            claimed = self._claim()
-            if not claimed:
-                return False
-            self._thread = threading.Thread(target=self._pass_thread, name="night",
-                                            daemon=True)
-            self._thread.start()
-            return True
+            return self.start_pass()
         except Exception as e:
-            if claimed:         # the thread did not start, so nothing else will release it
-                self._release()
             self.log(f"night: tick failed: {e}")
             return False
+
+    def start_pass(self, force=False):
+        """Start a pass on its own daemon thread; False when one already runs.
+
+        The one way a pass gets a thread, for ``tick`` (``force`` False) and
+        for ``night/run`` (``force`` True: as ``run_pass(force=True)``).
+        Raises only when the thread cannot be started.
+        """
+        if not self._claim():
+            return False
+        try:
+            self._thread = threading.Thread(target=self._pass_thread, args=(force,),
+                                            name="night", daemon=True)
+            self._thread.start()
+        except BaseException:
+            self._release()     # the thread did not start, so nothing else will release it
+            raise
+        return True
 
     def run_pass(self, *, force=False):
         """Run the jobs in order on the calling thread; returns the rows written.
@@ -300,14 +321,17 @@ class Runner:
         return self._busy
 
     def join(self, timeout=None):
-        """Wait for a pass ``tick`` started (agent shutdown, tests)."""
+        """Wait for a pass ``start_pass`` began (agent shutdown, tests)."""
         t = self._thread
         if t is not None:
             t.join(timeout)
 
     def stop(self):
         """A conversation opened: the pass pauses at its next model request,
-        or before its next job, and goes on later from there."""
+        or before its next job, and goes on later from there. ``stopped_at``
+        is stamped first: a model request that began before it is cut
+        (night_wiring.make_ask)."""
+        self.stopped_at = time.monotonic()
         self._stop.set()
 
     def status(self):
@@ -320,6 +344,7 @@ class Runner:
             return {"night": p.get("night"), "running": self.running(),
                     "finished": bool(p.get("finished")), "paused_at": p.get("paused_at"),
                     "done": list(p.get("done") or []),
+                    "notes": list(p.get("notes") or []),
                     "jobs": {n: {k: e[k] for k in ("last_ok", "last_attempt", "failures",
                                                    "disabled", "unavailable")}
                              for n, e in jobs.items()},
@@ -369,11 +394,16 @@ class Runner:
         with self._mu:
             self._busy = False
 
-    def _pass_thread(self):
+    def _pass_thread(self, force=False):
         try:
-            self._run(False)
-        except Exception:
-            self.log(f"night: pass failed:\n{traceback.format_exc()}")
+            rows = self._run(force)
+            if force:
+                self.log(f"night: pass by hand ended, {len(rows)} run row(s)")
+        except Exception as e:
+            if force:
+                self.log(f"night: pass by hand failed: {e!r}")
+            else:
+                self.log(f"night: pass failed:\n{traceback.format_exc()}")
         finally:
             self._release()
 
@@ -404,7 +434,14 @@ class Runner:
                 if p.get("night") and not p.get("finished"):
                     self.log(f"night: WARNING pass {p['night']} closed unfinished at "
                              f"{p.get('paused_at') or 'its start'}: its date has ended")
+                earlier = p.get("reports") if p.get("night") == today else None
                 p = self._state["pass"] = _new_pass(today, now)
+                if isinstance(earlier, dict):
+                    # A second pass the same date (night/run): what the first
+                    # one reported stays in the overnight line unless the job
+                    # reports again (146 proposals dropped out of it on
+                    # 2026-12-17 when a pass by hand found nothing new).
+                    p["reports"] = dict(earlier)
                 self.log(f"night: pass {today} starts")
             else:
                 self.log(f"night: pass {today} goes on at {p.get('paused_at') or 'its start'}")
@@ -419,6 +456,9 @@ class Runner:
                     return rows
                 entry = self._entry(job.name)
                 if entry["disabled"]:
+                    # Said in every pass's overnight line and status until
+                    # its failures are reset, not only the night it happened.
+                    p.setdefault("notes", []).append(f"{job.name} is turned off")
                     p["done"].append(job.name)
                     self._save_state()
                     continue
@@ -560,8 +600,11 @@ class Runner:
 
     def _count(self, name, entry, status, returned_ok, p):
         """Stamp a success or count a failure; returns the ``disabled`` row
-        when this failure turned the job off. A pause, an unreachable model
-        and a time cap count neither way: none is the job's fault."""
+        when this failure turned the job off. ``failures`` counts failures in
+        a row: any run that ends without one (ok, partial, skipped, a time
+        cap) sets it back to 0, so three failures weeks apart with clean
+        runs between them do not turn a job off. A pause and an unreachable
+        model leave it as it is: neither is the job's fault, nor a run."""
         rows = []
         if status == UNAVAILABLE:
             entry["unavailable"] = int(entry.get("unavailable") or 0) + 1
@@ -569,6 +612,8 @@ class Runner:
             entry["unavailable"] = 0
         if returned_ok:
             entry["last_ok"] = _iso(self._clock())
+            entry["failures"] = 0
+        elif status in (SKIPPED, PARTIAL):
             entry["failures"] = 0
         elif status == FAILED:
             entry["failures"] = int(entry.get("failures") or 0) + 1
@@ -660,7 +705,10 @@ class Runner:
                 e["failures"] = int(e["failures"] or 0)
                 e["unavailable"] = int(e["unavailable"] or 0)
                 e["disabled"] = e["failures"] >= self.max_failures
-            return {"pass": p, "jobs": jobs}
+            out = {"pass": p, "jobs": jobs}
+            if state.get("vault") is not None:
+                out["vault"] = str(state["vault"])
+            return out
         except Exception as e:
             aside = self.state_path.with_name(
                 f"state.json.corrupt-{self._clock().strftime('%Y%m%dT%H%M%S')}")
@@ -676,6 +724,7 @@ class Runner:
     def _save_state(self):
         try:
             with self._mu:
+                self._state["vault"] = str(self.vault)
                 text = json.dumps(self._state, indent=1)
             _write_atomic(self.state_path, text)
         except Exception as e:

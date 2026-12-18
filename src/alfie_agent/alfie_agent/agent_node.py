@@ -83,8 +83,10 @@ Once a night, while nobody is about, the night runner (night.py, built in
 `_setup_night`) works on his memory on its own thread: its model requests go
 through this node's LLM client at BACKGROUND priority and give way to any
 turn, and a conversation, a plan, an errand or anything else that makes him
-busy stops the pass (`_stop_night`, `_night_watch`). It cannot speak or move
-him: its jobs see only `night.Ctx`. `night/run` and `night/status` serve it.
+busy stops the pass (`night_ctl`, a night_wiring.NightControl: its `stop`
+at the starts this node sees, its `watch` on the 10 Hz tick). It cannot speak
+or move him: its jobs see only `night.Ctx`. `night/run` and `night/status`
+serve it.
 """
 import dataclasses
 import json
@@ -92,7 +94,6 @@ import math
 import threading
 import time
 from datetime import datetime, timezone
-from pathlib import Path
 
 import rclpy
 from rclpy.node import Node
@@ -192,6 +193,13 @@ def notify_request(text, style='json', jpeg=None):
 
 
 class AgentNode(Node):
+    # The night jobs as this node sees them; replaced in __init__. Without a
+    # runner every call is a no-op, so call sites need no guard.
+    night_ctl = night_wiring.NightControl()
+    # Every name known by voice, face or as a pet (entities.RosterCache);
+    # not ``roster``, who is in this conversation (participants.Roster).
+    _names_cache = None
+
     def __init__(self):
         super().__init__('agent_node')
 
@@ -492,11 +500,11 @@ class AgentNode(Node):
         # it is read on the summary and night threads, and the lists come
         # from ROS services that must not be called from the executor's own
         # thread (refreshed by the idle timer and after a learn or rename).
-        self._roster = night_wiring.RosterCache({
+        self._names_cache = entities.RosterCache({
             'voice': people_backend['list_voices'],
             'face': people_backend['list_faces'],
             'pet': people_backend['list_pets']})
-        entities.configure(roster=self._roster.names)
+        entities.configure(roster=self._names_cache.names)
         tools.configure(self.vault_root, qmd_url=qmd_url,
                         qmd_skip_rerank=qmd_skip_rerank, room_url=room_url,
                         see_detect=self._nanoowl_detect,
@@ -663,13 +671,9 @@ class AgentNode(Node):
 
         # Night jobs. Idle time is counted from the last thing Alfie heard
         # that opened or went on with a conversation (a false wake too), said,
-        # or did with his body.
-        self._activity_t = time.monotonic()
+        # or did with his body (night_ctl.active).
         self._gesture_until = 0.0       # monotonic; a reflex gesture is under way
-        self._night_cut_t = float('-inf')   # monotonic time of the last runner stop
-        self._night_watch_cut = False   # the reason _night_watch last stopped the pass for
-        self._night_thread = None       # a pass started by night/run
-        self.night = None
+        self.night_ctl = night_wiring.NightControl()
         if bool(self._night_cfg['night_enabled']):
             self._setup_night(qmd_url)
 
@@ -703,7 +707,7 @@ class AgentNode(Node):
 
     def on_wake(self, msg):
         phrase = (msg.data or '').strip().lower()
-        self._activity_t = time.monotonic()     # a false wake too (night jobs wait)
+        self.night_ctl.active()     # a false wake too (night jobs wait)
         if self._groot_quiet():
             # No conversation (its warm-up is an LLM prefill); a stop word
             # still stops the run without one (on_asrresult step 0).
@@ -734,8 +738,8 @@ class AgentNode(Node):
         may follow; False when Alfie spoke first (an announcement), so the
         listener's short answer is not taken for a misheard wake phrase."""
         now = time.monotonic()
-        self._activity_t = now
-        _stop_night(self, 'a conversation opened')
+        self.night_ctl.active(now)
+        self.night_ctl.stop('a conversation opened')
         fresh = not self._window_open(now)
         if fresh and signal:
             self._signal_listening(why)
@@ -816,7 +820,7 @@ class AgentNode(Node):
         self._speaking = msg.is_speaking
         now = time.monotonic()
         if msg.is_speaking or was_speaking:
-            self._activity_t = now
+            self.night_ctl.active(now)
         if msg.is_speaking and not was_speaking:
             self._speak_start = now
             self._audio_due = 0.0
@@ -942,7 +946,7 @@ class AgentNode(Node):
             return
         # Said to him, or in his conversation: the night jobs wait. (Talk he
         # was not woken for, a TV say, does not keep them waiting.)
-        self._activity_t = now
+        self.night_ctl.active(now)
         if v.open:
             self._open_conversation(v.open)
         if v.kind == gate.MENTION:
@@ -1148,8 +1152,7 @@ class AgentNode(Node):
 
     def _on_tick(self):
         now = time.monotonic()
-        if getattr(self, 'night', None) is not None:
-            self._night_watch()
+        self.night_ctl.watch()
         is_open = self._window_open(now)
         if is_open != self._open_sent or now - self._open_sent_t >= OPEN_HEARTBEAT_S:
             m = Bool()
@@ -1211,8 +1214,8 @@ class AgentNode(Node):
     def _start_turn(self, command, tl, named=False):
         """Answer ``command``. ``named``: it began with his name."""
         now = time.monotonic()
-        self._activity_t = now
-        _stop_night(self, 'a turn started')
+        self.night_ctl.active(now)
+        self.night_ctl.stop('a turn started')
         self._listen_until = max(self._listen_until, now + self.followup_window_s)
         self.get_logger().info(f'Heard: {command}')
         with self._lock:
@@ -1686,7 +1689,7 @@ class AgentNode(Node):
                              'first', 'steps': self.body.plan.listing()}
         if self._estopped:
             return {'error': 'the e-stop is engaged; it has to be cleared first'}
-        _stop_night(self, 'a plan started')
+        self.night_ctl.stop('a plan started')
         who = getattr(self._active_who, 'name', '') or ''
         plan = plans.Plan(steps, request=self._active_text, who=who, origin=self.body.here())
         self.body.plan = plan
@@ -1927,7 +1930,7 @@ class AgentNode(Node):
             if 'plan' not in res:
                 return {'error': 'no come_here skill'}
             who = caller.get('name') or 'someone'
-            _stop_night(self, 'an errand started')
+            self.night_ctl.stop('an errand started')
             res = self.body.run_errand(res['plan'], caller_override=caller,
                                        origin=f'{who} waved at you')
             if res.get('ok'):
@@ -1946,7 +1949,7 @@ class AgentNode(Node):
             res = self.skills.resolve('check_door', {}) if self.skills else {}
             if 'plan' not in res:
                 return {'error': 'no check_door skill'}
-            _stop_night(self, 'an errand started')
+            self.night_ctl.stop('an errand started')
             return self.body.run_errand(res['plan'], caller_override={},
                                         origin=f'you heard a {heard}')
 
@@ -1996,17 +1999,17 @@ class AgentNode(Node):
         """A gesture outside a turn (a wave's reflex): under way for
         GESTURE_BUSY_S, as far as the night jobs are concerned."""
         now = time.monotonic()
-        self._activity_t = now
+        self.night_ctl.active(now)
         self._gesture_until = now + GESTURE_BUSY_S
-        _stop_night(self, 'a gesture started')
+        self.night_ctl.stop('a gesture started')
         self.body.play_gesture_later(name, origin='reflex: wave')
 
     def _on_body_event(self, text):
         """Something the body did or that happened to it (Body._event, any
         thread): logged, and kept in the open conversation's record."""
         self.get_logger().info(f'activity: {text}')
-        self._activity_t = time.monotonic()
-        _stop_night(self, f'the body: {text}')
+        self.night_ctl.active()
+        self.night_ctl.stop(f'the body: {text}')
         if self.convlog.path is not None:
             self.convlog.event('activity', text=text)
 
@@ -2136,9 +2139,9 @@ class AgentNode(Node):
 
         def changed(res):
             # A learn, forget or rename: the names Alfie knows changed.
-            roster = getattr(self, '_roster', None)
-            if roster is not None and isinstance(res, dict) and res.get('ok'):
-                roster.refresh_soon(delay_s=1.0)
+            names = self._names_cache
+            if names is not None and isinstance(res, dict) and res.get('ok'):
+                names.refresh_soon(delay_s=1.0)
             return res
 
         def enroll(cli, srv, what, timeout, speaker_face=False):
@@ -2367,11 +2370,10 @@ class AgentNode(Node):
         """
         self.convlog.maybe_purge()
         now = time.monotonic()
-        roster = getattr(self, '_roster', None)
-        if roster is not None and roster.stale(ROSTER_MAX_AGE_S):
-            roster.refresh_soon()       # service calls: never on this thread
-        if getattr(self, 'night', None) is not None:
-            self._night_tick(now)
+        names = self._names_cache
+        if names is not None and names.stale(ROSTER_MAX_AGE_S):
+            names.refresh_soon()        # service calls: never on this thread
+        self.night_ctl.tick(now)
         if self._groot_quiet():
             if self.frames.running():
                 self.frames.stop()          # nobody is answered during the run
@@ -2526,50 +2528,20 @@ class AgentNode(Node):
     def _setup_night(self, qmd_url):
         """The night runner and its two services. A night module that fails
         to load leaves the agent running without it."""
-        cfg = self._night_cfg
-        config = {k: v for k, v in cfg.items() if k.startswith('night_')}
-        config['qmd_url'] = qmd_url
         try:
-            from alfie_agent import night
-            from alfie_agent.night_jobs import jobs as night_jobs
-            self.night = night.Runner(
-                Path(str(cfg['night_state_dir'])).expanduser(), night_jobs.build(config),
-                vault=Path(str(self.vault_root)).expanduser(),
-                ask=night_wiring.make_ask(self.llm, ready=lambda: self._llm_ready,
-                                          cut_at=lambda: self._night_cut_t,
-                                          log=self._night_log),
-                may_run=self._night_free, config=config,
-                convlog_dir=self.convlog.root,
-                window=(int(cfg['night_window_start_hour']),
-                        int(cfg['night_window_end_hour'])),
-                idle_s=float(cfg['night_idle_s']),
-                catchup_idle_s=float(cfg['night_catchup_idle_s']),
-                resume_idle_s=float(cfg['night_resume_idle_s']),
-                log=self._night_log)
+            self.night_ctl = night_wiring.NightControl.build(
+                self._night_cfg, llm=self.llm, ready=lambda: self._llm_ready,
+                flags=self._night_flags, logger=self.get_logger(), vault=self.vault_root,
+                convlog_dir=self.convlog.root, qmd_url=qmd_url)
         except Exception as e:  # noqa: BLE001 - the agent runs without its night jobs
-            self.night = None
             self.get_logger().error(f'night jobs not started: {e!r}')
             return
-        self.create_service(Trigger, 'night/run', self._on_night_run)
-        self.create_service(Trigger, 'night/status', self._on_night_status)
-        self.get_logger().info(
-            f"Night jobs: {', '.join(j.name for j in self.night.jobs)} "
-            f"({cfg['night_consolidate_mode']} mode), "
-            f"{int(cfg['night_window_start_hour']):02d}:00-"
-            f"{int(cfg['night_window_end_hour']):02d}:00 after "
-            f"{float(cfg['night_idle_s']) / 60:.0f} idle min; state in {self.night.state_dir}")
+        self.create_service(Trigger, 'night/run', self.night_ctl.on_run)
+        self.create_service(Trigger, 'night/status', self.night_ctl.on_status)
+        self.get_logger().info(self.night_ctl.describe())
 
-    def _night_log(self, msg):
-        log = self.get_logger()
-        if 'ERROR' in msg:
-            log.error(msg)
-        elif 'WARNING' in msg:
-            log.warn(msg)
-        else:
-            log.info(msg)
-
-    def _night_busy(self, llm=True):
-        """Why Alfie is not free for a night pass, or '' (night_wiring.busy_reason).
+    def _night_flags(self, llm=True):
+        """What the node is doing, for the night jobs (night_wiring._BUSY).
 
         Every flag is one the node already keeps: the model's readiness, the
         conversation window, a turn or a plan's step generating, speech said
@@ -2599,130 +2571,21 @@ class AgentNode(Node):
         }
         if llm:
             snap['llm_busy'] = self.llm.busy()
-        return night_wiring.busy_reason(snap)
-
-    def _night_free(self):
-        """The runner's ``may_run``; any trouble reads as not free."""
-        try:
-            return not self._night_busy()
-        except Exception as e:  # noqa: BLE001
-            self.get_logger().warn(f'night: may_run failed: {e}', throttle_duration_sec=60.0)
-            return False
-
-    def _night_tick(self, now):
-        """From the idle timer: note what the body is doing, then let the
-        runner decide (a few comparisons unless a pass is due)."""
-        try:
-            body = self.body
-            if (body.busy() or body.head_moving() or body.holding()
-                    or body.groot_maybe_active() or now < self._gesture_until):
-                self._activity_t = now
-            self.night.tick(night_wiring.idle_for(now, self._activity_t))
-        except Exception as e:  # noqa: BLE001 - never into the timer
-            self.get_logger().warn(f'night: tick failed: {e}', throttle_duration_sec=60.0)
-
-    def _night_watch(self):
-        """From the 10 Hz tick, while a pass runs: stop it within a tick of
-        Alfie getting busy, wherever that started (a timer's skill, ab_trial's
-        GR00T run, a tool), not only at the starts this node sees.
-
-        Level-triggered: on every tick he is busy while a pass runs, the stop
-        is made again (it is idempotent: an Event and a time stamp), so a
-        stop lost to a race at a pass's start, or a pass that went on, is
-        caught at the next tick. Only a change of reason is logged. One
-        boolean check when no pass runs.
-        """
-        try:
-            if not self.night.running():
-                self._night_watch_cut = False
-                return
-            why = self._night_busy(llm=False)
-            if why:
-                _stop_night(self, why, quiet=(self._night_watch_cut == why))
-                self._night_watch_cut = why
-            else:
-                self._night_watch_cut = False
-        except Exception as e:  # noqa: BLE001
-            self.get_logger().warn(f'night: watch failed: {e}', throttle_duration_sec=60.0)
+        return snap
 
     def _earlier_days(self):
         """The `# Earlier days` section body (day digests and the overnight
         line), or None. Only with the night jobs on: they write the digests."""
-        if getattr(self, 'night', None) is None:
+        runner = self.night_ctl.runner
+        if runner is None:
             return None
         return memory.digest_preamble(
             now=datetime.now().astimezone(), days=self.digest_days,
-            max_chars=self.digest_max_chars, overnight=self.night.overnight_line())
-
-    def _start_night_pass(self):
-        def run():
-            try:
-                rows = self.night.run_pass(force=True)
-                self.get_logger().info(f'night: pass by hand ended, {len(rows)} run row(s)')
-            except Exception as e:  # noqa: BLE001
-                self.get_logger().error(f'night: pass by hand failed: {e!r}')
-        self._night_thread = threading.Thread(target=run, name='night-run', daemon=True)
-        self._night_thread.start()
-
-    def _on_night_run(self, request, response):
-        """night/run: a pass now, if Alfie is free (it still gives way to a
-        conversation). Answers at once; the pass runs on its own thread."""
-        try:
-            t = self._night_thread
-            if t is not None and t.is_alive():
-                ok, msg = False, 'a night pass is already running'
-            else:
-                ok, msg = night_wiring.run_reply(self.night, self._night_busy(),
-                                                 self._start_night_pass)
-        except Exception as e:  # noqa: BLE001 - never into the executor
-            ok, msg = False, f'error: {e}'
-        self.get_logger().info(f'night/run: {msg}')
-        response.success, response.message = ok, msg
-        return response
-
-    def _on_night_status(self, request, response):
-        """night/status: the runner's status as JSON, plus idle time and
-        whether Alfie is free."""
-        try:
-            now = time.monotonic()
-            ok, msg = night_wiring.status_reply(self.night, {
-                'idle_s': round(night_wiring.idle_for(now, self._activity_t)),
-                'busy': self._night_busy() or None,
-                'mode': self._night_cfg.get('night_consolidate_mode')})
-        except Exception as e:  # noqa: BLE001
-            ok, msg = False, f'error: {e}'
-        response.success, response.message = ok, msg
-        return response
+            max_chars=self.digest_max_chars, overnight=runner.overnight_line())
 
     def destroy_node(self):
-        runner = getattr(self, 'night', None)
-        if runner is not None:
-            try:
-                _stop_night(self, 'shutting down')
-                runner.join(2.0)
-                if self._night_thread is not None:
-                    self._night_thread.join(2.0)
-            except Exception:  # noqa: BLE001 - shutting down regardless
-                pass
+        self.night_ctl.shutdown()
         return super().destroy_node()
-
-
-def _stop_night(node, why, quiet=False):
-    """Have a running night pass give way: its request in flight is cut
-    (``make_ask``'s ``cut_at``) and it pauses at its next model request or
-    before its next job. A no-op without night jobs (any thread). ``quiet``:
-    no log line (the watch repeats a stop every tick while he is busy)."""
-    runner = getattr(node, 'night', None)
-    if runner is None:
-        return
-    try:
-        node._night_cut_t = time.monotonic()
-        running = runner.running()
-        runner.stop()
-        if running and not quiet:
-            node.get_logger().info(f'night: pass stopped ({why})')
-    except Exception:  # noqa: BLE001 - a start must never fail on this
-        pass
 
 
 @dataclasses.dataclass

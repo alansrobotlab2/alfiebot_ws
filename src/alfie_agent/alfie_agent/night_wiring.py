@@ -1,28 +1,31 @@
 """
-night_wiring — what agent_node hands the night runner, kept free of ROS so it
+night_wiring — the night runner as agent_node sees it, kept free of ROS so it
 can be tested on its own.
 
-  * ``busy_reason``  whether Alfie is free for a night pass, from one snapshot
-                     of the node's existing flags; the reason when he is not.
-  * ``make_ask``     the runner's model request: the node's own ``LLMClient``,
-                     BACKGROUND and preemptible, the job's own messages.
-  * ``RosterCache``  the names Alfie knows by voice, face or as a pet, for the
-                     entity table and the summarizer, without a ROS call on
-                     the thread that asks.
-  * ``run_reply`` / ``status_reply``  the ``night/run`` and ``night/status``
-                     service answers.
+  * ``NightControl``  owns the runner: builds it, keeps the idle clock, stops
+                      a pass when Alfie gets busy (at the starts the node sees
+                      and on its 10 Hz watch), ticks it from the idle timer,
+                      and answers ``night/run`` and ``night/status``.
+  * ``busy_reason``   whether Alfie is free for a night pass, from one
+                      snapshot of the node's existing flags; the reason when
+                      he is not. ``activity`` says whether that snapshot
+                      resets the idle clock.
+  * ``make_ask``      the runner's model request: the node's own
+                      ``LLMClient``, BACKGROUND and preemptible, the job's own
+                      messages.
 
 Nothing here speaks, publishes or moves anything: the runner's jobs see only
 ``night.Ctx``.
 """
 import json
-import threading
 import time
+from pathlib import Path
 
 from alfie_agent import night
 from alfie_agent.llm_client import BACKGROUND
 
-# The night_* parameters handed to the runner (and through it to the jobs).
+# The night_* parameters, with their defaults: agent_node declares each one
+# and the jobs get all of them in ``Ctx.config``.
 NIGHT_PARAMS = {
     "night_enabled": True,
     "night_state_dir": "~/.alfie_agent/night",
@@ -34,26 +37,33 @@ NIGHT_PARAMS = {
     "night_consolidate_mode": "plan",
     "night_max_requests": 20,
     "night_snapshots_keep": 14,
+    "night_runs_keep_days": 90,
 }
 
-# What keeps a pass from starting or going on, in the order it is reported.
-# Each is a flag agent_node already keeps for its own reasons; the night adds
-# no notion of busy of its own.
+# What keeps a pass from starting or going on, in the order it is reported:
+# (snapshot key, the value that means busy, the reason, whether it is also
+# activity, i.e. resets the idle clock). Each is a flag agent_node already
+# keeps for its own reasons; the night adds no notion of busy of its own. The
+# body's rows are activity; the conversation's are stamped where they happen
+# (a wake, a transcript, his speech), and the model being busy is not: it may
+# be the night's own request.
 _BUSY = (
-    ("llm_ready", False, "the model is not ready"),
-    ("groot", True, "a GR00T run is in progress"),
-    ("window_open", True, "a conversation is open"),
-    ("generating", True, "a reply is being generated"),
-    ("speaking", True, "he is speaking or has something to say"),
-    ("compacting", True, "the last conversation is being summarized"),
-    ("unsummarized", True, "the last conversation is waiting to be summarized"),
-    ("task", True, "a skill or errand is running"),
-    ("plan", True, "a plan is under way"),
-    ("head", True, "his head is moving"),
-    ("gesture", True, "a gesture is playing"),
-    ("holding", True, "he is holding something"),
-    ("llm_busy", True, "the model is busy with another request"),
+    ("llm_ready", False, "the model is not ready", False),
+    ("groot", True, "a GR00T run is in progress", True),
+    ("window_open", True, "a conversation is open", False),
+    ("generating", True, "a reply is being generated", False),
+    ("speaking", True, "he is speaking or has something to say", False),
+    ("compacting", True, "the last conversation is being summarized", False),
+    ("unsummarized", True, "the last conversation is waiting to be summarized", False),
+    ("task", True, "a skill or errand is running", True),
+    ("plan", True, "a plan is under way", True),
+    ("head", True, "his head is moving", True),
+    ("gesture", True, "a gesture is playing", True),
+    ("holding", True, "he is holding something", True),
+    ("llm_busy", True, "the model is busy with another request", False),
 )
+
+OFF = "night jobs are off (night_enabled is false)"
 
 
 def busy_reason(snapshot):
@@ -63,7 +73,7 @@ def busy_reason(snapshot):
     count. ``llm_ready`` must be there and true: with the model starting or
     restarting nothing is sent.
     """
-    for key, bad, why in _BUSY:
+    for key, bad, why, _ in _BUSY:
         if key == "llm_ready":
             if not snapshot.get("llm_ready"):
                 return why
@@ -71,6 +81,13 @@ def busy_reason(snapshot):
         if key in snapshot and bool(snapshot[key]) == bad:
             return why
     return ""
+
+
+def activity(snapshot):
+    """Whether ``snapshot`` shows the body doing something (the rows of
+    ``_BUSY`` marked as activity): the idle clock starts again."""
+    return any(act and key in snapshot and bool(snapshot[key]) == bad
+               for key, bad, _, act in _BUSY)
 
 
 def idle_for(now, last_activity):
@@ -89,7 +106,8 @@ def make_ask(llm, *, ready, cut_at, log=None, temperature=0.0):
 
     ``ready()``: the model is up; when it is not, nothing is sent
     (``night.Unavailable``). ``cut_at()``: the monotonic time of the last
-    ``Runner.stop()``; a stop after this request began cuts it. A request that
+    ``Runner.stop()`` (``Runner.stopped_at``); a stop after this request
+    began cuts it. A request that
     comes back None (cut by a turn, by a stop) raises ``night.Paused``; one cut
     because the model went away raises ``night.Unavailable``. Transport errors
     propagate: the runner counts them as the model not answering (the third in
@@ -120,125 +138,218 @@ def make_ask(llm, *, ready, cut_at, log=None, temperature=0.0):
     return ask
 
 
-def _names_in(listing):
-    """Names out of a people listing: ``{name: count}``, a list, or None."""
-    if isinstance(listing, dict):
-        if "error" in listing:
-            return None
-        return [str(n) for n in listing if str(n).strip()]
-    if isinstance(listing, (list, tuple, set)):
-        return [str(n) for n in listing if str(n).strip()]
-    return None
+class NightControl:
+    """The night runner as agent_node sees it.
 
+    ``flags(llm=True)``: the node's snapshot of what it is doing (the keys of
+    ``_BUSY``; ``llm``: include ``llm_busy``). ``logger``: rclpy's logger
+    (``info``, ``warn``, ``error``, ``throttle_duration_sec``). ``config``:
+    the night_* parameters (``NIGHT_PARAMS`` fills in any left out).
 
-class RosterCache:
-    """The names Alfie knows by voice, face or as a pet, as of the last refresh.
-
-    ``names()`` is what ``entities.configure(roster=...)`` gets: it is asked on
-    the summary thread and the night thread, and the lists come from ROS
-    services; a service call made from the executor's own thread would wait
-    for a reply that thread is the one to deliver. So ``names()`` only reads
-    the cache, and ``refresh`` (the service calls) runs on a worker thread:
-    at start-up, after a learn, forget or rename, and again when stale.
-
-    ``sources``: ``{label: callable() -> listing}`` (tools/people.py backend
-    shape: ``{name: count}``, a list, or ``{"error": ...}``). A source that
-    fails keeps the names it gave last time.
+    Without a runner (``night_enabled`` false, or a runner that failed to
+    build) every call is a no-op that changes nothing, so the node calls it
+    unguarded from any thread: no watch, no tick, no idle clock.
     """
 
-    def __init__(self, sources=None, clock=time.monotonic):
-        self.sources = dict(sources or {})
+    def __init__(self, runner=None, *, flags=None, logger=None, config=None,
+                 clock=time.monotonic):
+        self.runner = runner
+        self.config = dict(NIGHT_PARAMS)
+        self.config.update(config or {})
+        self._flags = flags or (lambda llm=True: {})
+        self._logger = logger
         self._clock = clock
-        self._mu = threading.Lock()
-        self._by_source = {}
-        self._names = []
-        self.refreshed_at = None    # monotonic time of the last refresh with no failure
-        self.tried_at = None        # monotonic time of the last refresh tried
-        self._running = False
+        self.idle_since = clock()       # the idle clock: monotonic time of the last activity
+        self._watch_cut = False         # the reason the watch last stopped the pass for
 
-    def names(self):
-        with self._mu:
-            return list(self._names)
+    @classmethod
+    def build(cls, cfg, *, llm, ready, flags, logger, vault, convlog_dir=None, qmd_url=None):
+        """The runner and its jobs from the night_* parameters ``cfg``.
 
-    def stale(self, max_age_s, retry_s=60.0):
-        """A refresh is due: never complete, or older than ``max_age_s``; not
-        tried within ``retry_s``."""
-        now = self._clock()
-        with self._mu:
-            if self._running:
-                return False
-            if self.tried_at is not None and now - self.tried_at < retry_s:
-                return False
-            return self.refreshed_at is None or now - self.refreshed_at >= max_age_s
+        Raises when they cannot be built (a module that fails to load, a
+        window that never opens): the node logs it and runs without them.
+        ``llm``: the node's LLMClient; ``ready()``: the model is up.
+        """
+        from alfie_agent.night_jobs import jobs as night_jobs
+        config = dict(NIGHT_PARAMS)
+        config.update({k: v for k, v in cfg.items() if k.startswith("night_")})
+        config["qmd_url"] = qmd_url
+        ctl = cls(flags=flags, logger=logger, config=config)
+        ctl.runner = night.Runner(
+            Path(str(config["night_state_dir"])).expanduser(), night_jobs.build(config),
+            vault=Path(str(vault)).expanduser(),
+            ask=make_ask(llm, ready=ready, cut_at=lambda: ctl.runner.stopped_at, log=ctl.log),
+            may_run=ctl.free, config=config, convlog_dir=convlog_dir,
+            window=(int(config["night_window_start_hour"]),
+                    int(config["night_window_end_hour"])),
+            idle_s=float(config["night_idle_s"]),
+            catchup_idle_s=float(config["night_catchup_idle_s"]),
+            resume_idle_s=float(config["night_resume_idle_s"]),
+            log=ctl.log)
+        return ctl
 
-    def refresh(self):
-        """Ask every source once (blocking: a worker thread's job). True when
-        all answered."""
-        with self._mu:
-            if self._running:
-                return False
-            self._running = True
-            self.tried_at = self._clock()
-        ok = True
+    def describe(self):
+        """The start-up log line."""
+        c = self.config
+        return (f"Night jobs: {', '.join(j.name for j in self.runner.jobs)} "
+                f"({c['night_consolidate_mode']} mode), "
+                f"{int(c['night_window_start_hour']):02d}:00-"
+                f"{int(c['night_window_end_hour']):02d}:00 after "
+                f"{float(c['night_idle_s']) / 60:.0f} idle min; "
+                f"state in {self.runner.state_dir}")
+
+    # -- logging ----------------------------------------------------------
+
+    def log(self, msg):
+        """The runner's log: by the word ERROR or WARNING in the line."""
+        log = self._logger
+        if log is None:
+            return
+        if "ERROR" in msg:
+            log.error(msg)
+        elif "WARNING" in msg:
+            log.warn(msg)
+        else:
+            log.info(msg)
+
+    def _warn(self, msg):
+        if self._logger is not None:
+            self._logger.warn(msg, throttle_duration_sec=60.0)
+
+    # -- busy, free, idle -------------------------------------------------
+
+    def busy(self, llm=True):
+        """Why Alfie is not free for a night pass, or '' (``busy_reason``).
+        ``llm``: also any request running or queued (not while a pass runs:
+        its own request is one)."""
+        return busy_reason(self._flags(llm=llm))
+
+    def free(self):
+        """The runner's ``may_run``; any trouble reads as not free."""
         try:
-            got = {}
-            for label, fn in self.sources.items():
-                try:
-                    names = _names_in(fn())
-                except Exception:   # noqa: BLE001 - a dead service keeps the old names
-                    names = None
-                if names is None:
-                    ok = False
-                else:
-                    got[label] = names
-            with self._mu:
-                self._by_source.update(got)
-                seen, merged = set(), []
-                for label in list(self.sources) + sorted(set(self._by_source)
-                                                         - set(self.sources)):
-                    for n in self._by_source.get(label, ()):
-                        key = n.strip().casefold()
-                        if key and key not in seen:
-                            seen.add(key)
-                            merged.append(n.strip())
-                self._names = merged
-                if ok:
-                    self.refreshed_at = self._clock()
-        finally:
-            with self._mu:
-                self._running = False
-        return ok
+            return not self.busy()
+        except Exception as e:  # noqa: BLE001
+            self._warn(f"night: may_run failed: {e}")
+            return False
 
-    def refresh_soon(self, delay_s=0.0):
-        """``refresh`` on a daemon thread, after ``delay_s``."""
-        def run():
-            if delay_s > 0:
-                time.sleep(delay_s)
-            self.refresh()
-        threading.Thread(target=run, name="roster", daemon=True).start()
+    def active(self, now=None):
+        """Something happened that keeps the night waiting: the idle clock
+        starts again. (Not the night's own work.)"""
+        if self.runner is not None:
+            self.idle_since = self._clock() if now is None else now
 
+    def idle_for(self, now=None):
+        """Seconds on the idle clock."""
+        return idle_for(self._clock() if now is None else now, self.idle_since)
 
-def run_reply(runner, busy, start):
-    """``(success, message)`` for ``night/run``.
+    # -- the timers -------------------------------------------------------
 
-    Refuses with the plain reason when Alfie is busy (``busy``: the reason or
-    '') or a pass is already running; otherwise calls ``start()`` (which puts
-    ``runner.run_pass(force=True)`` on its own thread) and answers at once.
-    """
-    if runner is None:
-        return False, "night jobs are off (night_enabled is false)"
-    if runner.running():
-        return False, "a night pass is already running"
-    if busy:
-        return False, f"not now: {busy}"
-    start()
-    return True, "started"
+    def tick(self, now):
+        """From the idle timer: note what the body is doing, then let the
+        runner decide (a few comparisons unless a pass is due)."""
+        if self.runner is None:
+            return
+        try:
+            if activity(self._flags(llm=False)):
+                self.idle_since = now
+            self.runner.tick(idle_for(now, self.idle_since))
+        except Exception as e:  # noqa: BLE001 - never into the timer
+            self._warn(f"night: tick failed: {e}")
 
+    def watch(self):
+        """From the 10 Hz tick, while a pass runs: stop it within a tick of
+        Alfie getting busy, wherever that started (a timer's skill, ab_trial's
+        GR00T run, a tool), not only at the starts the node sees.
 
-def status_reply(runner, extra=None):
-    """``(success, message)`` for ``night/status``: the runner's status as JSON."""
-    if runner is None:
-        return False, "night jobs are off (night_enabled is false)"
-    data = dict(runner.status())
-    data.update(extra or {})
-    return True, json.dumps(data, default=str)
+        Level-triggered: on every tick he is busy while a pass runs, the stop
+        is made again (it is idempotent: an Event and a time stamp), so a
+        stop lost to a race at a pass's start, or a pass that went on, is
+        caught at the next tick. Only a change of reason is logged. One
+        boolean check when no pass runs.
+        """
+        runner = self.runner
+        if runner is None:
+            return
+        try:
+            if not runner.running():
+                self._watch_cut = False
+                return
+            why = self.busy(llm=False)
+            if why:
+                self.stop(why, quiet=(self._watch_cut == why))
+                self._watch_cut = why
+            else:
+                self._watch_cut = False
+        except Exception as e:  # noqa: BLE001
+            self._warn(f"night: watch failed: {e}")
+
+    def stop(self, why, quiet=False):
+        """Have a running pass give way: its request in flight is cut
+        (``make_ask``'s ``cut_at``) and it pauses at its next model request
+        or before its next job. Any thread; never raises. ``quiet``: no log
+        line (the watch repeats a stop every tick while he is busy)."""
+        runner = self.runner
+        if runner is None:
+            return
+        try:
+            running = runner.running()
+            runner.stop()
+            if running and not quiet:
+                self._logger.info(f"night: pass stopped ({why})")
+        except Exception:  # noqa: BLE001 - a start must never fail on this
+            pass
+
+    def shutdown(self):
+        """Node shutdown: stop the pass and wait for its thread (2 s)."""
+        if self.runner is None:
+            return
+        try:
+            self.stop("shutting down")
+            self.runner.join(2.0)
+        except Exception:  # noqa: BLE001 - shutting down regardless
+            pass
+
+    # -- the services -----------------------------------------------------
+
+    def on_run(self, request, response):
+        """``night/run``: a pass now, if Alfie is free (it still gives way to
+        a conversation). Answers at once; the pass runs on its own thread,
+        ignoring the hour, the idle time and the one-pass-a-date rule."""
+        try:
+            ok, msg = self._run_reply()
+        except Exception as e:  # noqa: BLE001 - never into the executor
+            ok, msg = False, f"error: {e}"
+        if self._logger is not None:
+            self._logger.info(f"night/run: {msg}")
+        response.success, response.message = ok, msg
+        return response
+
+    def _run_reply(self):
+        runner = self.runner
+        if runner is None:
+            return False, OFF
+        if runner.running():
+            return False, "a night pass is already running"
+        why = self.busy()
+        if why:
+            return False, f"not now: {why}"
+        if not runner.start_pass(force=True):
+            return False, "a night pass is already running"
+        return True, "started"
+
+    def on_status(self, request, response):
+        """``night/status``: the runner's status as JSON, plus the idle time,
+        why Alfie is not free (or null) and the consolidation mode."""
+        try:
+            if self.runner is None:
+                ok, msg = False, OFF
+            else:
+                data = dict(self.runner.status())
+                data.update({"idle_s": round(self.idle_for()),
+                             "busy": self.busy() or None,
+                             "mode": self.config.get("night_consolidate_mode")})
+                ok, msg = True, json.dumps(data, default=str)
+        except Exception as e:  # noqa: BLE001
+            ok, msg = False, f"error: {e}"
+        response.success, response.message = ok, msg
+        return response

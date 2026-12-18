@@ -26,6 +26,7 @@ file's mtime because ``facts.file_under`` runs once per summarized fact.
 """
 import copy
 import threading
+import time
 from datetime import datetime, timezone
 
 import yaml
@@ -385,3 +386,104 @@ def names_for_prompt(limit=30):
         if n and not name.lower().startswith("user"):
             take(name)
     return out[:limit]
+
+
+# ---------------------------------------------------------------------------
+# The names known by voice, face or as a pet
+
+def _names_in(listing):
+    """Names out of a people listing: ``{name: count}``, a list, or None."""
+    if isinstance(listing, dict):
+        if "error" in listing:
+            return None
+        return [str(n) for n in listing if str(n).strip()]
+    if isinstance(listing, (list, tuple, set)):
+        return [str(n) for n in listing if str(n).strip()]
+    return None
+
+
+class RosterCache:
+    """The names Alfie knows by voice, face or as a pet, as of the last refresh.
+
+    ``names()`` is what ``entities.configure(roster=...)`` gets: it is asked on
+    the summary thread and the night thread, and the lists come from ROS
+    services; a service call made from the executor's own thread would wait
+    for a reply that thread is the one to deliver. So ``names()`` only reads
+    the cache, and ``refresh`` (the service calls) runs on a worker thread:
+    at start-up, after a learn, forget or rename, and again when stale.
+
+    ``sources``: ``{label: callable() -> listing}`` (tools/people.py backend
+    shape: ``{name: count}``, a list, or ``{"error": ...}``). A source that
+    fails keeps the names it gave last time.
+    """
+
+    def __init__(self, sources=None, clock=time.monotonic):
+        self.sources = dict(sources or {})
+        self._clock = clock
+        self._mu = threading.Lock()
+        self._by_source = {}
+        self._names = []
+        self.refreshed_at = None    # monotonic time of the last refresh with no failure
+        self.tried_at = None        # monotonic time of the last refresh tried
+        self._running = False
+
+    def names(self):
+        with self._mu:
+            return list(self._names)
+
+    def stale(self, max_age_s, retry_s=60.0):
+        """A refresh is due: never complete, or older than ``max_age_s``; not
+        tried within ``retry_s``."""
+        now = self._clock()
+        with self._mu:
+            if self._running:
+                return False
+            if self.tried_at is not None and now - self.tried_at < retry_s:
+                return False
+            return self.refreshed_at is None or now - self.refreshed_at >= max_age_s
+
+    def refresh(self):
+        """Ask every source once (blocking: a worker thread's job). True when
+        all answered."""
+        with self._mu:
+            if self._running:
+                return False
+            self._running = True
+            self.tried_at = self._clock()
+        ok = True
+        try:
+            got = {}
+            for label, fn in self.sources.items():
+                try:
+                    names = _names_in(fn())
+                except Exception:   # noqa: BLE001 - a dead service keeps the old names
+                    names = None
+                if names is None:
+                    ok = False
+                else:
+                    got[label] = names
+            with self._mu:
+                self._by_source.update(got)
+                seen, merged = set(), []
+                for label in list(self.sources) + sorted(set(self._by_source)
+                                                         - set(self.sources)):
+                    for n in self._by_source.get(label, ()):
+                        key = n.strip().casefold()
+                        if key and key not in seen:
+                            seen.add(key)
+                            merged.append(n.strip())
+                self._names = merged
+                if ok:
+                    self.refreshed_at = self._clock()
+        finally:
+            with self._mu:
+                self._running = False
+        return ok
+
+    def refresh_soon(self, delay_s=0.0):
+        """``refresh`` on a daemon thread, after ``delay_s``."""
+        def run():
+            if delay_s > 0:
+                time.sleep(delay_s)
+            self.refresh()
+        threading.Thread(target=run, name="roster", daemon=True).start()

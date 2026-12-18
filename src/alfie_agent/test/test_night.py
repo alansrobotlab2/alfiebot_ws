@@ -658,7 +658,7 @@ def test_the_no_answer_count_survives_a_restart_and_a_new_date(tmp_path):
 
 # -- a stop as the pass starts --------------------------------------------------
 
-@pytest.mark.parametrize("forced", [False, True])
+@pytest.mark.parametrize("forced", [False, True, "by hand"])
 def test_a_stop_as_the_pass_starts_is_honoured(tmp_path, forced):
     asked = []
 
@@ -676,7 +676,10 @@ def test_a_stop_as_the_pass_starts_is_honoured(tmp_path, forced):
         return take()
 
     r._take_lock = slow_lock
-    if forced:
+    if forced == "by hand":             # night/run
+        assert r.start_pass(force=True)
+        t = r._thread
+    elif forced:
         t = threading.Thread(target=r.run_pass, kwargs={"force": True})
         t.start()
     else:
@@ -688,3 +691,145 @@ def test_a_stop_as_the_pass_starts_is_honoured(tmp_path, forced):
     t.join(5)
     assert asked == [] and not r.running()
     assert state(tmp_path)["pass"]["paused_at"] == "ask"
+
+
+def test_stop_stamps_its_time_for_the_request_in_flight(tmp_path):
+    r = make(tmp_path, [])
+    assert r.stopped_at == float("-inf")
+    t0 = time.monotonic()
+    r.stop()
+    assert r.stopped_at >= t0
+
+
+# -- one thread handle -------------------------------------------------------------
+
+def test_start_pass_by_hand_runs_on_the_one_thread_and_ignores_the_hour(tmp_path):
+    calls = []
+    r = make(tmp_path, [job("a", calls)], clock=Clock(2026, 12, 18, 14, 0))
+    assert not r.due(0)
+    assert r.start_pass(force=True)
+    r.join(5)
+    assert calls == ["a"] and not r.running()
+    assert any("pass by hand ended, 1 run row(s)" in m for m in r.logs)
+    assert r.start_pass(force=True)     # the one-pass-a-date rule does not hold by hand
+    r.join(5)
+    assert calls == ["a", "a"]
+
+
+def test_start_pass_refuses_beside_a_running_pass(tmp_path):
+    gate = threading.Event()
+    r = make(tmp_path, [Job("waits", lambda ctx: gate.wait(5) and Result())])
+    assert r.tick(1300)
+    first = r._thread
+    assert not r.start_pass(force=True)
+    assert r._thread is first
+    gate.set()
+    r.join(5)
+    assert not r.running()
+
+
+# -- the window ------------------------------------------------------------------
+
+@pytest.mark.parametrize("window", [(22, 4), (3, 3), (-1, 5), (1, 25)])
+def test_a_window_that_never_opens_is_refused(tmp_path, window):
+    with pytest.raises(ValueError, match="would never open"):
+        make(tmp_path, [], window=window)
+
+
+def test_a_whole_day_window_is_allowed(tmp_path):
+    assert make(tmp_path, [], window=(0, 24)).window == (0, 24)
+
+
+# -- the vault in state.json -----------------------------------------------------
+
+def test_state_names_the_vault(tmp_path):
+    make(tmp_path, [])
+    assert state(tmp_path)["vault"] == str(tmp_path / "vault")
+    r = make(tmp_path, [job("a", [])])
+    r.run_pass()
+    s = state(tmp_path)
+    assert s["vault"] == str(tmp_path / "vault") and s["pass"]["finished"]
+    other = tmp_path / "elsewhere"
+    Runner(tmp_path / "night", [], vault=other, clock=Clock(2026, 12, 18, 2, 0))
+    assert state(tmp_path)["vault"] == str(other)
+
+
+# -- a job that was turned off -----------------------------------------------------
+
+def test_a_job_turned_off_is_said_every_pass(tmp_path):
+    clock = Clock(2026, 12, 18, 2, 0)
+    (tmp_path / "night").mkdir()
+    (tmp_path / "night" / "state.json").write_text(json.dumps(
+        {"pass": {}, "jobs": {"digest": {"failures": 3}}}))
+    calls = []
+    for _ in range(2):
+        r = make(tmp_path, [job("a", calls, Result(report="retired 2 facts")),
+                            job("digest", calls)], clock=clock)
+        got = r.run_pass()
+        assert [x["job"] for x in got] == ["a"]
+        assert r.overnight_line() == "retired 2 facts; digest is turned off"
+        assert r.status()["notes"] == ["digest is turned off"]
+        clock.advance(days=1)
+    assert calls == ["a", "a"]
+
+
+# -- failures in a row -------------------------------------------------------------
+
+def test_failures_count_only_in_a_row(tmp_path):
+    """Three failures weeks apart, with clean skipped runs between them (apply
+    in plan mode, consolidate with nothing to propose), do not turn a job off."""
+    clock = Clock(2026, 12, 18, 2, 0)
+    seq = ["fail", "skip", "skip", "fail", "skip", "skip", "skip", "fail"]
+
+    def flaky(ctx):
+        return Result(status=FAILED) if seq.pop(0) == "fail" else Result(status=night.SKIPPED)
+
+    while seq:
+        make(tmp_path, [Job("apply", flaky)], clock=clock).run_pass()
+        clock.advance(days=1)
+    s = state(tmp_path)
+    assert s["jobs"]["apply"]["failures"] == 1 and not s["jobs"]["apply"]["disabled"]
+
+
+def test_a_time_cap_ends_a_failure_run_but_a_pause_does_not(tmp_path):
+    clock = Clock(2026, 12, 18, 2, 0)
+    outcomes = ["fail", "partial", "fail", "pause", "fail"]
+
+    def job_run(ctx):
+        what = outcomes.pop(0)
+        if what == "partial":
+            raise OutOfTime()
+        if what == "pause":
+            raise Paused()
+        return Result(status=FAILED)
+
+    while outcomes:
+        make(tmp_path, [Job("j", job_run)], clock=clock).run_pass(force=True)
+    assert state(tmp_path)["jobs"]["j"]["failures"] == 2
+
+
+# -- the overnight line over two passes on one date ---------------------------------
+
+def test_a_second_pass_keeps_the_first_pass_reports(tmp_path):
+    clock = Clock(2026, 12, 18, 2, 0)
+    reports = {"consolidate": ["proposed 146 memory changes", ""],
+               "digest": ["wrote 1 day digest", "wrote 3 day digests"]}
+
+    def reporting(name):
+        def run(ctx):
+            return Result(report=reports[name].pop(0))
+        return Job(name, run)
+
+    r = make(tmp_path, [reporting("consolidate"), reporting("digest")], clock=clock)
+    r.run_pass()
+    assert r.overnight_line() == "proposed 146 memory changes; wrote 1 day digest"
+    clock.advance(hours=20, minutes=4)          # 22:04, a pass by hand (night/run)
+    r.run_pass(force=True)
+    assert r.overnight_line() == "proposed 146 memory changes; wrote 3 day digests"
+
+    clock.advance(hours=4)                      # the next date starts clean
+    reports["consolidate"].append("")
+    reports["digest"].append("")
+    r.run_pass()
+    assert r.overnight_line() == ""
+    assert json.loads((tmp_path / "night" / "overnight.json").read_text())["line"] == ""

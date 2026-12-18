@@ -17,9 +17,12 @@ CHOICES = {
     'notify_style': ('json', 'ntfy'),
     'door_action': ('offer', 'go', 'announce'),
     'wave_action': ('come', 'answer'),
+    # Night jobs (alfie_agent README "Night jobs"): 'armed' lets the night
+    # carry out its automatic proposals; 'plan' only proposes.
+    'night_consolidate_mode': ('plan', 'armed'),
 }
 TEXT = ('weather_location', 'notify_url', 'lloyd_url', 'primary_user') + tuple(CHOICES)
-FLAGS = ('notify_photo',)
+FLAGS = ('notify_photo', 'night_enabled')
 
 
 def load(path=PATH, log=print):

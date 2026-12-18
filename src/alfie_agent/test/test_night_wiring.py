@@ -1,7 +1,9 @@
 """The night jobs wired into agent_node: the job list, when Alfie is free, the
-runner's model request, the roster cache, the two services, the earlier-days
-section and the summarizer's names. No ROS, no model: the node is built with
-AgentNode.__new__ (as test_hearing.py does) and the LLM client is a fake."""
+runner's model request, NightControl (idle clock, stop, watch, tick, the two
+services), the earlier-days section and the summarizer's names. No ROS, no
+model: NightControl is tested on its own with a settable flags snapshot; where
+the node's own flags matter it is built with AgentNode.__new__ (as
+test_hearing.py does) and the LLM client is a fake."""
 import json
 import threading
 import time
@@ -12,7 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from alfie_agent import entities, harness, memory, night, night_wiring, prompt_builder
-from alfie_agent.agent_node import AgentNode, _stop_night
+from alfie_agent.agent_node import AgentNode
 from alfie_agent.llm_client import BACKGROUND
 from alfie_agent.night_jobs import digest
 from alfie_agent.participants import Roster
@@ -92,6 +94,7 @@ class FakeRunner:
         self.ticks, self.stops, self.passes = [], 0, []
         self.busy = False
         self.line = ""
+        self.stopped_at = float("-inf")
 
     def tick(self, idle_for_s):
         self.ticks.append(idle_for_s)
@@ -101,11 +104,12 @@ class FakeRunner:
         return self.busy
 
     def stop(self):
+        self.stopped_at = time.monotonic()
         self.stops += 1
 
-    def run_pass(self, *, force=False):
+    def start_pass(self, force=False):
         self.passes.append(force)
-        return []
+        return True
 
     def join(self, timeout=None):
         pass
@@ -117,11 +121,28 @@ class FakeRunner:
         return self.line
 
 
+def logger():
+    log = SimpleNamespace(lines=[])
+    log.info = log.warn = log.error = lambda text, **kw: log.lines.append(text)
+    return log
+
+
+def control(runner, **flags):
+    """A NightControl on ``runner`` with a settable snapshot (``ctl.flags``),
+    free unless a flag says otherwise; ``ctl.lines`` is its log."""
+    snap = dict({"llm_ready": True}, **flags)
+    log = logger()
+    ctl = night_wiring.NightControl(
+        runner, logger=log,
+        flags=lambda llm=True: {k: v for k, v in snap.items() if llm or k != "llm_busy"})
+    ctl.flags, ctl.lines = snap, log.lines
+    return ctl
+
+
 def node(runner=None):
     """An AgentNode that never saw __init__: the state the night wiring reads."""
     n = AgentNode.__new__(AgentNode)
-    log = SimpleNamespace(lines=[])
-    log.info = log.warn = log.error = lambda text, **kw: log.lines.append(text)
+    log = logger()
     n.get_logger = lambda: log
     n.log = log
     n.body = Body()
@@ -132,15 +153,17 @@ def node(runner=None):
     n._held, n._generating, n._step_turn, n._announcements = None, False, 0, []
     n._signoff, n._audio_due, n._compacting = None, 0.0, False
     n._episode_turns, n.compaction_enabled = [], True
-    n._activity_t = time.monotonic() - 5000.0
     n._gesture_until = 0.0
-    n._night_cut_t = float("-inf")
-    n._night_watch_cut = False
-    n._night_thread = None
     n._night_cfg = dict(night_wiring.NIGHT_PARAMS)
     n.digest_days, n.digest_max_chars = 2, 900
-    n.night = runner
+    n.night_ctl = night_wiring.NightControl(
+        runner, flags=lambda llm=True: AgentNode._night_flags(n, llm), logger=log)
+    n.night_ctl.idle_since = time.monotonic() - 5000.0
     return n
+
+
+def busy(n, llm=True):
+    return night_wiring.busy_reason(AgentNode._night_flags(n, llm))
 
 
 # --- the job list ------------------------------------------------------------
@@ -152,7 +175,17 @@ def test_jobs_in_pass_order_with_their_caps():
                    ("consolidate", True, 900.0), ("apply", False, 120.0),
                    ("digest", True, 600.0)]
     assert all(callable(j.run) for j in jobs.build())
-    assert jobs.build({"night_cap_digest_s": 30})[-1].cap_s == 30.0
+
+
+def test_every_night_param_reaches_the_jobs(tmp_path):
+    ctl = night_wiring.NightControl.build(
+        {"night_state_dir": str(tmp_path / "state"), "night_max_requests": 7},
+        llm=FakeLLM(), ready=lambda: True, flags=lambda llm=True: {}, logger=logger(),
+        vault=tmp_path / "vault", qmd_url="http://127.0.0.1:9/query")
+    cfg = ctl.runner.config
+    assert set(night_wiring.NIGHT_PARAMS) <= set(cfg)
+    assert cfg["night_max_requests"] == 7 and cfg["night_runs_keep_days"] == 90
+    assert cfg["qmd_url"] == "http://127.0.0.1:9/query"
 
 
 # --- free or busy ------------------------------------------------------------
@@ -161,8 +194,16 @@ def test_free_only_with_the_model_ready_and_nothing_going_on():
     assert night_wiring.busy_reason({"llm_ready": True}) == ""
     assert night_wiring.busy_reason({}) == "the model is not ready"
     assert night_wiring.busy_reason({"llm_ready": False}) == "the model is not ready"
-    for key, _, why in night_wiring._BUSY[1:]:
+    for key, _, why, _ in night_wiring._BUSY[1:]:
         assert night_wiring.busy_reason({"llm_ready": True, key: True}) == why
+
+
+def test_only_the_body_rows_are_activity():
+    acts = {key for key, _, _, act in night_wiring._BUSY if act}
+    assert acts == {"groot", "task", "plan", "head", "gesture", "holding"}
+    for key, bad, _, act in night_wiring._BUSY:
+        assert night_wiring.activity({"llm_ready": True, key: bad}) is act
+    assert not night_wiring.activity({"llm_ready": True})
 
 
 @pytest.mark.parametrize("change, why", [
@@ -186,28 +227,28 @@ def test_free_only_with_the_model_ready_and_nothing_going_on():
 ])
 def test_the_node_is_busy_for_each_of_its_own_flags(change, why):
     n = node()
-    assert AgentNode._night_busy(n) == "" and AgentNode._night_free(n)
+    assert busy(n) == "" and n.night_ctl.free()
     change(n)
-    assert why in AgentNode._night_busy(n)
-    assert not AgentNode._night_free(n)
+    assert why in busy(n)
+    assert not n.night_ctl.free()
 
 
 def test_turns_left_unsummarized_do_not_block_when_compaction_is_off():
     n = node()
     n._episode_turns, n.compaction_enabled = [{"role": "user"}], False
-    assert AgentNode._night_busy(n) == ""
+    assert busy(n) == ""
 
 
 def test_the_pass_own_request_does_not_count_against_it_while_it_runs():
     n = node()
     n.llm.running = True
-    assert AgentNode._night_busy(n, llm=False) == ""
+    assert busy(n, llm=False) == "" and n.night_ctl.busy(llm=False) == ""
 
 
 def test_may_run_reads_trouble_as_not_free():
     n = node()
     n.body = None
-    assert AgentNode._night_free(n) is False
+    assert n.night_ctl.free() is False
 
 
 # --- the model request -------------------------------------------------------
@@ -303,64 +344,11 @@ def test_a_turn_taking_the_model_pauses_the_pass_where_it_was(tmp_path):
     assert r.status()["paused_at"] == "b" and done == ["first"]
 
 
-# --- the roster cache --------------------------------------------------------
-
-def test_roster_merges_the_stores_and_keeps_old_names_when_one_fails():
-    state = {"voice": {"Alan": 3, "Danny": 1}, "face": {"alan": 2, "Lisa": 1},
-             "pet": ["Biscuit"]}
-    cache = night_wiring.RosterCache({k: (lambda k=k: state[k]) for k in state})
-    assert cache.names() == []
-    assert cache.refresh() is True
-    assert cache.names() == ["Alan", "Danny", "Lisa", "Biscuit"]   # Alan once, voice first
-    state["voice"] = {"error": "voice recognition isn't running."}
-    state["face"] = {"Lisa": 1}
-    assert cache.refresh() is False
-    assert cache.names() == ["Alan", "Danny", "Lisa", "Biscuit"]
-
-
-def test_roster_names_never_wait_for_a_refresh():
-    gate = threading.Event()
-
-    def slow():
-        gate.wait(5)
-        return {"Alan": 1}
-    cache = night_wiring.RosterCache({"voice": slow})
-    t = threading.Thread(target=cache.refresh)
-    t.start()
-    t0 = time.monotonic()
-    assert cache.names() == []
-    assert time.monotonic() - t0 < 0.1
-    gate.set()
-    t.join(2)
-    assert cache.names() == ["Alan"]
-
-
-def test_roster_refresh_is_due_when_never_done_or_old_and_not_retried_at_once():
-    now = [1000.0]
-    cache = night_wiring.RosterCache({"voice": lambda: {"error": "down"}}, clock=lambda: now[0])
-    assert cache.stale(3600)
-    cache.refresh()
-    assert not cache.stale(3600)            # tried a moment ago
-    now[0] += 61
-    assert cache.stale(3600)
-    cache.sources = {"voice": lambda: {"Alan": 1}}
-    cache.refresh()
-    now[0] += 61
-    assert not cache.stale(3600)
-    now[0] += 3600
-    assert cache.stale(3600)
-
-
-def test_entities_get_the_cached_roster(v):
-    cache = night_wiring.RosterCache({"voice": lambda: {"Danny": 1}})
-    cache.refresh()
-    entities.configure(roster=cache.names)
-    assert entities.resolve("danny") == ("Danny", "roster")
-
+# --- the cache of known names -----------------------------------------------
 
 def test_a_learn_or_rename_refreshes_the_roster():
     n = node()
-    n._roster = MagicMock()
+    n._names_cache = MagicMock()
     n._call_service = lambda cli, req, what, timeout=5.0: SimpleNamespace(ok=True, message="ok")
     n._heard_utt = None
     for cli in ("enroll_cli", "face_enroll_cli", "pet_enroll_cli", "voice_rename_cli",
@@ -370,37 +358,54 @@ def test_a_learn_or_rename_refreshes_the_roster():
     backend = AgentNode._people_backend(n)
     backend["enroll_voice"]("Sam")
     backend["rename_voice"]("Sam", "Samuel")
-    assert n._roster.refresh_soon.call_count == 2
+    assert n._names_cache.refresh_soon.call_count == 2
     n._call_service = lambda cli, req, what, timeout=5.0: {"error": "down"}
     backend["enroll_voice"]("Sam")
-    assert n._roster.refresh_soon.call_count == 2
+    assert n._names_cache.refresh_soon.call_count == 2
 
 
 # --- idle time, tick, stop ---------------------------------------------------
 
 def test_tick_hands_the_runner_the_idle_time():
     r = FakeRunner()
-    n = node(r)
-    n._activity_t = 100.0
-    AgentNode._night_tick(n, 400.0)
+    ctl = control(r)
+    ctl.idle_since = 100.0
+    ctl.tick(400.0)
     assert r.ticks == [300.0]
 
 
-def test_the_body_doing_something_is_activity():
+@pytest.mark.parametrize("flag", ["head", "task", "plan", "holding", "groot", "gesture"])
+def test_the_body_doing_something_is_activity(flag):
+    r = FakeRunner()
+    ctl = control(r, **{flag: True})
+    ctl.idle_since = 100.0
+    ctl.tick(400.0)
+    assert r.ticks == [0.0] and ctl.idle_since == 400.0
+
+
+def test_the_night_own_request_and_a_busy_model_are_not_activity():
+    r = FakeRunner()
+    ctl = control(r, llm_busy=True, window_open=True)
+    ctl.idle_since = 100.0
+    ctl.tick(400.0)
+    assert r.ticks == [300.0] and ctl.idle_since == 100.0
+
+
+def test_the_node_body_is_activity():
     r = FakeRunner()
     n = node(r)
-    n._activity_t = 100.0
+    n.night_ctl.idle_since = 100.0
     n.body.flags["head"] = True
-    AgentNode._night_tick(n, 400.0)
-    assert r.ticks == [0.0] and n._activity_t == 400.0
+    n.night_ctl.tick(400.0)
+    assert r.ticks == [0.0] and n.night_ctl.idle_since == 400.0
 
 
 def test_tick_never_raises():
     r = FakeRunner()
     r.tick = MagicMock(side_effect=RuntimeError("boom"))
-    n = node(r)
-    AgentNode._night_tick(n, 1.0)
-    assert any("tick failed" in line for line in n.log.lines)
+    ctl = control(r)
+    ctl.tick(1.0)
+    assert any("tick failed" in line for line in ctl.lines)
 
 
 def test_a_wake_with_no_turn_is_activity():
@@ -409,19 +414,21 @@ def test_a_wake_with_no_turn_is_activity():
     n._open_conversation = MagicMock()
     t0 = time.monotonic()
     AgentNode.on_wake(n, SimpleNamespace(data="hey alfie"))
-    assert n._activity_t >= t0
+    assert n.night_ctl.idle_since >= t0
 
 
 def test_talk_he_was_not_woken_for_is_not_activity():
     from test_hearing import hear, listening, node as hearing_node
     n = hearing_node()
-    n._activity_t = 0.0
+    n.night_ctl = night_wiring.NightControl(FakeRunner())
+    n.night_ctl.idle_since = 0.0
     hear(n, "what time is it")               # no wake word: a TV, people talking
-    assert n._activity_t == 0.0 and n.started == []
+    assert n.night_ctl.idle_since == 0.0 and n.started == []
     n = listening(hearing_node())
-    n._activity_t = 0.0
+    n.night_ctl = night_wiring.NightControl(FakeRunner())
+    n.night_ctl.idle_since = 0.0
     hear(n, "what time is it")               # in his conversation
-    assert n._activity_t > 0.0 and n.started
+    assert n.night_ctl.idle_since > 0.0 and n.started
 
 
 def test_the_idle_timer_ticks_the_runner_even_during_a_gr00t_run():
@@ -429,14 +436,14 @@ def test_the_idle_timer_ticks_the_runner_even_during_a_gr00t_run():
     n.quiet_during_groot = True
     n.body.groot_active.return_value = True
     n._groot_quiet = lambda: AgentNode._groot_quiet(n)
-    n._roster.stale.return_value = False
+    n._names_cache.stale.return_value = False
     AgentNode._on_idle_tick(n)
-    n._night_tick.assert_called_once()
+    n.night_ctl.tick.assert_called_once()
     n._compact.assert_not_called()
-    n._roster.refresh_soon.assert_not_called()
-    n._roster.stale.return_value = True
+    n._names_cache.refresh_soon.assert_not_called()
+    n._names_cache.stale.return_value = True
     AgentNode._on_idle_tick(n)
-    n._roster.refresh_soon.assert_called_once()
+    n._names_cache.refresh_soon.assert_called_once()
 
 
 def test_speaking_is_activity():
@@ -445,68 +452,115 @@ def test_speaking_is_activity():
     n._episode_turns, n._unprompted_notes = [], []
     t0 = time.monotonic()
     AgentNode.on_speaking(n, SimpleNamespace(is_speaking=True))
-    assert n._activity_t >= t0
+    assert n.night_ctl.idle_since >= t0
 
 
 def test_stop_cuts_the_request_in_flight_and_stops_the_runner():
     r = FakeRunner()
     r.busy = True
-    n = node(r)
+    ctl = control(r)
     t0 = time.monotonic()
-    _stop_night(n, "a conversation opened")
-    assert r.stops == 1 and n._night_cut_t >= t0
-    assert any("pass stopped (a conversation opened)" in x for x in n.log.lines)
+    ctl.stop("a conversation opened")
+    assert r.stops == 1 and r.stopped_at >= t0
+    assert any("pass stopped (a conversation opened)" in x for x in ctl.lines)
 
 
-def test_stop_without_night_jobs_does_nothing():
-    n = node(None)
-    _stop_night(n, "x")
-    assert n._night_cut_t == float("-inf")
-    _stop_night(SimpleNamespace(), "an object with no night at all")
+def test_a_stop_cuts_the_built_runner_request_in_flight(tmp_path):
+    """The ask NightControl.build hands the runner reads the runner's own
+    stop time: a stop after the request began cuts it (a pause)."""
+    holder = []
+
+    def reply(messages, is_current):
+        assert is_current()
+        holder[0].stop("a conversation opened")     # meanwhile
+        return None if not is_current() else "kept"
+    ctl = night_wiring.NightControl.build(
+        {"night_state_dir": str(tmp_path / "state")}, llm=FakeLLM(reply), ready=lambda: True,
+        flags=lambda llm=True: {"llm_ready": True}, logger=logger(), vault=tmp_path / "vault")
+    holder.append(ctl)
+    with pytest.raises(night.Paused):
+        ctl.runner._ask([{"role": "user", "content": "x"}])
+    assert ctl.runner.stopped_at > float("-inf")
+
+
+def test_without_night_jobs_nothing_happens_and_nothing_raises():
+    ctl = night_wiring.NightControl()
+    since = ctl.idle_since
+    ctl.stop("x")
+    ctl.active()
+    ctl.tick(time.monotonic() + 9999)
+    ctl.watch()
+    ctl.shutdown()
+    assert ctl.idle_since == since and ctl._watch_cut is False
+    assert ctl.on_run(None, SimpleNamespace()).success is False
+    res = ctl.on_status(None, SimpleNamespace())
+    assert res.success is False and "night_enabled is false" in res.message
+    bare = AgentNode.__new__(AgentNode)      # the class default: no guard needed
+    assert bare.night_ctl.runner is None and bare._names_cache is None
+    bare.night_ctl.stop("x")
+    bare.night_ctl.active()
+    bare.night_ctl.watch()
+    assert AgentNode._earlier_days(node(None)) is None
 
 
 def test_watch_stops_a_running_pass_on_every_tick_alfie_is_busy():
     r = FakeRunner()
-    n = node(r)
-    AgentNode._night_watch(n)
+    ctl = control(r)
+    ctl.watch()
     assert r.stops == 0                      # not running
     r.busy = True
-    AgentNode._night_watch(n)
+    ctl.watch()
     assert r.stops == 0                      # running, Alfie free
-    n.body.flags["task"] = True              # a timer started a skill
+    ctl.flags["task"] = True                 # a timer started a skill
     t0 = time.monotonic()
-    AgentNode._night_watch(n)
-    AgentNode._night_watch(n)
-    assert r.stops == 2 and n._night_cut_t >= t0   # level, not one-shot
-    stopped = [x for x in n.log.lines if "pass stopped" in x]
+    ctl.watch()
+    ctl.watch()
+    assert r.stops == 2 and r.stopped_at >= t0     # level, not one-shot
+    stopped = [x for x in ctl.lines if "pass stopped" in x]
     assert len(stopped) == 1                 # logged once per reason
     r.busy = False
-    AgentNode._night_watch(n)
-    assert n._night_watch_cut is False
+    ctl.watch()
+    assert ctl._watch_cut is False
 
 
 def test_watch_catches_a_lost_stop_and_busy_again_later_in_the_same_pass():
     r = FakeRunner()
     r.busy = True
-    n = node(r)
-    n.body.flags["task"] = True
-    AgentNode._night_watch(n)                # this stop is lost (a race at the pass start)
-    n.body.flags["task"] = False
-    AgentNode._night_watch(n)                # free again; the pass goes on
-    assert n._night_watch_cut is False
-    n.body.flags["groot"] = True             # ab_trial starts a GR00T run mid-request
-    cut_before = n._night_cut_t
-    AgentNode._night_watch(n)
-    assert r.stops == 2 and n._night_cut_t > cut_before
-    assert sum("GR00T" in x for x in n.log.lines) == 1
+    ctl = control(r, task=True)
+    ctl.watch()                              # this stop is lost (a race at the pass start)
+    ctl.flags["task"] = False
+    ctl.watch()                              # free again; the pass goes on
+    assert ctl._watch_cut is False
+    ctl.flags["groot"] = True                # ab_trial starts a GR00T run mid-request
+    cut_before = r.stopped_at
+    ctl.watch()
+    assert r.stops == 2 and r.stopped_at > cut_before
+    assert sum("GR00T" in x for x in ctl.lines) == 1
+
+
+def test_watch_does_not_count_the_pass_own_request():
+    r = FakeRunner()
+    r.busy = True
+    ctl = control(r, llm_busy=True)
+    ctl.watch()
+    assert r.stops == 0
 
 
 def test_watch_costs_one_check_when_no_pass_runs():
     r = FakeRunner()
-    n = node(r)
-    n._night_busy = MagicMock(side_effect=AssertionError("asked"))
-    AgentNode._night_watch(n)
+    ctl = control(r)
+    ctl._flags = MagicMock(side_effect=AssertionError("asked"))
+    ctl.watch()
     assert r.stops == 0
+
+
+def test_the_node_watch_stops_the_pass_for_its_own_flags():
+    r = FakeRunner()
+    r.busy = True
+    n = node(r)
+    n.body.flags["task"] = True
+    n.night_ctl.watch()
+    assert r.stops == 1
 
 
 def test_a_plan_start_stops_the_pass():
@@ -526,7 +580,7 @@ def test_a_reflex_gesture_is_under_way_for_a_while():
     n = node(r)
     AgentNode._reflex_gesture(n, "wave")
     assert n.body.gestured == "wave" and r.stops == 1
-    assert "gesture" in AgentNode._night_busy(n)
+    assert "gesture" in busy(n)
 
 
 # --- the services ------------------------------------------------------------
@@ -535,47 +589,70 @@ def test_run_refuses_when_busy_or_running_and_starts_when_free():
     r = FakeRunner()
     n = node(r)
     n._listen_until = time.monotonic() + 5
-    res = AgentNode._on_night_run(n, None, SimpleNamespace())
+    res = n.night_ctl.on_run(None, SimpleNamespace())
     assert res.success is False and "conversation is open" in res.message
     n._listen_until = 0.0
+    n._llm_ready = False
+    res = n.night_ctl.on_run(None, SimpleNamespace())
+    assert res.success is False and "model is not ready" in res.message
+    n._llm_ready = True
     r.busy = True
-    res = AgentNode._on_night_run(n, None, SimpleNamespace())
+    res = n.night_ctl.on_run(None, SimpleNamespace())
     assert res.success is False and "already running" in res.message
     r.busy = False
-    res = AgentNode._on_night_run(n, None, SimpleNamespace())
+    res = n.night_ctl.on_run(None, SimpleNamespace())
     assert res.success is True and res.message == "started"
-    n._night_thread.join(2)
     assert r.passes == [True]
+
+
+def test_run_answers_at_once_and_the_pass_runs_on_its_thread(tmp_path):
+    gate, started = threading.Event(), threading.Event()
+
+    def waits(ctx):
+        started.set()
+        gate.wait(5)
+        return night.Result()
+    r = night.Runner(tmp_path / "night", [night.Job("waits", waits)], vault=tmp_path)
+    ctl = control(r)
+    r._may_run, r._log = ctl.free, ctl.log
+    res = ctl.on_run(None, SimpleNamespace())
+    assert res.success is True and started.wait(5) and r.running()
+    res = ctl.on_run(None, SimpleNamespace())
+    assert res.success is False and "already running" in res.message
+    gate.set()
+    r.join(5)
+    assert not r.running()
+    assert any("pass by hand ended, 1 run row(s)" in x for x in ctl.lines)
 
 
 def test_run_never_raises_into_the_executor():
     r = FakeRunner()
     r.running = MagicMock(side_effect=RuntimeError("boom"))
-    n = node(r)
-    res = AgentNode._on_night_run(n, None, SimpleNamespace())
+    ctl = control(r)
+    res = ctl.on_run(None, SimpleNamespace())
     assert res.success is False and "boom" in res.message
 
 
 def test_status_is_the_runner_status_as_json():
     r = FakeRunner()
     n = node(r)
-    res = AgentNode._on_night_status(n, None, SimpleNamespace())
+    res = n.night_ctl.on_status(None, SimpleNamespace())
     data = json.loads(res.message)
     assert res.success and data["night"] == "2026-12-18" and data["busy"] is None
     assert data["idle_s"] >= 5000 and data["mode"] == "plan"
 
 
-def test_service_replies_without_night_jobs():
-    assert night_wiring.run_reply(None, "", lambda: None)[0] is False
-    assert night_wiring.status_reply(None)[0] is False
+def test_status_keeps_its_keys(tmp_path):
+    r = night.Runner(tmp_path / "night", [], vault=tmp_path)
+    data = json.loads(control(r).on_status(None, SimpleNamespace()).message)
+    assert set(data) == {"night", "running", "finished", "paused_at", "done", "notes", "jobs",
+                         "disabled", "idle_s", "busy", "mode"}
 
 
 def test_shutdown_stops_and_joins():
     r = FakeRunner()
     r.join = MagicMock()
     n = node(r)
-    n._night_thread = threading.Thread(target=lambda: None)
-    n._night_thread.start()
     import rclpy.node
     orig = rclpy.node.Node.destroy_node
     rclpy.node.Node.destroy_node = lambda self: None
@@ -583,7 +660,20 @@ def test_shutdown_stops_and_joins():
         AgentNode.destroy_node(n)
     finally:
         rclpy.node.Node.destroy_node = orig
-    assert r.stops == 1 and r.join.called
+    assert r.stops == 1 and r.join.call_args.args == (2.0,)
+
+
+def test_a_runner_that_cannot_be_built_leaves_the_node_without_night_jobs(tmp_path):
+    n = node()
+    n.vault_root = str(tmp_path / "vault")
+    n._night_cfg = dict(night_wiring.NIGHT_PARAMS, night_state_dir=str(tmp_path / "state"),
+                        night_window_start_hour=22, night_window_end_hour=4)
+    n.convlog = SimpleNamespace(root=None)
+    n.create_service = MagicMock()
+    AgentNode._setup_night(n, None)
+    assert n.night_ctl.runner is None and not n.create_service.called
+    line = n.log.lines[-1]
+    assert line.startswith("night jobs not started") and "22:00-4:00 would never open" in line
 
 
 # --- the earlier-days section ------------------------------------------------
@@ -756,9 +846,9 @@ def test_a_whole_pass_through_the_node_touches_no_speech_and_no_motion(v, tmp_pa
     for name, pub in pubs.items():
         setattr(n, name, pub)
     AgentNode._setup_night(n, "http://127.0.0.1:9/query")
-    assert n.night is not None
+    assert n.night_ctl.runner is not None
     assert [c.args[1] for c in n.create_service.call_args_list] == ["night/run", "night/status"]
-    rows = n.night.run_pass(force=True)
+    rows = n.night_ctl.runner.run_pass(force=True)
     assert [r["job"] for r in rows] == ["housekeeping", "measure", "consolidate", "apply",
                                         "digest"]
     assert n.llm.calls                       # the model jobs did ask

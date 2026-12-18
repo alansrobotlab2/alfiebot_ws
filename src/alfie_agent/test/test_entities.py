@@ -1,5 +1,7 @@
 """Unit tests for the entity table and name resolution on a tmp vault."""
 import os
+import threading
+import time
 
 import pytest
 
@@ -186,3 +188,58 @@ def test_remove_alias_refuses_a_corrupt_table(v):
     with pytest.raises(entities.Corrupt):
         entities.remove_alias("Allen", "Alan")
     assert path.read_text() == "entities: [\n"
+
+
+# -- the cache of names known by voice, face or as a pet (RosterCache) --------
+
+def test_roster_merges_the_stores_and_keeps_old_names_when_one_fails():
+    state = {"voice": {"Alan": 3, "Danny": 1}, "face": {"alan": 2, "Lisa": 1},
+             "pet": ["Biscuit"]}
+    cache = entities.RosterCache({k: (lambda k=k: state[k]) for k in state})
+    assert cache.names() == []
+    assert cache.refresh() is True
+    assert cache.names() == ["Alan", "Danny", "Lisa", "Biscuit"]   # Alan once, voice first
+    state["voice"] = {"error": "voice recognition isn't running."}
+    state["face"] = {"Lisa": 1}
+    assert cache.refresh() is False
+    assert cache.names() == ["Alan", "Danny", "Lisa", "Biscuit"]
+
+
+def test_roster_names_never_wait_for_a_refresh():
+    gate = threading.Event()
+
+    def slow():
+        gate.wait(5)
+        return {"Alan": 1}
+    cache = entities.RosterCache({"voice": slow})
+    t = threading.Thread(target=cache.refresh)
+    t.start()
+    t0 = time.monotonic()
+    assert cache.names() == []
+    assert time.monotonic() - t0 < 0.1
+    gate.set()
+    t.join(2)
+    assert cache.names() == ["Alan"]
+
+
+def test_roster_refresh_is_due_when_never_done_or_old_and_not_retried_at_once():
+    now = [1000.0]
+    cache = entities.RosterCache({"voice": lambda: {"error": "down"}}, clock=lambda: now[0])
+    assert cache.stale(3600)
+    cache.refresh()
+    assert not cache.stale(3600)            # tried a moment ago
+    now[0] += 61
+    assert cache.stale(3600)
+    cache.sources = {"voice": lambda: {"Alan": 1}}
+    cache.refresh()
+    now[0] += 61
+    assert not cache.stale(3600)
+    now[0] += 3600
+    assert cache.stale(3600)
+
+
+def test_entities_get_the_cached_roster(v):
+    cache = entities.RosterCache({"voice": lambda: {"Danny": 1}})
+    cache.refresh()
+    entities.configure(roster=cache.names)
+    assert entities.resolve("danny") == ("Danny", "roster")
