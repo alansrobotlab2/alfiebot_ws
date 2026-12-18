@@ -78,9 +78,10 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
   under: `memory/entities.yaml` (declared names, their aliases, and
   candidates heard once).
 - **`claims.py`** — the rules about a pair of facts, text in and an answer
-  out: whether one restates the other, which of two stands for both, and
-  which retirement may run with nobody involved. The fact store (refusing a
-  repeat), the consolidation job and `apply` all ask it.
+  out: whether one restates the other, which of two stands for both, which
+  retirement may run with nobody involved, and whether one sentence may
+  replace two (`merge_why`). The fact store (refusing a repeat), the
+  consolidation job, the second look and `apply` all ask it.
 - **`night.py`** / **`night_jobs/`** / **`night_wiring.py`** — the night jobs:
   the runner, the jobs in pass order (`night_jobs/jobs.py`) and
   `NightControl`, which builds the runner for the node, keeps the idle clock
@@ -247,8 +248,12 @@ prompt.
 | `night_idle_s` | `1200.0` | idle time before a pass starts in the window |
 | `night_catchup_idle_s` | `1800.0` | after the window, a missed night runs after this much idle time |
 | `night_resume_idle_s` | `300.0` | a pass that gave way goes on after this much idle time, any hour |
-| `night_consolidate_mode` | `plan` | `plan`: proposals only, applied when approved; `armed`: the automatic ones are applied too, capped |
+| `night_consolidate_mode` | `plan` | `plan`: proposals only, applied when approved; `armed`: what the second look agreed to is applied too, capped |
 | `night_max_requests` | `20` | model requests the consolidation job may send in a pass |
+| `night_verify_max_requests` | `300` | model requests the second look may send in a pass (one or two per proposed retirement) |
+| `night_auto_per_entity` / `night_auto_per_night` | `20` / `60` | armed mode: facts retired with nobody involved, per entity in a pass and per local date; a merge counts as two |
+| `night_auto_max_share` | `0.5` | armed mode: at most this share of an entity's active facts retired in a pass |
+| `night_regret_days` / `night_regret_min` / `night_regret_share` | `14` / `3` / `0.1` | armed mode pauses itself while this many facts retired as covered by another were filed again in that many days: the larger of the count and the share of what was retired unattended |
 | `night_snapshots_keep` | `14` | nights whose snapshots of the memory files are kept |
 | `night_runs_keep_days` | `90` | days of `runs.jsonl` rows kept |
 | `memory_max_bytes` | `1500` | byte cap on `alfie/MEMORY.md` (injected every episode); adds past it are refused |
@@ -516,6 +521,20 @@ Alfie has no "new chat" button, so context is managed automatically as
     Which of two facts is stale is the night job's question ([Night
     jobs](#night-jobs)); lloyd's typed graph edges are not built.
 
+  The summarizer is asked for facts that will still be true and worth
+  knowing a month from now, taken only from what people said: not what was
+  asked or done in the conversation, who was present or where, a reading or
+  a plan for the day, and nothing Alfie recited from his own memory
+  (`harness._SUMMARIZER_SYS`). Most conversations file none. Against the
+  prompt it replaced, on the real model (2026-12-18, `eval/summarizer_eval.py`,
+  the 81 logged conversations that hold labelled facts or a recall answer):
+  52 facts where the old one filed 141, 2 of the 47 labelled passing moments
+  where it filed 15, 4 facts from his own recollection where it took 16. Of
+  the labelled durable facts it drops three the old one kept ("just made some
+  code changes", a servo count he reported himself, a name said once). The
+  old prompt and two stricter ones that dropped more are in
+  `eval/summarizer_prompts/`.
+
   What is kept is checked on the way in (`memory.record_episode`):
   - A summary the model wrote badly (unclosed JSON, text around it, a fence)
     is salvaged field by field (`harness.parse_summary`); raw JSON is never
@@ -611,7 +630,7 @@ replaces a `fact_get` / `vault_search` round trip (~0.5–1 s each).
 Facts pile up: on 2026-12-17 there were 414 of them in 20 folders and none
 had ever been retired, so "Alfie's cameras are broken" from October was
 still offered after the fix, and one person's favourite dinosaur was on file
-three ways. Once a night, while nobody is about, a pass of five jobs keeps
+three ways. Once a night, while nobody is about, a pass of six jobs keeps
 the memory in order and leaves a few sentences per day for the next
 conversations. It runs inside `agent_node`, on its own thread
 (`night.Runner`), because the model's one slot and its queue live in this
@@ -622,9 +641,10 @@ process: a second process sending requests took the engine down on
 | Job | Model | Cap | What it does |
 |---|---|---|---|
 | `housekeeping` | no | 120 s | copies `memory/facts`, `memory/entities.yaml` and `alfie/MEMORY.md` to `snapshots/<night>/` before anything else of the pass runs, and a further `snapshots/<night>.<HHMM>/` when a later pass the same night finds memory changed since the last one (keeps the snapshots of the newest `night_snapshots_keep`, 14, nights); checks the search daemon answers; drops `runs.jsonl` rows older than `night_runs_keep_days` (90), and lines it cannot read |
-| `measure` | no | 120 s | one row a night in `measure.jsonl`: current and retired facts, entities, candidates, near-duplicate pairs, `MEMORY.md` size, the day's conversations and turns, how often each prefetch leg found something, proposals waiting |
+| `measure` | no | 120 s | one row a night in `measure.jsonl`: current and retired facts, entities, candidates, near-duplicate pairs, `MEMORY.md` size, the day's conversations and turns, how often each prefetch leg found something, proposals waiting, and how many retired facts were filed again in the last 14 days (`returned_covered`: retired as covered by another fact; `returned_passing`: retired as a passing moment) |
 | `consolidate` | yes | 900 s | for each entity touched since the last good pass, then the backlog oldest first: which of its facts are restated by, or superseded by, another, or not worth keeping; one question per candidate name (a mishearing of a known name? If so it proposes the alias and, beside it, moving the facts already filed under the heard name) and one over `MEMORY.md`. An error in either of those two questions is a note in the job's summary; the fact proposals stand. Writes proposals only; at most `night_max_requests` (20) requests a pass |
-| `apply` | no | 120 s | the one job that changes facts, from proposals: what a person approved, and in `armed` mode the automatic ones; undo requests. A fact that changed since it was proposed is refused, not retired |
+| `verify` | yes | 900 s | the second look: each proposed retirement on its own, one to three narrow questions with one-line answers (below). Agreement marks the item automatic; it may also change the reason, write one sentence for the two facts (a `merge` item) or keep both. Writes proposal files only; at most `night_verify_max_requests` (300) requests a pass, the rest the next night |
+| `apply` | no | 120 s | the one job that changes facts, from proposals: what a person approved, and in `armed` mode what the second look agreed to (retirements first, then merges); undo requests. A fact that changed since it was proposed is refused, not retired |
 | `digest` | yes | 600 s | one note per finished local day (`memory/digests/<day>.md`, at most 600 characters, injection-screened), the last 7 days, newest first, 3 a pass; a day of greetings gets none |
 
 A cap bites at the job's next model request; what it wrote before stands, and
@@ -678,29 +698,93 @@ count back. Every later morning's line and `night/status` then say "<job>
 is turned off", and `memory_review status` says how to turn it back on:
 `memory_review enable <job>`, carried out at the start of the next pass.
 
-**Plan and armed.** `night_consolidate_mode: plan` (the default): the
-consolidation proposes, and `apply` carries out only what a person approved
-with `memory_review`. `armed`: `apply` also carries out the automatic
-proposals, at most 5 per entity and 25 per local date (counted from
-`applied.jsonl`, so repeated `night/run` calls share them). Only a restated
-fact is ever automatic: one a newer fact repeats word for word in substance
-(the model-less pass; newer, or filed at the same moment and later in the
-file), or one the model calls restated when the two facts share at least two
-content words, the retired one holds at most two the survivor lacks, the two
-agree on every number, negation and hedge ("is allergic" and "is not
-allergic" go to a person, as do "six rooms" and a list of them, "is in the
-media room" and "is likely in the media room"), and neither is about someone
-of the other's subject ("Danny's friend Max is in second grade." and "Danny
-is in second grade."). `apply` asks the same function (`claims.unattended_why`)
-again from the two texts before it retires anything. Without the first, one wrong line retired "Alan is allergic
-to penicillin." as restated by "Alan plays jazz piano."; without the second,
-the first run on the real model (2026-12-17) would have dropped "plays cards with her" from what is known about Lisa. A superseded fact always
-waits for a person: that something stopped being true is a judgement, and
-the same run retired "Alfie's left hand is stuck in an open position." for a
-list of gestures. So do dropping a fact as not worth keeping,
-aliases, moving facts to another name and `MEMORY.md` edits.
-Nothing is deleted: retiring a fact stamps `expired_at`,
-`expired_reason` and `superseded_by`, and an undo clears them.
+**Plan and armed.** `night_consolidate_mode: plan` (the code's default): the
+consolidation proposes, the second look gives its verdict, and `apply`
+carries out only what a person approved with `memory_review`. `armed`:
+`apply` also carries out, with nobody involved,
+
+- a fact a newer fact repeats word for word in substance (the model-less
+  pass; newer, or filed at the same moment and later in the file);
+- a retirement the model proposed and its second look agreed to, when
+  `claims.agreed_why` has no objection;
+- a merge the second look wrote, when `claims.merge_why` passes it.
+
+Aliases, moving facts to another name and `MEMORY.md` edits always wait for
+a person; so does an item the second look could not answer clearly twice.
+An item with no second look yet waits for the next pass, not for a person.
+`apply` asks the one rule (`apply.unattended_ok`) from the item's own texts
+before it changes anything, whatever the item's `auto` says.
+
+**The second look.** The judge (`consolidate`) sees all of an entity's facts
+at once and is right about which fact to retire far more often than about
+why: on the labelled set 92 % of the facts it picks should go, but its
+reason matches the label 60 % of the time, and its six wrong calls all named
+a surviving fact that does not say what the retired one says. So `verify`
+asks about each proposal alone and decides for itself how the two facts
+relate, whatever reason the judge gave:
+
+- A superseded item is asked whether B, the newer fact, shows that A has
+  stopped being true: `REPLACED` or `BOTH`. `REPLACED` retires A as
+  superseded.
+- A restated item, and a superseded one that got `BOTH`, is asked whether B
+  says everything A says: `SAME`, `DIFFERENT`, or `MERGE: <sentence>`.
+  `SAME` retires A as restated, unless the two differ in a number, a
+  negation, a hedge or their subject, which is never trusted to the model
+  (`claims.agreed_why`): "is allergic" and "is not allergic", "six rooms"
+  and a list of them, "is in the media room" and "is likely in the media
+  room", "Danny's friend Max is in second grade." and "Danny is in second
+  grade." (a person's own favorite is not a change of subject). Nor is it
+  taken when A holds every word of B and more ("plays the cello in a city
+  orchestra" beside "plays the cello"): both stay, as `apply` would refuse
+  it too.
+- When the model says `SAME` but A holds more than two content words B
+  lacks, retiring A would lose them ("with a view of the harbour"
+  beside "and a garden at the back"), so it is asked to
+  write one sentence that says everything both say. That sentence must add
+  nothing and lose nothing: every content word of both facts, no word of
+  its own, no word said more often than a source says it, at most 300
+  characters (`claims.merge_why`; word forms are not folded, so "liked" for
+  "likes" is refused). `apply` files it as a new fact (`provenance:
+  ALFIE_NIGHT`, `merged_from`) and retires the two as `merged`; undoing it
+  restores both. A sentence the guard refuses keeps both facts.
+- An item proposed as not worth keeping, and any item the questions above
+  turned down, gets the solo question: is this fact, on its own, a passing
+  moment (`PASSING` or `LASTING`)? `PASSING` retires it as `not_durable`
+  whatever the judge had called it; `LASTING` keeps both facts.
+
+Each question has a one-line answer. A longer form was tried (list what each
+fact says that the other does not, then judge): the model always found
+something and never answered `SAME`, and it would have retired the corrected
+spelling of a name for a misheard one as the fuller fact.
+
+What the second look turns down is closed in armed mode (`decided_by:
+verify`, counted apart from a person's rejections) and left for the person
+in plan mode; it holds only that exact proposal, so the judge may still find
+the fact another survivor. An answer that fits no form is asked once more on
+a later pass and then left for a person. The verdict, the model's answer
+and, where it changed them, the judge's own reason and survivor are kept on
+the item (`verify`), and `memory_review show` prints them.
+
+**Limits and the brake.** In an armed pass at most `night_auto_per_entity`
+(20) facts of one entity are retired with nobody involved, at most
+`night_auto_max_share` (half) of its active facts, and at most
+`night_auto_per_night` (60) per local date (counted from `applied.jsonl`,
+so repeated `night/run` calls share them); a merge counts as two. What the
+caps hold stays automatic and runs on a later night. Nobody reads each
+change, so the night checks its own work: `add_facts` stamps a retired fact
+(`returned_at`, `returned_as`) when the same claim is filed again. While
+`night_regret_min` (3) or more facts retired as covered by another
+(restated, superseded, merged) came back within `night_regret_days` (14),
+or `night_regret_share` (a tenth) of what was retired unattended in those
+days if that is more, `apply` carries out nothing unattended and says so in
+its report and in the morning's line.
+Approved items still run, and the pause lifts by itself as the days move
+on. A fact retired as a passing moment and filed again does not count: the
+same kind of moment happened again.
+
+Nothing is deleted: retiring a fact stamps `expired_at`, `expired_reason`
+(the reason and the proposal's id) and `superseded_by`, and an undo clears
+them.
 
 `apply` is the one place a proposal changes memory, so it fails closed:
 - it changes nothing unless this night's snapshot holds the fact files, and
@@ -728,8 +812,9 @@ place, and the vault it works on), `runs.jsonl` (a row per job run),
 
 **What a conversation sees.** The `# Earlier days` section: the last
 `digest_days` (2) digests, oldest first, and a counts-only line about last
-night's work ("proposed 3 memory changes; 149 items wait for review; wrote 1
-day digest"; a second pass the same date adds to it), at most
+night's work ("proposed 3 memory changes; second look: agreed on 61, kept 71
+as they are, merged 5; retired 60 facts, merged 3; wrote 1 day digest"; a
+second pass the same date adds to it), at most
 `digest_max_chars` (900) in all (see
 [Context management & memory](#context-management--memory)). Reading it costs
 about 1 ms at a wake on the Orin. The pinned base prompt does not change.
@@ -747,6 +832,7 @@ memory_review show <id>
 memory_review approve <id>...            # or --file <night> / --entity <name>
 memory_review reject <id>...
 memory_review undo <id>...               # or --file <night>: reversed by the next pass
+memory_review log [--days N] [--returned]  # what was retired, merged or kept with nobody involved, by night
 memory_review migrate [--dry-run]        # the one-time cleanup of placeholder, User and case folders
 memory_review status                     # how the last pass went, which jobs are off
 memory_review enable <job>               # turn a job the runner turned off back on
@@ -764,8 +850,10 @@ hour, the idle time and the one-pass-a-night rule; it refuses, saying why,
 while Alfie is busy or a pass runs, and the pass still gives way to a
 conversation. Approved items and undos are carried out by its `apply`.
 
-**Undoing.** One item or one night: `memory_review undo`, then the next pass
-(or `night/run`). An undo that stops part-way (a fact retired again by hand
+**Undoing.** `memory_review log` lists, night by night, what was retired,
+merged or kept as it was with nobody involved, each with the id to undo, and
+with `--returned` the retired facts that were filed again. One item or one
+night: `memory_review undo`, then the next pass (or `night/run`). An undo that stops part-way (a fact retired again by hand
 since) leaves the item `applied` with a note saying what stopped it, so it
 can be asked again once that is put right. Everything: `snapshots/<night>/` (and any
 `<night>.<HHMM>/` after it) holds the fact tree, `entities.yaml` and
@@ -789,10 +877,10 @@ temperature 0; `~/alfie_data/llm_eval/2026-12-17-night/`):
 - `eval/consolidate_eval.py` on the hand-labelled set (171 real facts, kept
   outside the repository): 12 requests in 41 s, no reply line unparsed, 122
   proposed, 68 of the 74 scored right (92 %); "not worth keeping" 31 of 31.
-  Recall 60 %. Of the 23 items armed mode would apply, 12 of the 13 scored are
-  right and the miss retires the other copy of a true duplicate. (The rule
-  has since been narrowed on numbers, negations, hedges and subject: replayed
-  on the same replies, 20 automatic items, 11 of the 12 scored right.)
+  Recall 60 %. Of the 23 items armed mode would then have applied (by word
+  counts on the judge's answer; the second look has replaced that rule), 12
+  of the 13 scored are right and the miss retires the other copy of a true
+  duplicate.
 - A whole pass on a copy of the vault (414 facts): 64 s, 19 requests, 146
   proposals, three day digests. In armed mode on another copy: 18 facts
   retired, all repeats, 7 held by the caps.
@@ -808,14 +896,34 @@ temperature 0; `~/alfie_data/llm_eval/2026-12-17-night/`):
   `~/alfie_data/llm_eval/2026-12-18-night/`): the same 122 proposals and 68
   of 74 on the labelled set, 11 of the 12 scored automatic items right. A
   whole pass on a copy of the vault (423 facts): 57 s, 17 requests, 153
-  proposals. In armed mode on another copy: 15 facts retired, all repeats
-  (one loses "cannot feel anything" beside "cannot use his limbs"), 6 held
-  by the caps, 132 left for a person.
+  proposals. In armed mode on another copy, still by word counts: 15 facts
+  retired, all repeats (one loses "cannot feel anything" beside "cannot use
+  his limbs"), 6 held by the caps, 132 left for a person.
 
-The two prompts were kept as first written, but for one sentence in the
-digest's; what the first run changed is the unattended rule above, the
-temperature (the night asks at 0, not the conversation's 0.7) and the order
-the digest takes the days in.
+- The second look (2026-12-18, `~/alfie_data/llm_eval/2026-12-18-auto/`,
+  `consolidate_eval.py --verify --probes`), three versions on the same
+  labelled set. Shipped (the short questions, then the further questions
+  above): 177 requests in 113 s for 112 proposals; 62 of all 118 proposals
+  (52 %) end with nobody involved, 59 retirements and 3 merges; 37 of the 39
+  scored are right, and each of the two misses keeps the other copy of a
+  true duplicate. 32 % of the facts labelled for retirement end up retired
+  that way. The 18 made-up probes all pass ("Sam's brother is a pilot." is
+  not "Sam is a pilot."; an allergy is not a passing moment). The short
+  questions alone: 33 of 35 right, 48 % of proposals, no merge ever written,
+  and "does B replace A?" answered `BOTH` 17 times in 18. The three-line
+  form: 23 of 25, 36 %.
+- A whole armed pass on a copy of the vault with the caps lifted (425
+  facts): 209 second-look requests in 136 s; 74 facts retired (43 passing
+  moments, 24 repeats, 1 replaced, 6 into 3 merged facts) and 2 merges
+  refused because an earlier merge had taken one of their facts. Read one by
+  one, none loses anything that matters ("rendering him blind" beside
+  "cameras are broken" is the most).
+
+The judge's and the digest's prompts were kept as first written, but for one
+sentence in the digest's; what the first run changed is the temperature (the
+night asks at 0, not the conversation's 0.7) and the order the digest takes
+the days in. The second look's three short questions are as first written
+too; its longer form was measured and dropped.
 
 ## Body tools
 
@@ -1780,7 +1888,8 @@ colcon test --packages-select alfie_agent          # unit tests in test/
 cd src/alfie_agent && python3 -m pytest -q test    # the same, ROS and the workspace sourced (~5 min)
 # against the MLC server, with the agent stopped (sequential requests; --pin as the agent does)
 PYTHONPATH=src/alfie_agent python3 src/alfie_agent/eval/memory_eval.py       # memory A/B
-PYTHONPATH=src/alfie_agent python3 src/alfie_agent/eval/consolidate_eval.py  # night consolidation vs the gold set (--fake: no requests)
+PYTHONPATH=src/alfie_agent python3 src/alfie_agent/eval/consolidate_eval.py  # night consolidation vs the gold set (--fake: no requests; --verify: the second look too; --probes: made-up pairs; --replay DIR: score a saved run)
+PYTHONPATH=src/alfie_agent python3 src/alfie_agent/eval/summarizer_eval.py --prompt current first  # what the summarizer files, replayed on the logged conversations
 PYTHONPATH=src/alfie_agent:src/alfie_gr00t python3 src/alfie_agent/eval/tool_choice_eval.py --pin --vision  # tool selection (--only "umbrella,joke": those requests)
 PYTHONPATH=src/alfie_agent:src/alfie_gr00t python3 src/alfie_agent/eval/pass_eval.py --pin --vision         # side talk: <pass> or answer (--no-pass: without the rule)
 PYTHONPATH=src/alfie_agent:src/alfie_gr00t python3 src/alfie_agent/eval/picture_eval.py --pin frame.jpg     # pictures: with the question, look, errand
