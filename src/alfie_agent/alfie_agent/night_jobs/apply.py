@@ -15,20 +15,32 @@ it was proposed with, and in favour of a fact that is active and unchanged;
 a ``superseded`` fact only in favour of a newer one, a ``restated`` one by the
 rule that made it (``basis``): from the model-less pass only in favour of a
 newer fact holding all its words, otherwise in favour of one that says more,
-or as much and is not older. Nothing is deleted: a fact is
-expired (``facts.expire_fact``), a move copies before it retires.
+or as much and is not older. Nothing is deleted: a fact is expired
+(``facts.expire_fact``), a move copies before it retires.
 
-Unattended changes are capped: lloyd's unattended apply once merged 151
-distinct entities in one night. In ``armed`` mode at most ``CAP_PER_ENTITY``
-automatic retirements per entity and ``CAP_PER_PASS`` per pass, and only
-``expire`` items for ``restated`` or ``superseded``; the rest wait. What a
-person approved is their decision and is not capped.
+Nothing changes without this night's snapshot (``housekeeping``): the runner
+goes on past a failed housekeeping job, so the check is made here.
 
-Every change appends one line to ``<state_dir>/applied.jsonl`` holding what is
-needed to reverse it; an undo reverses an item's lines in the opposite order
-and appends its own. A fact retired here carries the item id in its
-``expired_reason``, so a change made just before a crash is recognised and
-recorded on the next pass instead of being refused.
+Unattended changes are limited: lloyd's unattended apply once merged 151
+distinct entities in one night. In ``armed`` mode only ``expire`` items for
+``restated`` or ``superseded`` run without a person, only when the two facts
+share ``consolidate.AUTO_MIN_SHARED`` content words (one wrong model line
+must not retire an unrelated fact), and at most ``CAP_PER_ENTITY`` per entity
+and ``CAP_PER_DAY`` per local date, counted from the journal so repeated hand
+runs on one day share the caps. What a person approved is not capped.
+
+Each item is done inside ``proposals.transaction``: its status is read, the
+memory changed and the new status written under the proposals lock, so a
+``memory_review reject`` cannot land in between and be overridden.
+
+``<state_dir>/applied.jsonl`` is the journal, written first: a ``begin`` row
+with the plan and what would undo it, then the change, then an ``apply`` row
+(``ref`` names the pair). A pass that finds a ``begin`` without its ``apply``
+(the process died in between) checks the memory: the change either happened
+(recorded now) or did not (an ``abandon`` row, and the item is done again).
+An undo reverses an item's ``apply`` rows in the opposite order and appends
+an ``undo`` row each; the undo steps tolerate a change already reversed, so
+an undo cut short is simply done again.
 """
 import json
 import os
@@ -37,12 +49,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from alfie_agent import entities, night
-from alfie_agent.night_jobs import proposals
-from alfie_agent.tools import facts, memory_tools
+from alfie_agent.night_jobs import consolidate, proposals
+from alfie_agent.tools import facts, memory_tools, vault
 
 APPLIED_FILE = "applied.jsonl"
+SNAPSHOTS = "snapshots"
 CAP_PER_ENTITY = 5
-CAP_PER_PASS = 25
+CAP_PER_DAY = 25
 # Reasons an armed pass may apply without a person.
 AUTO_REASONS = ("restated", "superseded")
 REASONS = ("restated", "superseded", "not_durable", "placeholder")
@@ -78,7 +91,7 @@ def read_journal(state_dir):
 
 
 def _append_journal(state_dir, row):
-    """One row, flushed to disk before the item's status changes."""
+    """One row, on disk before the step it records is taken."""
     path = journal_path(state_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     lead = ""
@@ -100,6 +113,14 @@ def _live_rows(journal, item_id):
     return [r for r in rows if r.get("op") == "apply" and r.get("ref") not in undone]
 
 
+def _open_begin(journal, item_id):
+    """The item's last ``begin`` row with no ``apply`` or ``abandon`` row, or None."""
+    rows = [r for r in journal if r.get("item") == item_id]
+    closed = {r.get("ref") for r in rows if r.get("op") in ("apply", "abandon")}
+    begun = [r for r in rows if r.get("op") == "begin" and r.get("ref") not in closed]
+    return begun[-1] if begun else None
+
+
 # --- helpers -------------------------------------------------------------------
 
 def _norm(text):
@@ -107,11 +128,37 @@ def _norm(text):
 
 
 def _fact(entity, category, fact_id):
-    """The fact (retired or not), or None."""
+    """The fact (retired or not) from the file ``expire_fact`` would edit, or None.
+
+    ``facts.rows`` reads every file of the folder and takes the category from
+    each file's frontmatter, while ``expire_fact`` edits
+    ``<folder>-<category>.md``; after a hand rename they differ. Refused when
+    that file is not the one holding the category, or two files hold it.
+    """
+    folder = facts._folder(entity)
+    root = facts._facts_root()
+    if folder is None or root is None:
+        return None
     category = facts.normalize_category(category)
-    for f in facts.rows(entity, category, include_retired=True):
-        if str(f.get("id")) == str(fact_id):
-            return f
+    target = vault._VAULT / facts._rel(folder, category)
+    holders = []
+    for path in sorted((root / folder).glob("*.md")):
+        try:
+            data = facts.parse_fact_file(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError) as e:
+            raise Refused(f"{path.name} cannot be read: {e}") from e
+        if facts.normalize_category(data.get("category")) == category:
+            holders.append((path, data))
+    if len(holders) > 1:
+        raise Refused(f"{len(holders)} files in {folder} hold {category} facts")
+    if not holders:
+        return None
+    path, data = holders[0]
+    if path != target:
+        raise Refused(f"{category} facts are in {path.name}, not {target.name}")
+    for f in data.get("facts") or []:
+        if isinstance(f, dict) and str(f.get("id")) == str(fact_id):
+            return {**f, "category": category}
     return None
 
 
@@ -142,15 +189,54 @@ def _stands_for(gone, keep, gone_at, keep_at, basis):
     return not b < a and keep_at >= gone_at
 
 
+def unattended_ok(item):
+    """'' when an item may be applied with nobody involved, else why not.
+
+    Whatever its ``auto`` says: only expire items for restated or superseded,
+    and only when the two facts are plainly about the same thing (the
+    model-less pass's own rule, or ``consolidate.AUTO_MIN_SHARED`` shared
+    content words for anything else).
+    """
+    if item.get("kind") != "expire" or item.get("reason") not in AUTO_REASONS:
+        return "not a kind that runs unattended"
+    if item.get("auto") is not True:
+        return "not marked automatic"
+    gone, keep = item.get("fact"), item.get("by_fact")
+    if not gone or not keep:
+        return "the survivor's text is not in the item"
+    if item.get("basis") == "same_claim":
+        return "" if facts.same_claim(gone, keep) else "no longer the same claim"
+    shared = consolidate.shared_words(item.get("entity") or "", gone, keep)
+    if len(shared) < consolidate.AUTO_MIN_SHARED:
+        return (f"shares {len(shared)} content words with its survivor; "
+                "a person decides")
+    return ""
+
+
 def _stamp_reason(item):
     return f"{item.get('reason')} ({item.get('id')})"
 
 
-# --- expire ----------------------------------------------------------------------
+def snapshot_for(state_dir, night_):
+    """This night's snapshot folder holding fact files (``<night>`` or a later
+    ``<night>.<HHMM>``), or None."""
+    root = Path(state_dir) / SNAPSHOTS
+    if not root.is_dir():
+        return None
+    for d in sorted(root.iterdir(), reverse=True):
+        if not d.is_dir() or not (d.name == night_ or d.name.startswith(night_ + ".")):
+            continue
+        if any((d / "facts").rglob("*.md")):
+            return d
+    return None
 
-def _apply_expire(item):
-    """Retire one fact; ``(undo, found)`` where ``found`` means it was already
-    retired by this very item (a crash before the journal line)."""
+
+# --- expire ----------------------------------------------------------------------
+# Each kind: prepare (all checks, no change; the plan holds what would undo
+# it), perform (the change), probe (after a crash: did it happen? the undo,
+# or None when it did not; Refused when it cannot be told).
+
+def _prepare_expire(item, now):
     entity, category, fact_id = item.get("entity"), item.get("category"), item.get("fact_id")
     reason = item.get("reason")
     if not entity or not category or not fact_id:
@@ -161,11 +247,7 @@ def _apply_expire(item):
     fact = _fact(entity, category, fact_id)
     if fact is None:
         raise Refused("the fact is not on file")
-    stamp = _stamp_reason(item)
-    undo = {"entity": entity, "category": category, "fact_id": str(fact_id), "reason": stamp}
     if facts.retired(fact):
-        if fact.get("expired_reason") == stamp:
-            return undo, True
         raise Refused("the fact is already retired")
     if _norm(fact.get("fact")) != _norm(item.get("fact")) or not _norm(item.get("fact")):
         raise Refused("the fact's text changed since it was proposed")
@@ -192,9 +274,27 @@ def _apply_expire(item):
         by = f"{facts.normalize_category(by_cat)}/{by_id}"
     else:
         by = None
-    if not facts.expire_fact(entity, category, fact_id, reason=stamp, by=by):
+    undo = {"entity": entity, "category": category, "fact_id": str(fact_id),
+            "reason": _stamp_reason(item)}
+    return {**undo, "by": by, "undo": undo}
+
+
+def _perform_expire(plan):
+    if not facts.expire_fact(plan["entity"], plan["category"], plan["fact_id"],
+                             reason=plan["reason"], by=plan["by"]):
         raise Refused("the fact file could not be changed")
-    return undo, False
+    return plan["undo"]
+
+
+def _probe_expire(plan):
+    fact = _fact(plan["entity"], plan["category"], plan["fact_id"])
+    if fact is None:
+        raise Refused("the fact is not on file")
+    if facts.retired(fact):
+        if fact.get("expired_reason") == plan["reason"]:
+            return plan["undo"]
+        raise Refused("the fact was retired by something else")
+    return None
 
 
 def _undo_expire(undo):
@@ -211,7 +311,7 @@ def _undo_expire(undo):
 
 # --- move_facts --------------------------------------------------------------------
 
-def _apply_move(item, now):
+def _prepare_move(item, now):
     src, dst, ids = item.get("src"), item.get("dst"), item.get("fact_ids")
     if not src or not dst:
         raise Refused("not a complete move item")
@@ -224,20 +324,51 @@ def _apply_move(item, now):
         missing = [k for k in ids if str(k) not in active]
         if missing:
             raise Refused(f"no longer active in {src}: {', '.join(map(str, missing[:5]))}")
-    stamp = now.astimezone(timezone.utc).isoformat()
-    res = facts.move_facts(src, dst, ids, now=stamp)
-    if res.get("error"):
-        raise Refused(f"move refused: {res['error']}")
-    reason_prefix = "moved to "
-    originals = [f"{f['category']}/{f.get('id')}" for f in facts.rows(src, include_retired=True)
+    return {"src": src, "dst": dst, "ids": ids,
+            "stamp": now.astimezone(timezone.utc).isoformat()}
+
+
+def _moved(plan):
+    """``(originals, copies)`` this move's stamp marks in the two folders."""
+    stamp = plan["stamp"]
+    originals = [f"{f['category']}/{f.get('id')}"
+                 for f in facts.rows(plan["src"], include_retired=True)
                  if f.get("expired_at") == stamp
-                 and str(f.get("expired_reason", "")).startswith(reason_prefix)]
-    copies = [f"{f['category']}/{f.get('id')}" for f in facts.rows(dst, include_retired=False)
+                 and str(f.get("expired_reason", "")).startswith("moved to ")]
+    copies = [f"{f['category']}/{f.get('id')}"
+              for f in facts.rows(plan["dst"], include_retired=False)
               if f.get("moved_at") == stamp]
+    return originals, copies
+
+
+def _retire_strays(plan, why):
+    """Retire copies a move wrote before it stopped (its originals stay active)."""
+    for key in _moved(plan)[1]:
+        cat, _, fid = key.partition("/")
+        facts.expire_fact(plan["dst"], cat, fid, reason=why)
+
+
+def _move_undo(plan, originals, copies):
+    return {"src": plan["src"], "dst": plan["dst"], "originals": originals, "copies": copies}
+
+
+def _perform_move(plan):
+    res = facts.move_facts(plan["src"], plan["dst"], plan["ids"], now=plan["stamp"])
+    if res.get("error"):
+        _retire_strays(plan, "a move that did not finish")
+        raise Refused(f"move refused: {res['error']}")
+    originals, copies = _moved(plan)
     if not originals:
         raise Refused("nothing was moved")
-    return {"src": src, "dst": dst, "originals": originals, "copies": copies,
-            "moved": res.get("moved", 0), "held": res.get("held", 0)}
+    return _move_undo(plan, originals, copies)
+
+
+def _probe_move(plan):
+    originals, copies = _moved(plan)
+    if originals:                   # originals are retired only after every copy is written
+        return _move_undo(plan, originals, copies)
+    _retire_strays(plan, "a move that did not finish")
+    return None
 
 
 def _undo_move(undo, item_id):
@@ -264,51 +395,85 @@ def _undo_move(undo, item_id):
 
 # --- alias -------------------------------------------------------------------------
 
-def _apply_alias(item):
+def _table():
+    try:
+        return entities.load()
+    except entities.Corrupt as e:
+        raise Refused(f"the entity table cannot be read: {e}") from e
+
+
+def _prepare_alias(item, now):
     alias, canonical = item.get("alias"), item.get("canonical")
     if not alias or not canonical:
         raise Refused("not a complete alias item")
+    alias, canonical = facts.normalize_entity(alias), facts.normalize_entity(canonical)
+    before = _table()
+    key = next((c for c in before["entities"] if c.casefold() == canonical.casefold()), None)
+    held = (before["entities"].get(key) or {}).get("aliases") or []
+    added = ([alias] if alias.casefold() != canonical.casefold()
+             and alias.casefold() not in {a.casefold() for a in held} else [])
+    gone = {k: v for k, v in before["candidates"].items()
+            if k.casefold() in (alias.casefold(), canonical.casefold())}
+    undo = {"alias": alias, "canonical": key or canonical, "added": added,
+            "declared": key is None, "candidates": gone}
+    return {"alias": alias, "canonical": canonical, "undo": undo}
+
+
+def _perform_alias(plan):
     try:
-        before = entities.load()
-        if not entities.add_alias(alias, canonical):
+        if not entities.add_alias(plan["alias"], plan["canonical"]):
             raise Refused("the entity table holds a conflicting name")
-        after = entities.load()
     except entities.Corrupt as e:
         raise Refused(f"the entity table cannot be read: {e}") from e
-    key = next((c for c in after["entities"] if c.casefold() == canonical.casefold()), None)
-    if key is None:
+    if _probe_alias(plan) is None:
         raise Refused("the alias did not land")
-    old = (before["entities"].get(key) or {}).get("aliases") or []
-    new = after["entities"][key].get("aliases") or []
-    added = [a for a in new if a.casefold() not in {o.casefold() for o in old}]
-    return {"alias": alias, "canonical": key, "added": added,
-            "declared": key not in before["entities"],
-            "candidates": {k: v for k, v in before["candidates"].items()
-                           if k not in after["candidates"]}}
+    return plan["undo"]
+
+
+def _probe_alias(plan):
+    table = _table()
+    for canon, info in table["entities"].items():
+        if canon.casefold() == plan["canonical"].casefold():
+            names = {a.casefold() for a in info.get("aliases") or []} | {canon.casefold()}
+            return plan["undo"] if plan["alias"].casefold() in names else None
+    return None
+
+
+def _remove_alias(alias, canonical):
+    """Take ``alias`` off ``canonical`` under the entity table's lock (False,
+    harmlessly, when it is already gone)."""
+    return entities.remove_alias(alias, canonical)
 
 
 def _undo_alias(undo):
     try:
-        table = entities.load()
-        info = table["entities"].get(undo["canonical"])
-        if info is not None:
-            drop = {a.casefold() for a in undo.get("added", [])}
-            info["aliases"] = [a for a in info["aliases"] if a.casefold() not in drop]
-            if undo.get("declared") and not info["aliases"]:
+        with entities._LOCK:
+            for alias in undo.get("added", []):
+                _remove_alias(alias, undo["canonical"])
+            table = entities.load()
+            info = table["entities"].get(undo["canonical"])
+            changed = False
+            if undo.get("declared") and info is not None and not info["aliases"]:
                 del table["entities"][undo["canonical"]]
-        for name, rec in (undo.get("candidates") or {}).items():
-            table["candidates"].setdefault(name, rec)
-        entities.save(table)
+                changed = True
+            for name, rec in (undo.get("candidates") or {}).items():
+                if name not in table["candidates"]:
+                    table["candidates"][name] = rec
+                    changed = True
+            if changed:
+                entities.save(table)
     except (entities.Corrupt, OSError, ValueError) as e:
         raise Refused(f"the entity table could not be changed back: {e}") from e
 
 
 # --- MEMORY.md -----------------------------------------------------------------------
+# Every read-change-write holds memory_tools.LOCK, the lock the conversation's
+# memory_add / memory_replace / memory_remove hold.
 
-def _memory_entries(vault_root):
+def _memory_entries():
     """The entries, refusing a file the memory tools would rewrite lossily
     (they keep only ``- `` lines under their own heading)."""
-    path = Path(vault_root) / memory_tools.MEMORY_PATH
+    path = vault._VAULT / memory_tools.MEMORY_PATH
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
@@ -325,19 +490,12 @@ def _write_memory(entries):
         raise Refused(f"MEMORY.md not written: {(res or {}).get('error')}")
 
 
-def _apply_memory(item, vault_root, now):
+def _prepare_memory(item, now):
     action, entry = item.get("action"), item.get("entry")
     if action not in ("remove", "replace") or not entry:
         raise Refused("not a complete memory_md item")
-    entries = _memory_entries(vault_root)
-    hits = [i for i, e in enumerate(entries) if e == entry]
-    if len(hits) != 1:
-        raise Refused(f"the entry matches {len(hits)} lines, not one")
-    i = hits[0]
     line = None
-    if action == "remove":
-        entries.pop(i)
-    else:
+    if action == "replace":
         line = memory_tools._clean_entry(item.get("replacement"))
         if not line:
             raise Refused("replace without a replacement")
@@ -345,28 +503,74 @@ def _apply_memory(item, vault_root, now):
             raise Refused("the replacement reads like an instruction")
         if not memory_tools._DATED_RE.search(line):
             line = f"{line} ({now.date().isoformat()})"
-        if line in entries:
-            raise Refused("the replacement is already an entry")
-        entries[i] = line
-    _write_memory(entries)
-    return {"index": i, "entry": entry, "now": line}
-
-
-def _undo_memory(undo, vault_root):
-    entries = _memory_entries(vault_root)
-    old, now = undo["entry"], undo.get("now")
-    if now is None:
-        if old in entries:
-            return
-        entries.insert(min(int(undo.get("index") or 0), len(entries)), old)
-    else:
-        hits = [i for i, e in enumerate(entries) if e == now]
-        if not hits and old in entries:
-            return
+    with memory_tools.LOCK:
+        entries = _memory_entries()
+        hits = [i for i, e in enumerate(entries) if e == entry]
         if len(hits) != 1:
-            raise Refused("the replaced entry is no longer one line")
-        entries[hits[0]] = old
-    _write_memory(entries)
+            raise Refused(f"the entry matches {len(hits)} lines, not one")
+        if line is not None and line in entries:
+            raise Refused("the replacement is already an entry")
+    return {"action": action, "entry": entry, "line": line,
+            "undo": {"index": hits[0], "entry": entry, "now": line}}
+
+
+def _perform_memory(plan):
+    with memory_tools.LOCK:
+        entries = _memory_entries()
+        hits = [i for i, e in enumerate(entries) if e == plan["entry"]]
+        if len(hits) != 1:
+            raise Refused(f"the entry matches {len(hits)} lines, not one")
+        i = hits[0]
+        if plan["line"] is None:
+            entries.pop(i)
+        else:
+            entries[i] = plan["line"]
+        _write_memory(entries)
+    return {"index": i, "entry": plan["entry"], "now": plan["line"]}
+
+
+def _probe_memory(plan):
+    with memory_tools.LOCK:
+        entries = _memory_entries()
+    has_old = entries.count(plan["entry"])
+    if plan["line"] is None:
+        if has_old == 0:
+            return plan["undo"]
+        if has_old == 1:
+            return None
+    else:
+        has_new = entries.count(plan["line"])
+        if has_new == 1 and has_old == 0:
+            return plan["undo"]
+        if has_new == 0 and has_old == 1:
+            return None
+    raise Refused("MEMORY.md changed since; cannot tell whether the change was made")
+
+
+def _undo_memory(undo):
+    with memory_tools.LOCK:
+        entries = _memory_entries()
+        old, now = undo["entry"], undo.get("now")
+        if now is None:
+            if old in entries:
+                return
+            entries.insert(min(int(undo.get("index") or 0), len(entries)), old)
+        else:
+            hits = [i for i, e in enumerate(entries) if e == now]
+            if not hits and old in entries:
+                return
+            if len(hits) != 1:
+                raise Refused("the replaced entry is no longer one line")
+            entries[hits[0]] = old
+        _write_memory(entries)
+
+
+KINDS = {
+    "expire": (_prepare_expire, _perform_expire, _probe_expire),
+    "move_facts": (_prepare_move, _perform_move, _probe_move),
+    "alias": (_prepare_alias, _perform_alias, _probe_alias),
+    "memory_md": (_prepare_memory, _perform_memory, _probe_memory),
+}
 
 
 # --- the job -------------------------------------------------------------------------
@@ -379,114 +583,129 @@ class _Pass:
         self.counts = Counter()
         self.files = set()
         self.wrote_journal = False
-        self.auto_entity = Counter()
-        self.auto_total = 0
         self.notes = []
 
     def now(self):
         return self.ctx.now()
 
-    def _row(self, op, item, undo, undo_of=None):
-        """Append one journal row. An ``apply`` row gets ``ref`` (the item id
-        and a count, as an item can be applied again after an undo); an
-        ``undo`` row names the ``ref`` it reversed in ``undo_of``."""
+    def _row(self, op, item, **fields):
         row = {"t": self.now().isoformat(timespec="seconds"), "op": op, "item": item["id"],
                "kind": item.get("kind"), "entity": item.get("entity") or item.get("src"),
-               "category": item.get("category"), "fact_id": item.get("fact_id"),
-               "undo": undo}
-        if op == "apply":
-            n = sum(1 for r in self.journal if r.get("item") == item["id"]
-                    and r.get("op") == "apply")
-            row["ref"] = f"{item['id']}#{n}"
-        else:
-            row["undo_of"] = undo_of
+               "category": item.get("category"), "fact_id": item.get("fact_id"), **fields}
         _append_journal(self.sd, row)
         self.journal.append(row)
         self.wrote_journal = True
         return row
 
-    def _set(self, name, item_id, **fields):
-        proposals.update(self.sd, item_id, **fields)
-        self.files.add(name)
+    def _new_ref(self, item_id):
+        n = sum(1 for r in self.journal if r.get("item") == item_id and r.get("op") == "begin")
+        return f"{item_id}#{n}"
 
-    def _current(self, name, item, status):
-        """The item as the file holds it now, or None when the review command
-        changed it since this pass listed it."""
-        hit = proposals.find(self.sd, item["id"])
-        if hit is None or hit[1].get("status") != status:
-            return None
-        return hit[1]
+    def unattended_today(self):
+        """``(total, {entity: n})`` applied unattended on today's local date."""
+        today = self.now().date().isoformat()
+        per = Counter()
+        for r in self.journal:
+            if (r.get("op") == "apply" and r.get("unattended")
+                    and str(r.get("t", ""))[:10] == today):
+                per[str(r.get("entity") or "").casefold()] += 1
+        return sum(per.values()), per
 
-    def apply(self, name, item, status):
-        item = self._current(name, item, status)
-        if item is None:
-            return False
-        kind = item.get("kind")
-        stamp = self.now().isoformat(timespec="seconds")
-        if _live_rows(self.journal, item["id"]):
-            # Changed and journaled before a crash; only the status was lost.
-            self._set(name, item["id"], status="applied", applied_at=stamp,
-                      note="found applied")
+    def apply(self, name, item_id, expect, unattended=False):
+        """Carry out one item inside a proposals transaction; True when applied."""
+        with proposals.transaction(self.sd, name) as doc:
+            item = next((i for i in (doc or {}).get("items", []) if i.get("id") == item_id),
+                        None)
+            if item is None or item.get("status") != expect:
+                return False            # the review command moved it on since
+            self.files.add(name)
+            stamp = self.now().isoformat(timespec="seconds")
+            kind = item.get("kind")
+            if unattended:
+                why = unattended_ok(item)
+                if why:
+                    item.update(auto=False, note=why)
+                    self.counts["held"] += 1
+                    return False
+            if _live_rows(self.journal, item_id):
+                # Changed and journaled before a crash; only the status was lost.
+                item.update(status="applied", applied_at=stamp, note="found applied")
+                self.counts[f"applied_{kind}"] += 1
+                return True
+            if kind not in KINDS:
+                item.update(status="refused", note=f"unknown kind {kind!r}")
+                self.counts["refused"] += 1
+                return False
+            prepare, perform, probe = KINDS[kind]
+            ref = None
+            try:
+                begun = _open_begin(self.journal, item_id)
+                if begun is not None:
+                    undo = probe(begun.get("plan") or {})
+                    if undo is not None:
+                        self._row("apply", item, ref=begun["ref"], undo=undo,
+                                  unattended=unattended)
+                        item.update(status="applied", applied_at=stamp, note="found applied")
+                        self.counts[f"applied_{kind}"] += 1
+                        return True
+                    self._row("abandon", item, ref=begun["ref"])
+                plan = prepare(item, self.now())
+                ref = self._new_ref(item_id)
+                self._row("begin", item, ref=ref, plan=plan)
+                undo = perform(plan)
+            except Refused as e:
+                if ref is not None:
+                    self._row("abandon", item, ref=ref)
+                item.update(status="refused", note=str(e))
+                self.counts["refused"] += 1
+                self.ctx.log(f"refused {item_id}: {e}")
+                return False
+            self._done(item, ref, undo, unattended)
+            item.update(status="applied", applied_at=stamp)
             self.counts[f"applied_{kind}"] += 1
             return True
-        try:
-            found = False
-            if kind == "expire":
-                undo, found = _apply_expire(item)
-            elif kind == "move_facts":
-                undo = _apply_move(item, self.now())
-            elif kind == "alias":
-                undo = _apply_alias(item)
-            elif kind == "memory_md":
-                undo = _apply_memory(item, self.ctx.vault, self.now())
-            else:
-                raise Refused(f"unknown kind {kind!r}")
-        except Refused as e:
-            self._set(name, item["id"], status="refused", note=str(e))
-            self.counts["refused"] += 1
-            self.ctx.log(f"refused {item['id']}: {e}")
-            return False
-        self._row("apply", item, undo)
-        self._set(name, item["id"], status="applied", applied_at=stamp,
-                  note="found applied" if found else item.get("note", ""))
-        self.counts[f"applied_{kind}"] += 1
-        return True
 
-    def undo(self, name, item):
-        item = self._current(name, item, "undo_requested")
-        if item is None:
-            return
-        rows = _live_rows(self.journal, item["id"])
-        if not rows:
-            self._set(name, item["id"], status="refused",
-                      note="nothing recorded to undo")
-            self.counts["refused"] += 1
-            return
-        try:
-            for row in reversed(rows):
-                kind, undo = row.get("kind"), row.get("undo") or {}
-                if kind == "expire":
-                    _undo_expire(undo)
-                elif kind == "move_facts":
-                    _undo_move(undo, item["id"])
-                elif kind == "alias":
-                    _undo_alias(undo)
-                elif kind == "memory_md":
-                    _undo_memory(undo, self.ctx.vault)
-                else:
-                    raise Refused(f"cannot undo kind {kind!r}")
-                self._row("undo", item, undo, undo_of=row.get("ref"))
-        except (Refused, KeyError, TypeError, ValueError) as e:
-            self._set(name, item["id"], status="refused", note=f"undo stopped: {e}")
-            self.counts["refused"] += 1
-            self.ctx.log(f"undo of {item['id']} stopped: {e}")
-            return
-        self._set(name, item["id"], status="undone",
-                  note=f"undone {self.now().isoformat(timespec='seconds')}")
-        self.counts["undone"] += 1
+    def _done(self, item, ref, undo, unattended):
+        """The ``apply`` row: the change is made and this undoes it."""
+        self._row("apply", item, ref=ref, undo=undo, unattended=unattended)
+
+    def undo(self, name, item_id):
+        with proposals.transaction(self.sd, name) as doc:
+            item = next((i for i in (doc or {}).get("items", []) if i.get("id") == item_id),
+                        None)
+            if item is None or item.get("status") != "undo_requested":
+                return
+            self.files.add(name)
+            rows = _live_rows(self.journal, item_id)
+            if not rows:
+                item.update(status="refused", note="nothing recorded to undo")
+                self.counts["refused"] += 1
+                return
+            try:
+                for row in reversed(rows):
+                    kind, undo = row.get("kind"), row.get("undo") or {}
+                    if kind == "expire":
+                        _undo_expire(undo)
+                    elif kind == "move_facts":
+                        _undo_move(undo, item_id)
+                    elif kind == "alias":
+                        _undo_alias(undo)
+                    elif kind == "memory_md":
+                        _undo_memory(undo)
+                    else:
+                        raise Refused(f"cannot undo kind {kind!r}")
+                    self._row("undo", item, undo=undo, undo_of=row.get("ref"))
+            except (Refused, KeyError, TypeError, ValueError) as e:
+                item.update(status="refused", note=f"undo stopped: {e}")
+                self.counts["refused"] += 1
+                self.ctx.log(f"undo of {item_id} stopped: {e}")
+                return
+            item.update(status="undone",
+                        note=f"undone {self.now().isoformat(timespec='seconds')}")
+            self.counts["undone"] += 1
 
 
-def _auto_ok(item):
+def _auto_candidate(item):
     return (item.get("auto") is True and item.get("kind") == "expire"
             and item.get("reason") in AUTO_REASONS)
 
@@ -498,8 +717,13 @@ def _plural(n, word, many=None):
 def run(ctx):
     """Carry out the proposals that may run (``night.Result``)."""
     armed = str(ctx.config.get("night_consolidate_mode", "plan")).strip().lower() == "armed"
-    run_ = _Pass(ctx)
     sd = ctx.state_dir
+    if snapshot_for(sd, ctx.night) is None:
+        msg = (f"no snapshot of the memory for {ctx.night} in {Path(sd) / SNAPSHOTS}; "
+               "nothing applied, every item left as it was")
+        ctx.log(f"WARNING {msg}")
+        return night.Result(status=night.SKIPPED, summary=msg)
+    run_ = _Pass(ctx)
     bad = proposals.corrupt(sd)
     if bad:
         run_.notes.append(f"unreadable proposal files left alone: {', '.join(bad)}")
@@ -512,29 +736,29 @@ def run(ctx):
         idx = [i for i, r in enumerate(run_.journal) if r.get("item") == pair[1].get("id")]
         return max(idx) if idx else -1
     for name, item in sorted(wanted, key=last_change, reverse=True):
-        run_.undo(name, item)
+        run_.undo(name, item["id"])
 
     # 2. What a person approved: not capped.
     for name, item in proposals.all_items(sd, status="approved"):
-        run_.apply(name, item, "approved")
+        run_.apply(name, item["id"], "approved")
 
-    # 3. Armed: automatic retirements, capped.
+    # 3. Armed: automatic retirements, capped per local date.
     capped = 0
     if armed:
+        total, per = run_.unattended_today()
         for name, item in proposals.all_items(sd, status="pending"):
-            if not _auto_ok(item):
+            if not _auto_candidate(item):
                 continue
             ent = str(item.get("entity", "")).casefold()
-            if (run_.auto_total >= CAP_PER_PASS
-                    or run_.auto_entity[ent] >= CAP_PER_ENTITY):
+            if total >= CAP_PER_DAY or per[ent] >= CAP_PER_ENTITY:
                 capped += 1
                 continue
-            if run_.apply(name, item, "pending"):
-                run_.auto_total += 1
-                run_.auto_entity[ent] += 1
+            if run_.apply(name, item["id"], "pending", unattended=True):
+                total += 1
+                per[ent] += 1
 
     waiting = [it for _, it in proposals.all_items(sd, status="pending")
-               if not (armed and _auto_ok(it))]
+               if not (armed and _auto_candidate(it))]
     c = run_.counts
     parts = []
     if c["applied_expire"]:
@@ -555,7 +779,9 @@ def run(ctx):
     report = ", ".join(parts)
     summary = report or "nothing to apply"
     if capped:
-        summary += f"; {capped} automatic held by the caps"
+        summary += f"; {capped} automatic held by today's caps"
+    if c["held"]:
+        summary += f"; {c['held']} automatic turned over to a person"
     if not armed:
         summary += "; plan mode, automatic items not applied"
     if run_.notes:

@@ -202,6 +202,10 @@ class _Fact:
         self.key = f"{self.category}/{self.id}"
         self.text = " ".join(str(row.get("fact") or "").split())
         self.when = _when(row.get("created_at"))
+        # When it arrived in this entity: a copy made by move_facts keeps its
+        # created_at and gets moved_at, and is new here all the same.
+        stamps = [t for t in (self.when, _when(row.get("moved_at"))) if t is not None]
+        self.arrived = max(stamps) if stamps else None
         # Age order: undated facts first (never "newer" than anything), then
         # by time, ties in file order.
         self.age = (self.when is not None,
@@ -241,6 +245,28 @@ def stands_for(gone, keep):
     if gone.claim < keep.claim:
         return True
     return not keep.claim < gone.claim and keep.age > gone.age
+
+
+# A model's restated or superseded answer is applied unattended only when the
+# two facts share at least this many content words (``shared_words``). One
+# wrong line from the model otherwise retired "Alan is allergic to
+# penicillin." as restated by "Alan plays jazz piano." with nobody involved.
+# Measured on the gold set (2026-12-17): 42 of its 46 restated pairs share 2
+# or more, as do 6 of 67 superseded pairs (a superseding fact is mostly about
+# something else: "uses camera-based recognition" for "cameras are broken"),
+# against 14 % of the other pairs that share a request and 4 % of all other
+# same-entity pairs. Below it the item is still proposed, for a person.
+AUTO_MIN_SHARED = 2
+
+
+def shared_words(entity, a, b):
+    """The content words texts ``a`` and ``b`` share: ``same_claim``'s words
+    less the entity's own name and pronouns, plurals folded."""
+    drop = {_stem(w) for w in facts._words(entity)}
+
+    def words(text):
+        return {_stem(w) for w in claim_words(text) if w not in _GLUE} - drop
+    return words(a) & words(b)
 
 
 def _subsumed(gone, keep):
@@ -329,7 +355,7 @@ class _Entity:
         self.unsent = n - len(partnered)
 
         def new(f):
-            return since is None or (f.when is not None and f.when > since)
+            return since is None or (f.arrived is not None and f.arrived > since)
 
         pieces = [p for p in _clusters(partnered, score, self._line_chars, self._room())
                   if any(new(f) for f in p)]
@@ -511,7 +537,15 @@ class _Entity:
         return items
 
     def _item(self, f, reason, by, basis, note=""):
-        item = {"kind": "expire", "auto": reason != "not_durable", "entity": self.entity,
+        auto = reason != "not_durable"
+        if auto and basis != "same_claim":
+            shared = shared_words(self.entity, f.text, by.text)
+            if len(shared) < AUTO_MIN_SHARED:
+                auto = False
+                note = note or (f"shares {len(shared)} content word"
+                                f"{'' if len(shared) == 1 else 's'} with {by.key}; "
+                                "a person decides")
+        item = {"kind": "expire", "auto": auto, "entity": self.entity,
                 "category": f.category, "fact_id": f.id, "fact": f.text, "reason": reason,
                 "by": by.key if by else None, "by_fact": by.text if by else None,
                 "basis": basis}
@@ -755,11 +789,30 @@ def _open_items(ctx):
     return held
 
 
+def _undone_since(ctx, since):
+    """Entities that had a change undone after ``since`` (all when falsy):
+    a restored fact keeps its old created_at, so it would never count as new."""
+    from alfie_agent.night_jobs import apply      # apply imports this module
+    after = _when(since) if since else None
+    out = set()
+    for row in apply.read_journal(ctx.state_dir):
+        if row.get("op") != "undo" or not row.get("entity"):
+            continue
+        t = _when(row.get("t"))
+        if after is None or (t is not None and t > after):
+            out.add(str(row["entity"]))
+    return out
+
+
 def _queue(ctx, state):
-    """Entities to judge: touched since the last complete pass first, then
-    those never judged through; each part oldest-judged first."""
+    """Entities to judge: touched since the last complete pass first (a new
+    or moved-in fact, or an undo), then those never judged through; each part
+    oldest-judged first."""
     done = state.setdefault("consolidated", {})
     touched = facts.touched_since(state.get("last_complete"))
+    known = {e.casefold(): e for e in facts.entities()}
+    touched += [known[e.casefold()] for e in _undone_since(ctx, state.get("last_complete"))
+                if e.casefold() in known and known[e.casefold()] not in touched]
     rest = [e for e in facts.entities() if e not in touched
             and (e not in done or e in state.get("progress", {}))]
 
@@ -818,7 +871,10 @@ def _do_facts(ctx, run, held):
                 not in judged and (entity.casefold(), key) not in held["facts"]]
         ent = _Entity(entity, rows)
         stats = _stats(len(ent.facts))
-        for unit in ent.units(done.get(entity)):
+        since = done.get(entity)
+        if since and any(e.casefold() == entity.casefold() for e in _undone_since(ctx, since)):
+            since = None        # an undo restored facts: judge the entity whole again
+        for unit in ent.units(since):
             if unit.send and not run.room():
                 return False
             before = stats["requests"]

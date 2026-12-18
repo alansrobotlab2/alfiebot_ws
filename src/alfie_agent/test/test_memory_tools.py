@@ -68,3 +68,21 @@ def test_byte_ceiling_refuses_and_keeps_file(mem):
     r = memory_tools.call_tool("memory_add", {"entry": "x" * 200})
     assert "memory is full" in r["error"]
     assert memory_tools.read_entries() == [memory_tools.read_entries()[0]]
+
+
+def test_a_write_waits_for_the_shared_lock(mem):
+    # The night apply job holds memory_tools.LOCK across its own
+    # read-change-write; a spoken memory_add must wait, not interleave.
+    import threading
+    done = threading.Event()
+
+    def add():
+        memory_tools.call_tool("memory_add", {"entry": "Danny likes Pluto."})
+        done.set()
+    with memory_tools.LOCK:
+        t = threading.Thread(target=add)
+        t.start()
+        assert not done.wait(0.2)
+    t.join(2)
+    assert done.is_set()
+    assert any("Danny likes Pluto." in e for e in memory_tools.read_entries())

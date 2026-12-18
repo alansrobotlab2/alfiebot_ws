@@ -1,5 +1,6 @@
 """Tests for the consolidation night job (no model: ``ask`` is a fake; a tmp
 vault and state dir only)."""
+import json
 import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -598,3 +599,51 @@ def test_an_unreadable_entity_table_is_left_alone(v):
     res = consolidate.run(make_ctx(v, model))
     assert "entity table unreadable" in res.summary
     assert (v / entities.ENTITIES_PATH).read_text() == "entities: [unclosed\n"
+
+
+# --- review fixes ---------------------------------------------------------------------------
+
+def test_an_unrelated_pair_from_the_model_goes_to_a_person():
+    rows = [row("fact-001", "Alan is allergic to penicillin.", "12-01", "general"),
+            row("fact-002", "Alan plays penicillin jazz piano.", "12-02", "general"),
+            row("fact-003", "Alan keeps the jazz records upstairs.", "12-03", "general"),
+            row("fact-004", "Alan plays jazz piano.", "12-05", "general")]
+    model = FakeModel(answering(("allergic", "restated", "Alan plays jazz piano.")))
+    items, _ = consolidate.judge_entity("Alan", rows, model)
+    assert [(i["fact_id"], i["auto"]) for i in items] == [("fact-001", False)]
+    assert "shares 0 content words" in items[0]["note"]
+
+
+def test_a_pair_about_the_same_thing_stays_automatic():
+    assert consolidate.shared_words("Danny", "Danny's favorite dinosaur is a Rontosaurus.",
+                                    "Danny's favorite dinosaur is the Brontosaurus.") == {
+        "favorite", "dinosaur"}
+    items, _ = consolidate.judge_entity(
+        "Danny", DINO, FakeModel(answering(("the Rontosaurus.", "superseded", "Brontosaurus."))))
+    assert all(i["auto"] for i in items)
+
+
+def test_a_moved_in_fact_counts_as_new():
+    rows = [row("rel-001", "Danny is a friend of Alan.", "11-01", "relationship"),
+            dict(row("rel-002", "Danny and Alan are friends from school.", "11-02",
+                     "relationship"), moved_at="2026-12-15T00:00:00+00:00")]
+    model = FakeModel()
+    consolidate.judge_entity("Danny", rows, model, since="2026-12-01T00:00:00+00:00")
+    assert len(model.sent) == 1
+
+
+def test_an_undo_makes_the_entity_judged_whole_again(v):
+    put("Danny", "relationship", FRIENDS)
+    state = {}
+    model = FakeModel()
+    consolidate.run(make_ctx(v, model, state))
+    assert len(model.sent) == 1
+    consolidate.run(make_ctx(v, model, state, night_="2026-12-19"))
+    assert len(model.sent) == 1                  # nothing new: not sent again
+    journal = v / "state" / "applied.jsonl"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_text(json.dumps({"t": "2026-12-19T09:00:00-08:00", "op": "undo",
+                                   "item": "2026-12-18-001", "kind": "expire",
+                                   "entity": "Danny"}) + "\n")
+    consolidate.run(make_ctx(v, model, state, night_="2026-12-20"))
+    assert len(model.sent) == 2

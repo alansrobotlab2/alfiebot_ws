@@ -24,6 +24,7 @@ All file I/O goes through the audited ``vault`` module (``vault.write``: the
 model's own ``vault_write`` tool may not touch this file).
 """
 import re
+import threading
 from datetime import date
 
 from . import vault
@@ -34,6 +35,11 @@ KEEPING_TOOLS = frozenset({"memory_add", "memory_replace", "memory_remove"})
 _HEADER = "# Alfie's memory\n\n"
 
 _max_bytes = 1500
+# Held around every read-change-write of MEMORY.md: the conversation's
+# memory_* tools and the night apply job (night_jobs/apply.py) both rewrite
+# the whole file, and without one lock either could put back an entry the
+# other had just removed.
+LOCK = threading.RLock()
 # The " (YYYY-MM-DD)" stamp each entry carries.
 _DATED_RE = re.compile(r" \(\d{4}-\d{2}-\d{2}\)$")
 
@@ -118,11 +124,12 @@ def _memory_add(params):
     bad = check_injection(entry)
     if bad:
         return _err(bad)
-    entries = read_entries()
-    if any(entry.lower() == _DATED_RE.sub("", e).lower() for e in entries):
-        return {"success": True, "note": "already remembered"}
-    entries.append(f"{entry} ({date.today().isoformat()})")
-    return _write(entries)
+    with LOCK:
+        entries = read_entries()
+        if any(entry.lower() == _DATED_RE.sub("", e).lower() for e in entries):
+            return {"success": True, "note": "already remembered"}
+        entries.append(f"{entry} ({date.today().isoformat()})")
+        return _write(entries)
 
 
 def _memory_replace(params):
@@ -133,24 +140,26 @@ def _memory_replace(params):
     bad = check_injection(new)
     if bad:
         return _err(bad)
-    entries = read_entries()
-    i, err = _find(entries, old)
-    if err:
-        return err
-    entries[i] = f"{new} ({date.today().isoformat()})"
-    return _write(entries)
+    with LOCK:
+        entries = read_entries()
+        i, err = _find(entries, old)
+        if err:
+            return err
+        entries[i] = f"{new} ({date.today().isoformat()})"
+        return _write(entries)
 
 
 def _memory_remove(params):
     match = (params.get("match") or "").strip()
     if not match:
         return _err("match is required")
-    entries = read_entries()
-    i, err = _find(entries, match)
-    if err:
-        return err
-    del entries[i]
-    return _write(entries)
+    with LOCK:
+        entries = read_entries()
+        i, err = _find(entries, match)
+        if err:
+            return err
+        del entries[i]
+        return _write(entries)
 
 
 # --- MCP-shaped module interface (matches the other tool modules) ---

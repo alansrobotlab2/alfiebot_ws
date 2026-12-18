@@ -1,6 +1,8 @@
 """Tests for the apply night job: the one writer that carries out proposals
 (a tmp vault and state dir only)."""
 import json
+import threading
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -31,7 +33,11 @@ def put(entity, category, rows):
                 facts.render_fact_file(entity, category, keep, "2026-12-17T00:00:00+00:00"))
 
 
-def ctx(root, mode="plan"):
+def ctx(root, mode="plan", snapshot=True):
+    if snapshot:
+        snap = root / "state" / "snapshots" / "2026-12-18" / "facts" / "Danny"
+        snap.mkdir(parents=True, exist_ok=True)
+        (snap / "Danny-general.md").write_text("---\ntype: facts\n---\n")
     return night.Ctx(vault=root, state_dir=root / "state", night="2026-12-18",
                      config={"night_consolidate_mode": mode}, state={}, clock=lambda: NOW)
 
@@ -54,6 +60,10 @@ def fact(entity, category, fid):
 
 def journal(root):
     return apply.read_journal(root / "state")
+
+
+def applied_rows(root):
+    return [r for r in journal(root) if r["op"] == "apply"]
 
 
 DINO = [("pref-001", "Danny's favorite dinosaur is the Rontosaurus.", "12-03"),
@@ -98,12 +108,13 @@ def test_armed_applies_automatic_retirements(v):
     assert f["superseded_by"] == "preference/pref-003"
     assert f["expired_reason"] == f"superseded ({ids[0]})"
     assert res.report == "retired 1 fact, 1 item waits for review"
-    rows = journal(v)
-    assert len(rows) == 1 and rows[0]["op"] == "apply" and rows[0]["item"] == ids[0]
+    assert [r["op"] for r in journal(v)] == ["begin", "apply"]
+    rows = applied_rows(v)
+    assert rows[0]["item"] == ids[0] and rows[0]["unattended"] is True
     assert rows[0]["undo"]["fact_id"] == "pref-001"
 
 
-def test_armed_caps_per_entity_and_per_pass(v):
+def test_armed_caps_per_entity_and_per_day(v):
     for n in range(8):
         put(f"Person{n}", "general",
             [(f"fact-{i:03d}", f"Person{n} owns thing number {i}.", f"12-{i:02d}")
@@ -114,12 +125,15 @@ def test_armed_caps_per_entity_and_per_pass(v):
                             entity=f"Person{n}", category="general") for i in range(1, 9)])
     res = apply.run(ctx(v, "armed"))
     done = proposals.all_items(v / "state", status="applied")
-    assert len(done) == apply.CAP_PER_PASS
+    assert len(done) == apply.CAP_PER_DAY
     per = {}
     for _, it in done:
         per[it["entity"]] = per.get(it["entity"], 0) + 1
     assert max(per.values()) == apply.CAP_PER_ENTITY
-    assert res.partial and "held by the caps" in res.summary
+    assert res.partial and "held by today's caps" in res.summary
+    # A second run on the same local date (a hand run of night/run) adds none.
+    apply.run(ctx(v, "armed"))
+    assert len(proposals.all_items(v / "state", status="applied")) == apply.CAP_PER_DAY
 
 
 def test_approved_items_are_not_capped(v):
@@ -231,17 +245,6 @@ def test_an_already_retired_fact_is_refused(v):
     assert "already retired" in item(v, item_id)["note"]
 
 
-def test_a_change_made_before_a_crash_is_recognised(v):
-    put("Danny", "preference", DINO)
-    item_id = propose(v, expire(), status="approved")[0]
-    facts.expire_fact("Danny", "preference", "pref-001", reason=f"superseded ({item_id})",
-                      by="preference/pref-003")
-    apply.run(ctx(v))
-    got = item(v, item_id)
-    assert got["status"] == "applied" and got["note"] == "found applied"
-    assert [r["item"] for r in journal(v)] == [item_id]
-
-
 def test_a_journaled_change_is_not_made_twice(v):
     put("Danny", "preference", DINO)
     item_id = propose(v, expire(), status="approved")[0]
@@ -249,7 +252,7 @@ def test_a_journaled_change_is_not_made_twice(v):
     proposals.update(v / "state", item_id, status="approved")     # status lost in a crash
     apply.run(ctx(v))
     assert item(v, item_id)["status"] == "applied"
-    assert len(journal(v)) == 1
+    assert len(applied_rows(v)) == 1
 
 
 def test_an_unreadable_proposal_file_is_left_alone(v):
@@ -274,8 +277,8 @@ def test_undo_restores_a_retired_fact(v):
     assert item(v, item_id)["status"] == "undone"
     f = fact("Danny", "preference", "pref-001")
     assert not facts.retired(f) and "superseded_by" not in f
-    assert [r["op"] for r in journal(v)] == ["apply", "undo"]
-    assert journal(v)[1]["undo_of"] == journal(v)[0]["ref"]
+    assert [r["op"] for r in journal(v)] == ["begin", "apply", "undo"]
+    assert journal(v)[2]["undo_of"] == journal(v)[1]["ref"] == journal(v)[0]["ref"]
     assert res.report.startswith("undid 1 change")
 
 
@@ -327,7 +330,7 @@ def test_move_facts_and_its_undo(v):
     assert any(f["fact"] == "The user likes Diet Coke."
                and f["moved_from"] == "User/general/fact-001" for f in alan)
     assert facts.retired(fact("User", "general", "fact-001"))
-    undo = journal(v)[0]["undo"]
+    undo = applied_rows(v)[0]["undo"]
     assert undo["originals"] == ["general/fact-001"] and len(undo["copies"]) == 1
     proposals.update(v / "state", item_id, status="undo_requested")
     apply.run(ctx(v))
@@ -460,6 +463,215 @@ def test_the_journal_survives_a_torn_last_line(v):
     item_id = propose(v, expire(), status="approved")[0]
     apply.run(ctx(v))
     rows = journal(v)
-    assert [r["item"] for r in rows] == [item_id]
+    assert [(r["op"], r["item"]) for r in rows] == [("begin", item_id), ("apply", item_id)]
     lines = (v / "state" / apply.APPLIED_FILE).read_text().splitlines()
     assert json.loads(lines[-1])["item"] == item_id
+
+
+# --- review fixes: unattended only for plainly related facts ---------------------------------
+
+ALLERGY = [("fact-001", "Alan is allergic to penicillin.", "12-01"),
+           ("fact-002", "Alan plays jazz piano.", "12-05")]
+
+
+def unrelated(auto=True, basis="model"):
+    return expire("fact-001", ALLERGY[0][1], "restated", "general/fact-002", ALLERGY[1][1],
+                  auto=auto, entity="Alan", category="general", basis=basis)
+
+
+def test_an_unrelated_pair_is_never_retired_unattended(v):
+    put("Alan", "general", ALLERGY)
+    item_id = propose(v, unrelated())[0]       # marked auto, as an older file might
+    res = apply.run(ctx(v, "armed"))
+    got = item(v, item_id)
+    assert got["status"] == "pending" and got["auto"] is False
+    assert "shares 0 content words" in got["note"]
+    assert not facts.retired(fact("Alan", "general", "fact-001"))
+    assert "turned over to a person" in res.summary
+
+
+def test_a_person_may_still_approve_an_unrelated_pair(v):
+    put("Alan", "general", ALLERGY)
+    item_id = propose(v, unrelated(auto=False), status="approved")[0]
+    apply.run(ctx(v, "armed"))
+    assert item(v, item_id)["status"] == "applied"
+
+
+# --- review fixes: a person's decision is never overwritten ----------------------------------
+
+def test_a_reject_cannot_land_in_the_middle_of_an_apply(v, monkeypatch):
+    put("Danny", "preference", DINO)
+    item_id = propose(v, expire(), status="approved")[0]
+    inside, result = threading.Event(), {}
+    prepare, perform, probe = apply.KINDS["expire"]
+
+    def slow(plan):
+        inside.set()
+        time.sleep(0.3)
+        return perform(plan)
+    monkeypatch.setitem(apply.KINDS, "expire", (prepare, slow, probe))
+
+    def reject():
+        inside.wait(2)
+        result["r"] = proposals.set_status(v / "state", [item_id], "rejected", "approved")
+    t = threading.Thread(target=reject)
+    t.start()
+    apply.run(ctx(v))
+    t.join(3)
+    # The reject waited for the lock, then found the item already applied.
+    assert item(v, item_id)["status"] == "applied"
+    assert result["r"] == ([], {item_id: "applied"})
+
+
+# --- review fixes: crash recovery for every kind ---------------------------------------------
+
+class PowerCut(Exception):
+    pass
+
+
+def crash_after_change(monkeypatch):
+    def cut(self, *a, **k):
+        raise PowerCut()
+    monkeypatch.setattr(apply._Pass, "_done", cut)
+
+
+def setup_kind(v, kind):
+    """One approved item of ``kind``; returns (item id, did-it-happen check)."""
+    if kind == "expire":
+        put("Danny", "preference", DINO)
+        return (propose(v, expire(), status="approved")[0],
+                lambda: facts.retired(fact("Danny", "preference", "pref-001")))
+    if kind == "move_facts":
+        put("User", "general", [("fact-001", "The user likes Diet Coke.", "11-01")])
+        put("Alan", "general", [("fact-001", "Alan builds robots.", "11-03")])
+        return (propose(v, {"kind": "move_facts", "auto": False, "src": "User", "dst": "Alan",
+                            "fact_ids": None}, status="approved")[0],
+                lambda: facts.retired(fact("User", "general", "fact-001")))
+    if kind == "alias":
+        put("Alan", "general", [("fact-001", "Alan builds robots.", "11-03")])
+        return (propose(v, {"kind": "alias", "auto": False, "alias": "Allen",
+                            "canonical": "Alan"}, status="approved")[0],
+                lambda: entities.resolve("Allen")[1] == "alias")
+    memory_md(v)
+    return (propose(v, {"kind": "memory_md", "auto": False, "action": "remove",
+                        "entry": ENTRIES[1], "replacement": None}, status="approved")[0],
+            lambda: ENTRIES[1] not in memory_tools.read_entries())
+
+
+KIND_NAMES = ["expire", "move_facts", "alias", "memory_md"]
+
+
+@pytest.mark.parametrize("kind", KIND_NAMES)
+def test_a_change_made_before_a_crash_is_recorded_and_can_be_undone(v, monkeypatch, kind):
+    item_id, happened = setup_kind(v, kind)
+    with monkeypatch.context() as m:
+        crash_after_change(m)
+        with pytest.raises(PowerCut):
+            apply.run(ctx(v))
+    assert happened() and item(v, item_id)["status"] == "approved"
+    assert [r["op"] for r in journal(v)] == ["begin"]
+    apply.run(ctx(v))
+    got = item(v, item_id)
+    assert got["status"] == "applied" and got["note"] == "found applied"
+    assert [r["op"] for r in journal(v)] == ["begin", "apply"]
+    proposals.update(v / "state", item_id, status="undo_requested")
+    apply.run(ctx(v))
+    assert item(v, item_id)["status"] == "undone" and not happened()
+
+
+@pytest.mark.parametrize("kind", KIND_NAMES)
+def test_a_change_cut_off_before_it_was_made_is_done_again(v, monkeypatch, kind):
+    item_id, happened = setup_kind(v, kind)
+    prepare, _, probe = apply.KINDS[kind]
+
+    def cut(plan):
+        raise PowerCut()
+    with monkeypatch.context() as m:
+        m.setitem(apply.KINDS, kind, (prepare, cut, probe))
+        with pytest.raises(PowerCut):
+            apply.run(ctx(v))
+    assert not happened()
+    apply.run(ctx(v))
+    assert item(v, item_id)["status"] == "applied" and happened()
+    assert [r["op"] for r in journal(v)] == ["begin", "abandon", "begin", "apply"]
+
+
+def test_a_move_cut_off_after_its_copies_leaves_no_duplicates(v, monkeypatch):
+    put("User", "general", [("fact-001", "The user likes Diet Coke.", "11-01")])
+    put("Alan", "general", [("fact-001", "Alan builds robots.", "11-03")])
+    item_id = propose(v, {"kind": "move_facts", "auto": False, "src": "User", "dst": "Alan",
+                          "fact_ids": None}, status="approved")[0]
+    real = facts.expire_fact
+
+    def no_retire(*a, **k):
+        raise PowerCut()                  # copies written, originals not yet retired
+    with monkeypatch.context() as m:
+        m.setattr(facts, "expire_fact", no_retire)
+        with pytest.raises(PowerCut):
+            apply.run(ctx(v))
+    assert facts.expire_fact is real
+    apply.run(ctx(v))
+    assert item(v, item_id)["status"] == "applied"
+    alan = [f["fact"] for f in facts.rows("Alan", include_retired=False)]
+    assert sorted(alan) == ["Alan builds robots.", "The user likes Diet Coke."]
+
+
+# --- review fixes: MEMORY.md shares the conversation's lock ----------------------------------
+
+def test_memory_md_is_written_under_the_shared_lock(v, monkeypatch):
+    memory_md(v)
+    item_id = propose(v, {"kind": "memory_md", "auto": False, "action": "remove",
+                          "entry": ENTRIES[1], "replacement": None}, status="approved")[0]
+    real, held = memory_tools._write, []
+
+    def write(entries):
+        other = {}
+        t = threading.Thread(target=lambda: other.update(
+            got=memory_tools.LOCK.acquire(blocking=False)))
+        t.start()
+        t.join()
+        held.append(not other["got"])
+        return real(entries)
+    monkeypatch.setattr(memory_tools, "_write", write)
+    apply.run(ctx(v))
+    assert item(v, item_id)["status"] == "applied" and held == [True]
+
+
+# --- review fixes: no snapshot, no change ------------------------------------------------------
+
+def test_without_tonights_snapshot_nothing_changes(v):
+    put("Danny", "preference", DINO)
+    item_id = propose(v, expire(), status="approved")[0]
+    res = apply.run(ctx(v, snapshot=False))
+    assert res.status == night.SKIPPED and "no snapshot" in res.summary
+    assert item(v, item_id)["status"] == "approved"
+    assert not facts.retired(fact("Danny", "preference", "pref-001")) and not journal(v)
+    # An empty folder is no snapshot either; a later one of the same night is.
+    (v / "state" / "snapshots" / "2026-12-18").mkdir(parents=True)
+    assert apply.run(ctx(v, snapshot=False)).status == night.SKIPPED
+    later = v / "state" / "snapshots" / "2026-12-18.0315" / "facts" / "Danny"
+    later.mkdir(parents=True)
+    (later / "Danny-preference.md").write_text("---\n---\n")
+    apply.run(ctx(v, snapshot=False))
+    assert item(v, item_id)["status"] == "applied"
+
+
+# --- review fixes: the file that is checked is the file that is edited --------------------------
+
+def test_two_files_holding_one_category_refuse(v):
+    put("Danny", "preference", DINO)
+    folder = v / "memory" / "facts" / "Danny"
+    (folder / "old-preferences.md").write_text((folder / "Danny-preference.md").read_text())
+    item_id = propose(v, expire(), status="approved")[0]
+    apply.run(ctx(v))
+    assert item(v, item_id)["status"] == "refused" and "2 files" in item(v, item_id)["note"]
+
+
+def test_a_renamed_category_file_refuses(v):
+    put("Danny", "preference", DINO)
+    folder = v / "memory" / "facts" / "Danny"
+    (folder / "Danny-preference.md").rename(folder / "Danny-prefs.md")
+    item_id = propose(v, expire(), status="approved")[0]
+    apply.run(ctx(v))
+    assert item(v, item_id)["status"] == "refused"
+    assert "Danny-prefs.md" in item(v, item_id)["note"]
