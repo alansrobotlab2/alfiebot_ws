@@ -127,7 +127,7 @@ def extra_words(entity, gone, keep):
 
 # --- the same claim (lloyd agent_mcp/fact_write_gate.py::same_claim) ---------------
 
-def _subject_heads(text):
+def _subject_heads(text, own=frozenset()):
     """What a possessive in the subject of ``text`` is about.
 
     The subject is what comes before the first copula, auxiliary or modal
@@ -139,13 +139,19 @@ def _subject_heads(text):
     the sentence ("... and Alfie recognizes Danny's face") is left out: four
     pairs of real facts (2026-12-18) add a clause like that to a fact that
     holds nothing else.
+
+    A head in ``own`` ("favorite") is looked through: "Bob's favorite
+    dinosaur ..." is still about Bob and gives nothing, "Bob's favorite uncle
+    ..." gives "uncle" (the next word names someone: ``_SOMEONE``).
     """
     low = _lower(text)
     cut = next((m.start() for m in _ALNUM.finditer(low) if m.group() in _VERBISH), len(low))
     heads = set()
     for m in _POSSESSIVE.finditer(low, 0, cut):
-        head = next((w for w in _ALNUM.findall(low[m.end():]) if w not in _RESTATE_IGNORED),
-                    None)
+        after = [w for w in _ALNUM.findall(low[m.end():]) if w not in _RESTATE_IGNORED]
+        head = after[0] if after else None
+        if head in own:
+            head = after[1] if len(after) > 1 and stem(after[1]) in _SOMEONE else None
         if head is not None:
             heads.add(head)
     return heads
@@ -288,24 +294,33 @@ AUTO_MAX_EXTRA = 2
 # fan of the Brontosaurus." does. Only ``agreed_why`` makes the exception (the
 # second look has said the two are one claim; on the first real run,
 # 2026-12-18, the subject check turned down two true repeats of this kind and
-# nothing else). The model-less ``same_claim`` stays strict.
+# nothing else). The model-less ``same_claim`` stays strict. A favorite
+# someone is still someone else: "Bob's favorite uncle is a pilot." is not
+# about Bob (``_SOMEONE``, a list, so a relation it lacks gets through and
+# only the second look's own answer stands in the way).
 _OWN_HEADS = frozenset(("favorite", "favourite"))
+_SOMEONE = frozenset(
+    "uncle aunt brother sister cousin nephew niece son daughter child kid baby "
+    "mother father mom mum dad parent grandma grandpa grandmother grandfather "
+    "grandparent wife husband partner girlfriend boyfriend friend neighbor "
+    "neighbour roommate colleague coworker boss teacher student doctor person "
+    "people dog cat pet".split())
 
 
 def _subject_why(gone, keep, own=frozenset()):
     """'' unless one of two facts is about someone or something of the
-    other's subject, else a note naming the heads. Heads in ``own`` do not
-    count.
+    other's subject, else a note naming the heads. Heads in ``own`` are
+    looked through (``_subject_heads``).
 
     Either way round: a survivor about someone of the retired fact's subject
     would stand for a claim it does not make, and a retired fact about
     someone of the survivor's subject ("Danny's friend Max is in second
     grade." for "Danny is in second grade.") would be lost.
     """
-    heads = sorted(_subject_heads(keep) - words(gone) - own)
+    heads = sorted(_subject_heads(keep, own) - words(gone))
     if heads:
         return f"its survivor is about another subject ({', '.join(heads)})"
-    back = sorted(_subject_heads(gone) - words(keep) - own)
+    back = sorted(_subject_heads(gone, own) - words(keep))
     if back:
         return f"it is about another subject than its survivor ({', '.join(back)})"
     return ""

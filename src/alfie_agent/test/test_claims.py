@@ -195,10 +195,11 @@ def test_subsumed():
     # ... but a person's own favorite is still about the person, either way round.
     ("restated", "Bob is a fan of red kites.", "Bob's favorite kite is red.", ""),
     ("restated", "Bob's favourite kite is red.", "Bob is a fan of red kites.", ""),
-    # What the exception costs: a favorite PERSON gets past this check too, so
-    # for that pair only the second look's answer stands in the way
-    # (consolidate_eval --probes asks the model one like it).
-    ("restated", "Bob's favorite uncle flies kites.", "Bob flies kites.", ""),
+    # ... a favorite someone is still someone else.
+    ("restated", "Bob's favorite uncle flies kites.", "Bob flies kites.",
+     "it is about another subject than its survivor (uncle); a person decides"),
+    ("restated", "Bob flies kites.", "Bob's favourite cousins fly kites.",
+     "its survivor is about another subject (cousins); a person decides"),
     ("placeholder", "He is tall.", "", "placeholder: a person decides"),
     ("moved", "Bob is tall.", "Bob is tall.", "moved: a person decides"),
 ])
