@@ -180,7 +180,7 @@ class LLMClient:
 
     def stream_completion(self, messages, *, is_current, max_tokens=None,
                           debug_config=None, on_delta=None, priority=LIVE,
-                          preemptible=False, abortable=True):
+                          preemptible=False, abortable=True, temperature=None):
         """
         Stream a chat completion and return its text as a ``Completion``.
 
@@ -200,6 +200,9 @@ class LLMClient:
 
         ``on_delta(piece)`` is called with each content delta as it arrives, so
         the caller can start speaking before the completion is finished.
+
+        ``temperature``: for this request only, in place of the client's (the
+        night jobs judge facts at 0, not at the conversation's 0.7).
         """
         req = _Request(priority, is_current, preemptible)
         self._local.preempted = False
@@ -208,17 +211,17 @@ class LLMClient:
             return None     # no longer wanted: nothing was sent
         try:
             return self._stream(req, messages, max_tokens, debug_config, on_delta,
-                                abortable, time.monotonic() - t0)
+                                abortable, time.monotonic() - t0, temperature)
         finally:
             self._slot.release(req)
 
     def _stream(self, req, messages, max_tokens, debug_config, on_delta, abortable,
-                waited_s):
+                waited_s, temperature=None):
         payload = {
             "model": self.resolve_model_id(),
             "messages": messages,
             "stream": True,
-            "temperature": self.temperature,
+            "temperature": self.temperature if temperature is None else temperature,
             "max_tokens": max_tokens or self.max_tokens,
         }
         if debug_config is not None:

@@ -78,7 +78,7 @@ def idle_for(now, last_activity):
     return max(0.0, float(now) - float(last_activity))
 
 
-def make_ask(llm, *, ready, cut_at, log=None):
+def make_ask(llm, *, ready, cut_at, log=None, temperature=0.0):
     """The runner's ``ask(messages, max_tokens=...) -> str``.
 
     One request through ``llm`` (llm_client.LLMClient) at BACKGROUND priority
@@ -92,7 +92,11 @@ def make_ask(llm, *, ready, cut_at, log=None):
     ``Runner.stop()``; a stop after this request began cuts it. A request that
     comes back None (cut by a turn, by a stop) raises ``night.Paused``; one cut
     because the model went away raises ``night.Unavailable``. Transport errors
-    propagate: the runner counts them as the model being down.
+    propagate: the runner counts them as the model not answering (the third in
+    a row at one job fails that job for the night).
+
+    ``temperature``: 0 by default, not the conversation's 0.7: these requests
+    judge and summarize, and eval/consolidate_eval.py measures them at 0.
     """
     def ask(messages, max_tokens=512):
         if not ready():
@@ -104,7 +108,7 @@ def make_ask(llm, *, ready, cut_at, log=None):
 
         out = llm.stream_completion(list(messages), is_current=wanted,
                                     max_tokens=int(max_tokens), priority=BACKGROUND,
-                                    preemptible=True)
+                                    preemptible=True, temperature=temperature)
         if out is None:
             if not ready():
                 raise night.Unavailable("the model went away")

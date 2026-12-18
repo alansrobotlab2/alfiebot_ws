@@ -222,6 +222,7 @@ def test_ask_is_background_preemptible_and_sends_only_the_job_messages():
     assert call["messages"] == msgs and call["max_tokens"] == 300
     assert call["priority"] == BACKGROUND and call["preemptible"] is True
     assert "debug_config" not in call and "tools" not in call
+    assert call["temperature"] == 0.0      # judged at 0, not the conversation's 0.7
     assert call["is_current"]()
 
 

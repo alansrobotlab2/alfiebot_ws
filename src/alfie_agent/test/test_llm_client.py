@@ -92,6 +92,13 @@ def test_completion_says_how_it_ended(server):
     assert out.usage == {"prompt_tokens": 7}
 
 
+def test_a_request_can_carry_its_own_temperature(server):
+    llm = LLMClient(server.url, 'fake', temperature=0.7)
+    _ask(llm, 'chat')
+    _ask(llm, 'judge', temperature=0.0)
+    assert [req['temperature'] for _, _, req in server.posts] == [0.7, 0.0]
+
+
 def test_a_turn_superseded_while_it_waits_is_never_sent(server):
     """Three pieces of one utterance, 0.1 s apart, each replacing the turn
     before it: the server must not read the middle one."""

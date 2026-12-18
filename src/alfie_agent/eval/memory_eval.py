@@ -394,6 +394,10 @@ def main():
                     help="tools, profile, full (one vault); messy, tidy (a vault each)")
     ap.add_argument("--llm", default="http://localhost:8000/v1")
     ap.add_argument("--out", default=None, help="write per-question JSON here")
+    ap.add_argument("--pin", action="store_true",
+                    help="pin the base system prompt first, as the agent does (about 3 s "
+                         "a question instead of 12; only with the agent stopped: a "
+                         "second pin wedges the server)")
     ap.add_argument("--show-context", action="store_true",
                     help="no model, no qmd: print the messy and tidy arms' context per case")
     args = ap.parse_args()
@@ -408,6 +412,7 @@ def main():
     llm = LLMClient(args.llm, "dist/qwen4-35B-A3B-q4f16_1-dt",
                     timeout=(5, 60), temperature=0.0, max_tokens=200)
     results = {}
+    pinned = None
     kinds = list(dict.fromkeys(VAULT_OF[a] for a in arms))
     for kind in kinds:
         with tempfile.TemporaryDirectory(prefix="alfie-memeval-") as tmp:
@@ -421,6 +426,17 @@ def main():
                 specs = tools.list_tools()
                 soul = prompt_builder.load_soul(root)
                 base = prompt_builder.build_system_prompt(soul, specs)
+                if args.pin and pinned is None:
+                    llm.stream_completion(
+                        [{"role": "system", "content": base}], is_current=lambda: True,
+                        max_tokens=1, abortable=False,
+                        debug_config={"pinned_system_prompt": True,
+                                      "system_prompt_prefix_only": True})
+                    pinned = base
+                elif args.pin and pinned != base:
+                    # Never a second pin: the engine deadlocks on it.
+                    print(f"  ({kind}: base prompt differs from the pinned one; "
+                          "its questions re-read the whole prompt)")
                 for arm in (a for a in arms if VAULT_OF[a] == kind):
                     questions = QUESTIONS if kind == "base" else NEW_CASES + QUESTIONS
                     results[arm] = run_arm(arm, llm, base, soul, specs, questions)
