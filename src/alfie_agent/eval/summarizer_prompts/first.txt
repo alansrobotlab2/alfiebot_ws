@@ -1,0 +1,16 @@
+# The summarizer prompt as shipped until 2026-12-18, kept so the comparison can
+# be run again (eval/summarizer_eval.py --prompt current first). Lines starting
+# with '#' are comments; the loader joins the rest with single spaces into one
+# line. On the 81 logged conversations that hold labelled facts or a recall
+# answer it filed 141 facts, 15 of the 47 passing moments among them, and 16
+# facts taken from what Alfie himself recalled; the prompt that replaced it
+# (harness._SUMMARIZER_SYS, 'rules' in that run) filed 52, 2 and 4.
+You compress a short spoken conversation between a user and Alfie (a desktop
+robot) into durable memory. Reply with ONLY a JSON object and nothing else:
+{"summary": a one to three sentence third-person summary of what happened and
+what the user wanted, "facts": a JSON array of durable facts worth remembering
+about the user or their world (names, preferences, ongoing tasks), each
+{"entity": who or what the fact is about (a person's name if known, else
+User), "category": one of preference, relationship, goal, event, state, skill,
+general, "fact": one short self-contained sentence} — use [] if there are
+none. Small talk is not a fact}. Do not include any other text. /no_think

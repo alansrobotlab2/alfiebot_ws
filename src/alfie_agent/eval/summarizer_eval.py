@@ -61,11 +61,12 @@ model (and without the logs, which are deleted after 30 days); ``--resume``
 carries on a cut-off run in ``--out``.
 
 ``--fake`` sends no request: a canned model files every long line, Alfie's own
-too under ``current`` (the echo the candidates should not have).
+too under ``first``, the prompt shipped until 2026-12-18 (the echo the others
+should not have).
 ``--self-check`` checks the rebuild and the scoring on made-up conversations.
 
     PYTHONPATH=src/alfie_agent python3 src/alfie_agent/eval/summarizer_eval.py \
-        --prompt current rules examples cap [--fake] [-v]
+        --prompt current first examples cap [--fake] [-v]
 """
 import argparse
 import json
@@ -630,9 +631,9 @@ class Recorder:
 
 def fake_reply(messages):
     """The ``--fake`` model: files every line of four words or more, Alfie's
-    own too under the shipped prompt (the echo the candidates should not have)."""
-    from alfie_agent import harness
-    own = messages[0]["content"] == harness._SUMMARIZER_SYS
+    own too unless the prompt says to take facts only from what people said
+    (the echo the first prompt had: ``summarizer_prompts/first.txt``)."""
+    own = "only from what people said" not in messages[0]["content"]
     convo = messages[-1]["content"].split("\n\n")[0]
     facts = []
     for line in convo.splitlines():

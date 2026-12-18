@@ -79,26 +79,26 @@ def test_a_fake_run_scores_each_prompt_and_can_be_scored_again(tmp_path):
     logs, vault, gold = _made_up(tmp_path)
     out = tmp_path / "out"
     common = ["--logs", logs, "--vault", vault, "--gold", gold, "--out", out]
-    res = _run("--fake", "--prompt", "current", "rules", "-v", *common)
+    res = _run("--fake", "--prompt", "first", "current", "-v", *common)
     assert res.returncode == 0, res.stdout + res.stderr
     requests = [json.loads(line) for line in (out / "requests.jsonl").read_text().splitlines()]
     # One conversation with turns (the other only opened), once per prompt.
     assert [(r["conversation"], r["prompt"]) for r in requests] == [
-        ("2026-12-01/101500", "current"), ("2026-12-01/101500", "rules")]
-    assert requests[0]["messages"][0]["content"] == harness._SUMMARIZER_SYS
-    assert requests[1]["messages"][0]["content"].endswith("/no_think")
+        ("2026-12-01/101500", "first"), ("2026-12-01/101500", "current")]
+    assert requests[1]["messages"][0]["content"] == harness._SUMMARIZER_SYS
+    assert requests[0]["messages"][0]["content"].endswith("/no_think")
     assert requests[0]["temperature"] == 0.7
     assert "Maya" in requests[0]["messages"][1]["content"]      # the names on file
     scores = json.loads((out / "scores.json").read_text())
     assert scores["ties"]["tied_by_text"] == 2 and scores["ties"]["conversations"] == 1
     prompts = scores["prompts"]
-    assert list(prompts) == ["logged", "current", "rules"]
+    assert list(prompts) == ["logged", "first", "current"]
     assert prompts["logged"]["durable_kept"]["share"] == 1.0
     assert prompts["logged"]["passing_filed"]["share"] == 1.0
-    # The stand-in files Alfie's own recollection only under the shipped prompt.
-    assert prompts["current"]["echo_facts"] >= 1 and prompts["rules"]["echo_facts"] == 0
+    # The stand-in files Alfie's own recollection only under the first prompt.
+    assert prompts["first"]["echo_facts"] >= 1 and prompts["current"]["echo_facts"] == 0
     rows = [json.loads(line) for line in (out / "facts.jsonl").read_text().splitlines()]
-    assert {r["prompt"] for r in rows} == {"logged", "current", "rules"}
+    assert {r["prompt"] for r in rows} == {"logged", "first", "current"}
     assert any(r["tied"] == ["event/evnt-001"] and r["label"] == ["keep"] for r in rows)
     report = (out / "report.txt").read_text()
     assert "== summaries, first 10 conversations" in report

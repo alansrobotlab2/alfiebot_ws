@@ -336,17 +336,45 @@ def budget_trim_groups(groups, max_tokens):
 
 # --- episode summarisation (idle compaction; see agent_node) ------------------
 
+# Measured on the real model against the prompt it replaced (2026-12-18,
+# eval/summarizer_eval.py, 81 logged conversations; the old prompt is
+# eval/summarizer_prompts/first.txt): 52 facts filed where the old one filed
+# 141, 2 of the 47 labelled passing moments where it filed 15, 4 facts taken
+# from his own recollection where it took 16. Of the 35 labelled durable
+# facts it filed 10 by word match where the old prompt, replayed, filed 15;
+# read one by one, it says four of those five in other words ("Gracie is
+# Alan's dog.") and drops three the old one kept: "just made some code
+# changes", a servo count he reported himself, and a name said once. Two
+# candidates that went further (made-up examples of what not to file, "at
+# most two") dropped more.
 _SUMMARIZER_SYS = (
-    "You compress a short spoken conversation between a user and Alfie (a desktop "
-    "robot) into durable memory. Reply with ONLY a JSON object and nothing else: "
-    '{"summary": a one to three sentence third-person summary of what happened '
-    'and what the user wanted, "facts": a JSON array of durable facts worth '
-    "remembering about the user or their world (names, preferences, ongoing "
-    'tasks), each {"entity": who or what the fact is about (a person\'s name if '
-    "known, else User), \"category\": one of preference, relationship, goal, "
-    'event, state, skill, general, "fact": one short self-contained sentence} '
-    "— use [] if there are none. Small talk is not a fact}. Do not include any "
-    "other text. /no_think"
+    # The task and the output contract: parse_summary and the memory code read
+    # these keys and categories.
+    'You compress a short spoken conversation between people and Alfie (a '
+    'home robot) into memory. Reply with ONLY a JSON object and nothing '
+    'else: {"summary": a one to three sentence third-person summary of what'
+    ' happened and what the user wanted, "facts": a JSON array of new '
+    'durable facts, each {"entity": who or what the fact is about (a '
+    'person\'s name if known, else User), "category": one of preference, '
+    'relationship, goal, event, state, skill, general, "fact": one short '
+    'self-contained sentence}}. '
+    # What a fact is, by a test the model can apply (a month from now), with
+    # the kinds worth filing and one lasting state so those are not thrown out.
+    'A fact is still true and worth knowing a month from now, about a '
+    'person, a pet, a place or Alfie himself: who someone is, a name, a '
+    'relationship, a preference, something they can do, own or do '
+    'regularly, or a lasting state such as "the left gripper is broken". '
+    # What is not: the passing moments that were a third of what the first prompt
+    # filed (who was present, where, what was asked, a reading).
+    'Not a fact: what was asked or done in this conversation, where anyone '
+    'was, who was present or speaking, a greeting, a reading or a plan for '
+    'today, what Alfie saw at that moment. Those go in the summary only. '
+    # His own recollection is not news: the first prompt filed what he recited from
+    # memory again, sometimes changed (a misheard name).
+    'Take facts only from what people said. What Alfie tells them from '
+    'memory or about earlier days he knows already: file none of it. '
+    # Permission to file nothing; without it the model finds something each time.
+    'Most conversations have no new fact: then "facts" is []. /no_think'
 )
 _SUMMARIZER_INSTR = "Summarize the conversation above as the JSON object described."
 
