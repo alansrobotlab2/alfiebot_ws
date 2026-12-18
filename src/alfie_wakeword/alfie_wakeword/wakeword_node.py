@@ -52,7 +52,10 @@ DEFAULT_WAKE_MODELS = ['hey_alfie.onnx', 'alfie.onnx', 'stop.onnx']
 DEFAULT_CANCEL_KEYS = ['stop']
 # Per-model detection thresholds (live-tunable via thr_<key> params).
 # v2 models (2026-12-07) score ~0.6-0.9 on real wakes; v1 needed 0.10-0.20.
-DEFAULT_THRESHOLDS = {'hey_alfie': 0.6, 'alfie': 0.5, 'stop': 0.6}
+# The bare name was 0.5 until 2026-12-17: it then fired three times in ten
+# minutes at 0.51-0.54 on people talking to each other, with no name said,
+# and each opened a conversation. Its other two logged wakes were 0.63, 0.80.
+DEFAULT_THRESHOLDS = {'hey_alfie': 0.6, 'alfie': 0.6, 'stop': 0.6}
 
 # Energy-gate barge-in: wake-word matching fails during double-talk, but the AEC
 # keeps the mic quiet (~250 RMS residual) while Alfie speaks, so a sustained loud

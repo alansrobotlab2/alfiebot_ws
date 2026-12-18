@@ -47,7 +47,7 @@ Bundled in [`models/`](models/) and loaded **by path** (never downloaded at runt
 | File | Role | Default threshold |
 |---|---|---|
 | `hey_alfie.onnx` | wake word ("hey alfie", "hey, alfie", "hey alfy", "hi alfie"…) | 0.6 |
-| `alfie.onnx` | wake word ("alfie", "alfy", "al fee"; short → noisier) | 0.5 |
+| `alfie.onnx` | wake word ("alfie", "alfy", "al fee"; short → noisier) | 0.6 |
 | `stop.onnx` | cancel phrase **"alfie stop"** (not bare "stop") | 0.6 |
 | `melspectrogram.onnx`, `embedding_model.onnx` | oww base models | — |
 
@@ -183,7 +183,7 @@ Desktop training work.
 ```bash
 # per-model detection thresholds
 ros2 param set /alfie/wakeword_node thr_hey_alfie 0.6
-ros2 param set /alfie/wakeword_node thr_alfie 0.5
+ros2 param set /alfie/wakeword_node thr_alfie 0.6
 ros2 param set /alfie/wakeword_node thr_stop 0.6
 # energy-gate barge-in (threshold MUST be a float, e.g. 1200.0)
 ros2 param set /alfie/wakeword_node barge_energy_threshold 2800.0
@@ -219,7 +219,12 @@ with no parameter overrides; `alfie_chat.py` starts it too.
 ## Known limitations / TODO
 
 - **`alfie` is noisier** than `hey alfie` (short word): v2 fires on some short "yeah"/"well"
-  utterances; raise `thr_alfie` toward 0.7 if that shows up.
+  utterances. Its threshold went from 0.5 to 0.6 on 2026-12-17, after it fired three
+  times in ten minutes (0.51, 0.54, 0.54) on people talking to each other with no name
+  said; each opened a conversation, and he answered the room. The other two wakes it has
+  logged scored 0.63 and 0.80, so 0.6 keeps those. Held-out recall falls with it (59% at
+  0.5); raise `thr_alfie` toward 0.7 if false wakes still show up, and say "hey Alfie"
+  when the bare name is missed.
 - **The energy gate is environment-sensitive** (see above); the pause-then-decide
   agent logic limits what a false trigger costs. Retrain with TTS-mixed positives for
   robust wake-word barge-in.
