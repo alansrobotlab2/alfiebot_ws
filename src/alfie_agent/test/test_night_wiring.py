@@ -464,7 +464,7 @@ def test_stop_without_night_jobs_does_nothing():
     _stop_night(SimpleNamespace(), "an object with no night at all")
 
 
-def test_watch_stops_a_running_pass_once_when_alfie_gets_busy():
+def test_watch_stops_a_running_pass_on_every_tick_alfie_is_busy():
     r = FakeRunner()
     n = node(r)
     AgentNode._night_watch(n)
@@ -473,12 +473,39 @@ def test_watch_stops_a_running_pass_once_when_alfie_gets_busy():
     AgentNode._night_watch(n)
     assert r.stops == 0                      # running, Alfie free
     n.body.flags["task"] = True              # a timer started a skill
+    t0 = time.monotonic()
     AgentNode._night_watch(n)
     AgentNode._night_watch(n)
-    assert r.stops == 1
+    assert r.stops == 2 and n._night_cut_t >= t0   # level, not one-shot
+    stopped = [x for x in n.log.lines if "pass stopped" in x]
+    assert len(stopped) == 1                 # logged once per reason
     r.busy = False
     AgentNode._night_watch(n)
     assert n._night_watch_cut is False
+
+
+def test_watch_catches_a_lost_stop_and_busy_again_later_in_the_same_pass():
+    r = FakeRunner()
+    r.busy = True
+    n = node(r)
+    n.body.flags["task"] = True
+    AgentNode._night_watch(n)                # this stop is lost (a race at the pass start)
+    n.body.flags["task"] = False
+    AgentNode._night_watch(n)                # free again; the pass goes on
+    assert n._night_watch_cut is False
+    n.body.flags["groot"] = True             # ab_trial starts a GR00T run mid-request
+    cut_before = n._night_cut_t
+    AgentNode._night_watch(n)
+    assert r.stops == 2 and n._night_cut_t > cut_before
+    assert sum("GR00T" in x for x in n.log.lines) == 1
+
+
+def test_watch_costs_one_check_when_no_pass_runs():
+    r = FakeRunner()
+    n = node(r)
+    n._night_busy = MagicMock(side_effect=AssertionError("asked"))
+    AgentNode._night_watch(n)
+    assert r.stops == 0
 
 
 def test_a_plan_start_stops_the_pass():
@@ -643,8 +670,10 @@ def test_summarizer_is_told_the_names_on_file():
     turns = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
     harness.summarize(turns, llm, names=["Alan", "Danny", "Lisa"])
     text = llm.calls[0]["messages"][1]["content"]
-    assert ("People and things Alfie already knows by name: Alan, Danny, Lisa. Use exactly "
-            "these spellings; a name that sounds like one of them is that one.") in text
+    assert ("People and things Alfie already knows by name: Alan, Danny, Lisa. When the "
+            "conversation is about one of them, spell the name exactly like this. Someone "
+            "else keeps the name as it was said.") in text
+    assert "sounds like" not in text
     llm2 = FakeLLM('{"summary": "x", "facts": []}')
     harness.summarize(turns, llm2)
     harness.summarize(turns, llm2, names=[])

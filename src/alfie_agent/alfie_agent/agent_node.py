@@ -667,7 +667,7 @@ class AgentNode(Node):
         self._activity_t = time.monotonic()
         self._gesture_until = 0.0       # monotonic; a reflex gesture is under way
         self._night_cut_t = float('-inf')   # monotonic time of the last runner stop
-        self._night_watch_cut = False   # the running pass was stopped by _night_watch
+        self._night_watch_cut = False   # the reason _night_watch last stopped the pass for
         self._night_thread = None       # a pass started by night/run
         self.night = None
         if bool(self._night_cfg['night_enabled']):
@@ -2624,17 +2624,24 @@ class AgentNode(Node):
     def _night_watch(self):
         """From the 10 Hz tick, while a pass runs: stop it within a tick of
         Alfie getting busy, wherever that started (a timer's skill, ab_trial's
-        GR00T run, a tool), not only at the starts this node sees."""
+        GR00T run, a tool), not only at the starts this node sees.
+
+        Level-triggered: on every tick he is busy while a pass runs, the stop
+        is made again (it is idempotent: an Event and a time stamp), so a
+        stop lost to a race at a pass's start, or a pass that went on, is
+        caught at the next tick. Only a change of reason is logged. One
+        boolean check when no pass runs.
+        """
         try:
             if not self.night.running():
                 self._night_watch_cut = False
                 return
-            if self._night_watch_cut:
-                return
             why = self._night_busy(llm=False)
             if why:
-                self._night_watch_cut = True
-                _stop_night(self, why)
+                _stop_night(self, why, quiet=(self._night_watch_cut == why))
+                self._night_watch_cut = why
+            else:
+                self._night_watch_cut = False
         except Exception as e:  # noqa: BLE001
             self.get_logger().warn(f'night: watch failed: {e}', throttle_duration_sec=60.0)
 
@@ -2700,10 +2707,11 @@ class AgentNode(Node):
         return super().destroy_node()
 
 
-def _stop_night(node, why):
+def _stop_night(node, why, quiet=False):
     """Have a running night pass give way: its request in flight is cut
     (``make_ask``'s ``cut_at``) and it pauses at its next model request or
-    before its next job. A no-op without night jobs (any thread)."""
+    before its next job. A no-op without night jobs (any thread). ``quiet``:
+    no log line (the watch repeats a stop every tick while he is busy)."""
     runner = getattr(node, 'night', None)
     if runner is None:
         return
@@ -2711,7 +2719,7 @@ def _stop_night(node, why):
         node._night_cut_t = time.monotonic()
         running = runner.running()
         runner.stop()
-        if running:
+        if running and not quiet:
             node.get_logger().info(f'night: pass stopped ({why})')
     except Exception:  # noqa: BLE001 - a start must never fail on this
         pass

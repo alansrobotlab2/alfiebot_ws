@@ -463,13 +463,18 @@ def _names_note(names):
     """The names Alfie already files facts under, so the summarizer spells a
     person one way. The speech recognizer hears one person several ways: on
     2026-12-17 the vault had 20 fact folders for 414 facts, among them
-    ``User``, ``UserAlan`` and case variants of the same names."""
+    ``User``, ``UserAlan`` and case variants of the same names.
+
+    Only the spelling of someone the conversation is plainly about: a name
+    that merely sounds like a known one is kept as heard. Matching by sound
+    is never done at write time (a guest called Dana would be filed under
+    Danny); it is the night job's question, a proposal a person approves."""
     names = [str(n).strip() for n in names or () if str(n).strip()]
     if not names:
         return ""
     return (f"People and things Alfie already knows by name: {', '.join(names)}. "
-            "Use exactly these spellings; a name that sounds like one of them is "
-            "that one. ")
+            "When the conversation is about one of them, spell the name exactly "
+            "like this. Someone else keeps the name as it was said. ")
 
 
 def summarize(turns, llm, *, max_tokens=512, speakers=(), names=(), is_current=None,
