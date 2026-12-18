@@ -5,14 +5,14 @@ import os
 import re
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
-from alfie_agent import review
-from alfie_agent.night_jobs import proposals
-from alfie_agent.tools import facts
+from alfie_agent import night, review
+from alfie_agent.night_jobs import apply, proposals
+from alfie_agent.tools import facts, vault
 
 NOW = "2026-12-01T10:00:00+00:00"
 PKG = Path(__file__).resolve().parents[1]
@@ -605,10 +605,247 @@ def test_enable_leaves_a_request_the_runner_carries_out(world, capsys):
 def test_enable_refuses_an_unknown_job_and_a_job_that_is_on(world, capsys):
     state = world["state"]
     assert world["run"]("enable", "nonesuch") == 2
-    assert "one of: housekeeping, measure, consolidate, apply, digest" in \
+    assert "one of: housekeeping, measure, consolidate, verify, apply, digest" in \
         capsys.readouterr().err
     (state / "state.json").write_text(json.dumps(
         {"pass": {}, "jobs": {"digest": {"failures": 0, "disabled": False}}}))
     assert world["run"]("enable", "digest") == 1
     assert "not turned off" in capsys.readouterr().out
     assert [p.name for p in state.iterdir()] == ["state.json"]
+
+
+# --- merges, the second look and what ran with nobody involved -------------------------------
+
+# A made-up person.
+ZOE = [_fact("fact-001", "Zoe plays the violin.", created_at="2026-12-01T12:00:00+00:00"),
+       _fact("fact-002", "Zoe plays in the school orchestra.",
+             created_at="2026-12-02T12:00:00+00:00"),
+       _fact("fact-003", "Zoe is in the school orchestra.",
+             created_at="2026-12-01T12:00:00+00:00"),
+       _fact("fact-004", "Zoe waved at Alfie this morning.",
+             created_at="2026-12-03T12:00:00+00:00"),
+       _fact("fact-005", "Zoe has 2 cats.", created_at="2026-12-01T12:00:00+00:00"),
+       _fact("fact-006", "Zoe has 3 cats.", created_at="2026-12-05T12:00:00+00:00"),
+       _fact("fact-007", "Zoe likes tea.", created_at="2026-12-01T12:00:00+00:00"),
+       _fact("fact-008", "Zoe likes green tea.", created_at="2026-12-06T12:00:00+00:00")]
+MERGED = "Zoe plays the violin in the school orchestra."
+
+
+def _look(verdict, why="", **extra):
+    return {"verdict": verdict, "answer": f"{verdict.upper()} {why}".strip(), "why": why,
+            "at": datetime.now().astimezone().isoformat(timespec="seconds"), "tries": 1,
+            **extra}
+
+
+def _retire(fid, reason, by=None, verdict="agree", why="", **extra):
+    text = next(f["fact"] for f in ZOE if f["id"] == fid)
+    by_fact = next((f["fact"] for f in ZOE if by and f["id"] == by.split("/")[1]), None)
+    row = {"kind": "expire", "auto": verdict == "agree", "entity": "Zoe",
+           "category": "general", "fact_id": fid, "fact": text, "reason": reason, "by": by,
+           "by_fact": by_fact, "basis": "model", **extra}
+    if verdict:
+        row["verify"] = _look(verdict, why)
+    return row
+
+
+def _merge(**extra):
+    return {"kind": "merge", "auto": True, "entity": "Zoe",
+            "sources": [{"handle": "general/fact-001", "fact": ZOE[0]["fact"]},
+                        {"handle": "general/fact-002", "fact": ZOE[1]["fact"]}],
+            "category": "general", "text": MERGED, "reason": "merged", "basis": "verify",
+            "from_item": "2026-12-18-005", "note": "", **extra}
+
+
+def _apply_pass(world, mode="armed"):
+    """The agent's apply job, on the test vault (tonight's snapshot faked)."""
+    tonight = datetime.now().astimezone().date().isoformat()
+    snap = world["state"] / "snapshots" / tonight / "facts" / "Zoe"
+    snap.mkdir(parents=True, exist_ok=True)
+    (snap / "Zoe-general.md").write_text("---\n---\n")
+    vault.configure(world["vault"])
+    return apply.run(night.Ctx(vault=world["vault"], state_dir=world["state"], night=tonight,
+                               config={"night_consolidate_mode": mode}))
+
+
+@pytest.fixture
+def armed_night(world):
+    """An armed pass over: a merge, an agreed restated and not_durable, one the
+    second look kept, one it turned into the merge, one with no look yet."""
+    _write(world["vault"], "Zoe", "general", ZOE)
+    rows = proposals.append(world["state"], "2026-12-18", [
+        _merge(),
+        _retire("fact-003", "restated", "general/fact-002"),
+        _retire("fact-004", "not_durable"),
+        _retire("fact-005", "restated", "general/fact-006", "disagree", "the numbers differ",
+                status="rejected", decided_by="verify"),
+        _retire("fact-001", "restated", "general/fact-002", "merge", status="rejected",
+                decided_by="verify"),
+        _retire("fact-007", "restated", "general/fact-008", verdict=None)])
+    ids = [r["id"] for r in rows]
+    proposals.update(world["state"], ids[4], verify=_look("merge", merge_item=ids[0]))
+    res = _apply_pass(world)
+    assert res.report == "retired 2 facts, merged 1; 1 waits for a second look"
+    return {**world, "ids": ids}
+
+
+def test_list_shows_the_second_look_and_merges(armed_night, capsys):
+    ids = armed_night["ids"]
+    assert armed_night["run"]("list", "--all", "--wide") == 0
+    out = capsys.readouterr().out
+    assert f'{ids[0]}  applied         merge    Zoe fact-001 + fact-002 -> "{MERGED}"' in out
+    assert "[second look: agrees]" in out
+    assert "[second look: keeps both (the numbers differ)]" in out
+    assert f"[merged instead: {ids[0]}]" in out
+    assert ("By status: pending 1, kept as they are by the second look 1, merged instead 1, "
+            "applied 3") in out
+    assert "memory_review log" in out
+
+
+def test_show_a_merge_item(armed_night, capsys):
+    ids = armed_night["ids"]
+    assert armed_night["run"]("show", ids[0]) == 0
+    out = capsys.readouterr().out
+    assert "merge 2 facts of Zoe into one (general)" in out
+    assert "Source 1:   general/fact-001 (the one the judge wanted retired)" in out
+    assert '"Zoe plays in the school orchestra."' in out
+    assert f'Merged:     "{MERGED}"' in out
+    assert "general/fact-001: retired" in out and "merged (by general/fact-" in out
+    assert "The merge guard now: passes it" in out
+    assert f"memory_review undo {ids[0]}" in out
+
+
+def test_show_the_second_looks_answer(armed_night, capsys):
+    ids = armed_night["ids"]
+    assert armed_night["run"]("show", ids[3]) == 0
+    out = capsys.readouterr().out
+    assert "Second look: keeps both (the numbers differ)" in out
+    assert 'answered: "DISAGREE the numbers differ"' in out
+    assert "Decided by: the second look, with nobody involved" in out
+    assert armed_night["run"]("show", ids[5]) == 0
+    assert "not yet: the second look asks the model" in capsys.readouterr().out
+
+
+def test_show_a_pending_merge_the_guard_refuses(world, capsys):
+    _write(world["vault"], "Zoe", "general", ZOE)
+    proposals.append(world["state"], "2026-12-18",
+                     [_merge(text="Zoe plays the violin in the big school orchestra.")])
+    assert world["run"]("show", "001") == 0
+    out = capsys.readouterr().out
+    assert "general/fact-001: active, text unchanged" in out
+    assert "The merge guard now: refuses it: adds 'big'" in out
+    assert "Gone stale: the apply job would refuse it now: the merge guard refuses it" in out
+
+
+def test_log_lists_what_ran_with_nobody_involved(armed_night, capsys):
+    ids = armed_night["ids"]
+    assert armed_night["run"]("log") == 0
+    out = capsys.readouterr().out
+    today = datetime.now().astimezone().date().isoformat()
+    assert f"\n{today}\n  Retired:\n    {ids[1]}  Zoe general/fact-003" in out
+    assert 'restated; kept general/fact-002 "Zoe plays in the school orchestra."' in out
+    assert f"{ids[2]}  Zoe general/fact-004" in out and "not worth keeping" in out
+    assert f"  Merged, one fact for two:\n    {ids[0]}  Zoe general/fact-001 + " in out
+    assert f'-> "{MERGED}"' in out
+    assert f"Kept as they are by the second look:\n    {ids[3]}  Zoe general/fact-005" in out
+    assert "turned down: the numbers differ" in out
+    assert "memory_review undo <id>" in out
+    assert armed_night["run"]("log", "--days", "0") == 2
+
+
+def test_log_leaves_out_what_is_older_than_the_window(armed_night, capsys):
+    journal = armed_night["state"] / apply.APPLIED_FILE
+    old = (datetime.now().astimezone() - timedelta(days=9)).isoformat(timespec="seconds")
+    rows = [json.loads(ln) for ln in journal.read_text().splitlines()]
+    journal.write_text("".join(json.dumps({**r, "t": old}) + "\n" for r in rows))
+    for name, item in proposals.all_items(armed_night["state"]):
+        if item.get("verify"):
+            proposals.update(armed_night["state"], item["id"],
+                             verify={**item["verify"], "at": old})
+    assert armed_night["run"]("log") == 1
+    assert "Nothing was decided" in capsys.readouterr().out
+    assert armed_night["run"]("log", "--days", "10") == 0
+
+
+def test_log_with_nothing_decided(world, capsys):
+    assert world["run"]("log") == 1
+    assert "Nothing was decided with nobody involved" in capsys.readouterr().out
+
+
+def test_undo_of_an_applied_merge_end_to_end(armed_night, capsys):
+    ids = armed_night["ids"]
+    assert armed_night["run"]("undo", ids[0]) == 0
+    res = _apply_pass(armed_night)
+    assert res.report.startswith("undid 1 change")
+    assert proposals.find(armed_night["state"], ids[0])[1]["status"] == "undone"
+    active = {f["fact"] for f in facts.rows("Zoe", include_retired=False)}
+    assert {ZOE[0]["fact"], ZOE[1]["fact"]} <= active and MERGED not in active
+    capsys.readouterr()
+    armed_night["run"]("log")
+    out = capsys.readouterr().out
+    assert f"{ids[0]}  Zoe general/fact-001 + general/fact-002 -> general/fact-" in out
+    assert "(undone since)" in out
+
+
+def test_approve_and_reject_work_on_merge_items(world, capsys):
+    _write(world["vault"], "Zoe", "general", ZOE)
+    proposals.append(world["state"], "2026-12-18", [_merge(auto=False), _merge()])
+    assert world["run"]("approve", "001") == 0 and world["run"]("reject", "002") == 0
+    assert world["run"]("list", "--kind", "merge", "--all") == 0
+    assert [i["status"] for i in _items(world["state"])] == ["approved", "rejected"]
+    assert "By status: approved 1, rejected 1" in capsys.readouterr().out
+    _apply_pass(world, mode="plan")
+    assert _items(world["state"])[0]["status"] == "applied"
+
+
+def _came_back(world, n, reason="restated (2026-12-01-001)"):
+    back = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+    _write(world["vault"], "Omar", "general", [
+        _fact(f"fact-{i:03d}", f"Omar owns kite number {i}.", expired_at=NOW,
+              expired_reason=reason, superseded_by="general/fact-099", returned_at=[back],
+              returned_as="general/fact-100") for i in range(1, n + 1)])
+
+
+def test_log_returned_lists_retired_facts_filed_again(armed_night, capsys):
+    ids = armed_night["ids"]
+    facts.add_facts("Zoe", "general", ["Zoe waved at Alfie this morning."])
+    _came_back(armed_night, 1)
+    assert armed_night["run"]("log", "--returned") == 0
+    out = capsys.readouterr().out
+    assert f'Zoe general/fact-004 "Zoe waved at Alfie this morning."  ({ids[2]})' in out
+    assert "(not_durable), filed again" in out
+    assert 'Omar general/fact-001 "Omar owns kite number 1."  (2026-12-01-001)' in out
+    assert out.count("counts toward the pause") == 1
+    assert "paused" not in out
+
+
+def test_status_says_when_automatic_changes_are_paused(world, capsys):
+    _came_back(world, 3)
+    assert world["run"]("status") == 0
+    out = capsys.readouterr().out
+    assert ("Automatic changes paused: 3 retired facts were filed again in the last 14 days. "
+            "Approved items still run") in out
+    assert world["run"]("log", "--returned") == 0
+    assert "Automatic changes paused: 3" in capsys.readouterr().out
+
+
+def test_status_shows_the_verify_job_like_the_others(world, capsys):
+    state = world["state"]
+    (state / "state.json").write_text(json.dumps({
+        "pass": {"night": "2026-12-18", "finished": True}, "jobs": {}}))
+    rows = [{"night": "2026-12-18", "job": j, "status": "ok", "summary": f"{j} said so"}
+            for j in ("consolidate", "verify", "apply", "a_job_from_the_future")]
+    (state / "runs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert world["run"]("status") == 0
+    out = capsys.readouterr().out
+    assert "verify        ok          verify said so" in out
+    assert "a_job_from_the_future" in out and "paused" not in out
+
+
+def test_the_new_commands_leave_the_vault_byte_for_byte(armed_night, capsys):
+    facts.add_facts("Zoe", "general", ["Zoe waved at Alfie this morning."])
+    before = _snapshot(armed_night["vault"])
+    run = armed_night["run"]
+    for argv in (("log",), ("log", "--returned"), ("log", "--days", "30"), ("status",),
+                 ("list", "--all"), *(("show", i) for i in armed_night["ids"])):
+        run(*argv)
+    assert _snapshot(armed_night["vault"]) == before

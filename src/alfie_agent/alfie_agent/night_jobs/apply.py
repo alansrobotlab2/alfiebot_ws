@@ -6,7 +6,9 @@ apply — the one code path that changes memory on a proposal's say-so.
 with ``memory_review``. This job carries them out, once a night, in this
 order: ``undo_requested`` items, then ``approved`` ones, then (only when
 ``night_consolidate_mode`` is ``armed``) ``auto`` items still ``pending``,
-oldest proposal file first.
+oldest proposal file first: retirements, then merges (a merge retires a fact
+other retirements name as their survivor; the other way round they would all
+be refused for a night).
 
 It is the one place where a mistake loses information, so every check fails
 closed: any doubt marks the item ``refused`` with a ``note`` saying why, and
@@ -16,22 +18,29 @@ a ``superseded`` fact only in favour of a newer one, a ``restated`` one by the
 rule that made it (``basis``): from the model-less pass only in favour of a
 newer fact holding all its words, otherwise in favour of one that says more,
 or as much and is newer (``claims``: at the same moment, later in the file).
-Nothing is deleted: a fact is expired (``facts.expire_fact``), a move copies
-before it retires.
+A ``merge`` files one fact for two (``facts.merge_facts``) only while both
+are active with the texts proposed and ``claims.merge_why`` passes the merged
+text. Nothing is deleted: a fact is expired (``facts.expire_fact``), a move
+copies before it retires.
 
 Nothing changes without this night's snapshot (``housekeeping``): the runner
 goes on past a failed housekeeping job, so the check is made here.
 
 Unattended changes are limited: lloyd's unattended apply once merged 151
-distinct entities in one night. In ``armed`` mode only ``expire`` items for
-``restated`` run without a person (``superseded`` says something stopped being
-true: a person judges that), only when the two facts share
-``claims.AUTO_MIN_SHARED`` content words (one wrong model line must not
-retire an unrelated fact) and the retired one holds at most
-``claims.AUTO_MAX_EXTRA`` words its survivor lacks (nothing of note is
-lost), and at most ``CAP_PER_ENTITY`` per entity
-and ``CAP_PER_DAY`` per local date, counted from the journal so repeated hand
-runs on one day share the caps. What a person approved is not capped.
+distinct entities in one night. What may run without a person is one rule,
+``unattended_ok``: a retirement the model-less pass found (``same_claim``),
+one the model proposed and its second look (``verify``) agreed with and
+``claims.agreed_why`` lets through, and a merge ``claims.merge_why`` passes.
+All six wrong calls on the gold set named a survivor that did not say what
+the retired fact said; the second look asks exactly that. The caps are
+settings: ``night_auto_per_entity`` a pass, ``night_auto_per_night`` a local
+date (counted from the journal, so repeated hand runs share it), and never
+more than ``night_auto_max_share`` of the facts an entity had active when the
+pass began; a merge counts as two. What a person approved is not capped.
+
+Nothing unattended runs while too many retirements came back (``paused_why``):
+a fact retired because another covers it, then filed again as new, is the
+sign the retirement was wrong, and no person has to notice.
 
 Each item is done inside ``proposals.transaction``: its status is read, the
 memory changed and the new status written under the proposals lock, so a
@@ -50,22 +59,24 @@ item back to ``applied`` with a note, so ``memory_review undo`` can ask again.
 The tools' vault (``vault.root()``) must be ``ctx.vault``, the tree
 housekeeping snapshotted; otherwise nothing is applied.
 """
+import math
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from alfie_agent import claims, entities, night, night_store
-from alfie_agent.night_jobs import proposals
+from alfie_agent.night_jobs import proposals, verify
 from alfie_agent.tools import facts, memory_tools, vault
 
 APPLIED_FILE = night_store.APPLIED_FILE
-CAP_PER_ENTITY = 5
-CAP_PER_DAY = 25
-# Reasons an armed pass may apply without a person.
-AUTO_REASONS = ("restated",)
+# An expire item's reasons (a merge's is "merged", ``facts.merge_facts``'s).
 REASONS = ("restated", "superseded", "not_durable", "placeholder")
 # Reasons that name the fact that takes over.
 NEEDS_BY = ("restated", "superseded")
+# The model's reasons the second look asks about and may let run unattended.
+AGREED_REASONS = verify.REASONS
+# Facts a kind retires, for the caps: a merge retires its two sources.
+RETIRES = {"expire": 1, "merge": 2}
 
 
 class Refused(Exception):
@@ -159,31 +170,78 @@ def _restated_ok(entity, gone, keep, old, new, basis):
     return "" if ok else "says less, or no more and is not newer"
 
 
+def _verdict(item):
+    """The second look's verdict on an item, '' when it has none."""
+    look = item.get("verify")
+    return str(look.get("verdict") or "") if isinstance(look, dict) else ""
+
+
+def awaits_second_look(item):
+    """Whether a pending model-made retirement waits for the ``verify`` job's
+    next pass (no second look yet, or an unclear one it asks again,
+    ``verify.wanted``): it is neither carried out nor turned over to a person."""
+    return verify.wanted(item)
+
+
+def _sources(item):
+    """A merge item's two ``(handle, text)`` pairs, or None when it is not complete."""
+    src = item.get("sources")
+    if not isinstance(src, list) or len(src) != 2:
+        return None
+    out = []
+    for s in src:
+        if not isinstance(s, dict) or "/" not in str(s.get("handle") or "") \
+                or not _norm(s.get("fact")):
+            return None
+        out.append((str(s["handle"]), str(s["fact"])))
+    return out if out[0][0] != out[1][0] else None
+
+
 def unattended_ok(item):
     """'' when an item may be applied with nobody involved, else why not.
 
-    Whatever its ``auto`` says, and from the item's two texts: only expire
-    items for restated, only when the two facts are plainly about the same
-    thing (the model-less pass's own rule, or ``claims.unattended_why``
-    for anything else) and the retired one says nothing its survivor lacks
-    beyond ``claims.AUTO_MAX_EXTRA`` words.
+    The one rule, judged from the item's own texts whatever else said so:
+    a pending item marked ``auto`` that is
+    - an ``expire`` the model-less pass made (``basis`` ``same_claim``): the
+      newer fact holds every content word of the older;
+    - an ``expire`` for restated, superseded or not_durable that the second
+      look agreed with, and ``claims.agreed_why`` lets through (a number, a
+      negation, a hedge or a change of subject is never trusted to the model);
+    - a ``merge`` the second look wrote, whose text ``claims.merge_why``
+      passes for its two sources (adds nothing, loses nothing).
+    Aliases, moves and MEMORY.md edits always wait for a person.
     """
-    if item.get("kind") != "expire":
-        return "not a kind that runs unattended"
-    if item.get("reason") not in AUTO_REASONS:
-        return f"{item.get('reason')}: a person decides"
     if item.get("auto") is not True:
         return "not marked automatic"
-    gone, keep = item.get("fact"), item.get("by_fact")
-    if not gone or not keep:
-        return "the survivor's text is not in the item"
-    entity = item.get("entity") or ""
+    kind, entity = item.get("kind"), item.get("entity") or ""
+    if kind == "merge":
+        if item.get("basis") != "verify":
+            return "a merge the second look did not write: a person decides"
+        pair = _sources(item)
+        if pair is None or not _norm(item.get("text")):
+            return "not a complete merge item"
+        why = claims.merge_why(entity, pair[0][1], pair[1][1], item.get("text"))
+        return f"the merge guard refuses it: {why}" if why else ""
+    if kind != "expire":
+        return "not a kind that runs unattended"
+    reason, gone, keep = item.get("reason"), item.get("fact"), item.get("by_fact")
     if item.get("basis") == "same_claim":
+        if reason != "restated":
+            return f"{reason}: a person decides"
+        if not gone or not keep:
+            return "the survivor's text is not in the item"
         if not claims.same_claim(gone, keep):
             return "no longer the same claim"
         # Nothing is lost by construction; checked all the same.
         return claims.too_much_extra(entity, gone, keep)
-    return claims.unattended_why(entity, item.get("reason"), gone, keep)
+    if reason not in AGREED_REASONS:
+        return f"{reason}: a person decides"
+    verdict = _verdict(item)
+    if verdict != "agree":
+        return f"the second look did not agree ({verdict or 'none yet'})"
+    if not gone:
+        return "the fact's text is not in the item"
+    return claims.agreed_why(reason, gone, keep or "")
 
 
 def _stamp_reason(item):
@@ -267,6 +325,120 @@ def _undo_expire(undo):
         raise Refused(f"{undo['category']}/{undo['fact_id']} was retired again since")
     if not facts.restore_fact(undo["entity"], undo["category"], undo["fact_id"]):
         raise Refused(f"{undo['category']}/{undo['fact_id']} could not be restored")
+
+
+# --- merge -------------------------------------------------------------------------
+
+def _prepare_merge(item, now):
+    """Both sources active with the texts proposed, the merged text passed by
+    ``claims.merge_why`` from the texts as they are now, the category one the
+    store knows, and no third active fact that already says it all."""
+    entity, pair = item.get("entity"), _sources(item)
+    text = _norm(item.get("text"))
+    if not entity or pair is None or not text:
+        raise Refused("not a complete merge item")
+    raw = str(item.get("category") or "").strip().lower()
+    category = facts.normalize_category(raw)
+    if category != raw:
+        raise Refused(f"category {item.get('category')!r} is not one the store files in")
+    handles, now_texts = [], []
+    for handle, proposed in pair:
+        cat, _, fid = handle.partition("/")
+        fact = _fact(entity, cat, fid)
+        if fact is None:
+            raise Refused(f"{handle} is not on file")
+        if facts.retired(fact):
+            raise Refused(f"{handle} is no longer active")
+        if _norm(fact.get("fact")) != _norm(proposed):
+            raise Refused(f"{handle} changed since it was proposed")
+        handles.append(f"{facts.normalize_category(cat)}/{fid}")
+        now_texts.append(fact.get("fact"))
+    if handles[0] == handles[1]:
+        raise Refused("a merge of a fact with itself")
+    why = claims.merge_why(entity, now_texts[0], now_texts[1], text)
+    if why:
+        raise Refused(f"the merge guard refuses it: {why}")
+    for f in facts.rows(entity, include_retired=False):
+        h = f"{f['category']}/{f.get('id')}"
+        if h not in handles and claims.adds_nothing(text, [str(f.get("fact") or "")]):
+            raise Refused(f"{h} already says it")
+    return {"entity": entity, "sources": handles, "category": category, "text": text,
+            "stamp": now.astimezone(timezone.utc).isoformat()}
+
+
+def _merge_undo(plan, merged):
+    return {"entity": plan["entity"], "sources": plan["sources"], "merged": merged}
+
+
+def _merged_fact(plan):
+    """The handle of the fact this merge filed (its ``merged_from`` and
+    stamp), and the fact, or ``(None, None)``."""
+    when, want = _when(plan["stamp"]), sorted(plan["sources"])
+    for f in facts.rows(plan["entity"], include_retired=True):
+        got = f.get("merged_from")
+        got = got if isinstance(got, list) else [got] if got else []
+        if _when(f.get("created_at")) == when and sorted(map(str, got)) == want:
+            return f"{f['category']}/{f.get('id')}", f
+    return None, None
+
+
+def _perform_merge(plan):
+    try:
+        merged = facts.merge_facts(plan["entity"], plan["sources"], plan["category"],
+                                   plan["text"], now=plan["stamp"])
+    except facts.Refused as e:
+        # merge_facts checks before it changes anything; a write that failed
+        # part-way leaves the merged fact and maybe one source retired: put
+        # that back, so a refused item changed nothing.
+        merged, _ = _merged_fact(plan)
+        if merged:
+            try:
+                _undo_merge(_merge_undo(plan, merged))
+            except Refused as why:
+                raise Refused(f"merge refused: {e}; and could not be put back: {why}") from e
+        raise Refused(f"merge refused: {e}") from e
+    return _merge_undo(plan, merged)
+
+
+def _probe_merge(plan):
+    """``merge_facts`` files the merged fact before it retires a source: no
+    merged fact, nothing happened. Otherwise it is finished with the same
+    stamp, which ``merge_facts`` allows: what it already did is not done twice."""
+    merged, fact = _merged_fact(plan)
+    if merged is None:
+        return None
+    if facts.retired(fact):
+        raise Refused(f"{merged}, filed by this merge, was retired since")
+    undo = _merge_undo(plan, merged)
+    try:
+        facts.merge_facts(plan["entity"], plan["sources"], plan["category"], plan["text"],
+                          now=plan["stamp"])
+    except facts.Refused as e:
+        undo["unfinished"] = f"the merge could not be finished: {e}"
+    return undo
+
+
+def _undo_merge(undo):
+    """Restore the sources first, then retire the merged fact: stopped half
+    way, all three are active, and nothing is lost."""
+    entity, merged = undo["entity"], undo["merged"]
+    for handle in undo.get("sources", []):
+        cat, _, fid = handle.partition("/")
+        fact = _fact(entity, cat, fid)
+        if fact is None:
+            raise Refused(f"{handle} is not on file")
+        if not facts.retired(fact):
+            continue                            # already active again
+        if fact.get("expired_reason") != "merged" or fact.get("superseded_by") != merged:
+            raise Refused(f"{handle} was retired again since")
+        if not facts.restore_fact(entity, cat, fid):
+            raise Refused(f"{handle} could not be restored")
+    cat, _, fid = merged.partition("/")
+    fact = _fact(entity, cat, fid)
+    if fact is None or facts.retired(fact):
+        return
+    if not facts.expire_fact(entity, cat, fid, reason="undone"):
+        raise Refused(f"{merged} could not be retired")
 
 
 # --- move_facts --------------------------------------------------------------------
@@ -530,6 +702,7 @@ def _undo_memory(undo):
 
 KINDS = {
     "expire": (_prepare_expire, _perform_expire, _probe_expire),
+    "merge": (_prepare_merge, _perform_merge, _probe_merge),
     "move_facts": (_prepare_move, _perform_move, _probe_move),
     "alias": (_prepare_alias, _perform_alias, _probe_alias),
     "memory_md": (_prepare_memory, _perform_memory, _probe_memory),
@@ -565,14 +738,11 @@ class _Pass:
         return f"{item_id}#{n}"
 
     def unattended_today(self):
-        """``(total, {entity: n})`` applied unattended on today's local date."""
+        """Facts retired unattended on today's local date (a merge counts two)."""
         today = self.now().date().isoformat()
-        per = Counter()
-        for r in self.journal:
-            if (r.get("op") == "apply" and r.get("unattended")
-                    and str(r.get("t", ""))[:10] == today):
-                per[str(r.get("entity") or "").casefold()] += 1
-        return sum(per.values()), per
+        return sum(RETIRES.get(r.get("kind"), 1) for r in self.journal
+                   if r.get("op") == "apply" and r.get("unattended") is True
+                   and str(r.get("t", ""))[:10] == today)
 
     def apply(self, name, item_id, expect, unattended=False):
         """Carry out one item inside a proposals transaction; True when applied."""
@@ -585,6 +755,8 @@ class _Pass:
             stamp = self.now().isoformat(timespec="seconds")
             kind = item.get("kind")
             if unattended:
+                if awaits_second_look(item):
+                    return False        # verify's next pass, not a person's
                 why = unattended_ok(item)
                 if why:
                     item.update(auto=False, note=why)
@@ -653,6 +825,8 @@ class _Pass:
                     kind, undo = row.get("kind"), row.get("undo") or {}
                     if kind == "expire":
                         _undo_expire(undo)
+                    elif kind == "merge":
+                        _undo_merge(undo)
                     elif kind == "move_facts":
                         _undo_move(undo, item_id)
                     elif kind == "alias":
@@ -676,11 +850,58 @@ class _Pass:
             self.counts["undone"] += 1
 
 
-def _auto_candidate(item):
-    """A pending item an armed pass looks at: an expire marked ``auto``. One
-    ``unattended_ok`` refuses (an older file's superseded item, say) is turned
-    over to a person, its ``auto`` cleared, not left looking automatic."""
-    return item.get("auto") is True and item.get("kind") == "expire"
+def _setting(config, key):
+    """A ``night_*`` setting: the runner's config, else the parameter's default
+    (a Ctx built by hand, in tests, carries only some)."""
+    return config.get(key, night_store.NIGHT_PARAMS[key])
+
+
+def _automatic(item):
+    """A pending item an armed pass looks at: a retirement or a merge marked
+    ``auto``. One ``unattended_ok`` refuses is turned over to a person, its
+    ``auto`` cleared, not left looking automatic; one with no second look
+    yet is left as it is."""
+    return item.get("auto") is True and item.get("kind") in RETIRES
+
+
+def paused_why(journal, now, config):
+    """'' when unattended changes may run, else the sentence saying why not.
+
+    ``regret``: facts retired because another covers them (restated,
+    superseded, merged) whose claim was filed again as new in the last
+    ``night_regret_days`` (``facts.returned``): had a fact still covered it,
+    ``add_facts`` would have refused it. ``unattended``: the facts retired
+    with nobody involved in the same window, from the journal (a merge counts
+    two; a row without ``unattended: true`` counts as a person's). Paused
+    while ``regret`` reaches ``night_regret_min``, or ``night_regret_share``
+    of ``unattended`` when that is more; it clears by itself as the returns
+    age out of the window.
+    """
+    days = float(_setting(config, "night_regret_days"))
+    since = now - timedelta(days=days)
+    regret = [r for r in facts.returned(since=since)
+              if r.get("reason") in facts.COVERED_REASONS]
+    unattended = 0
+    for r in journal:
+        t = _when(r.get("t"))
+        if r.get("op") == "apply" and r.get("unattended") is True and t and t >= since:
+            unattended += RETIRES.get(r.get("kind"), 1)
+    need = max(float(_setting(config, "night_regret_min")),
+               float(_setting(config, "night_regret_share")) * unattended)
+    if not regret or len(regret) < need:
+        return ""
+    n = len(regret)
+    return (f"automatic changes paused: {_plural(n, 'retired fact')} "
+            f"{'was' if n == 1 else 'were'} filed again in the last {days:g} days")
+
+
+def _active_counts(sd):
+    """``{entity (casefolded): active facts}`` for the entities of the pending
+    automatic items, counted once when the pass begins: the share cap is of
+    what an entity had then, not of what is left after each retirement."""
+    names = {str(i.get("entity") or "") for _, i in proposals.all_items(sd, status="pending")
+             if _automatic(i)}
+    return {n.casefold(): len(facts.rows(n, include_retired=False)) for n in names if n}
 
 
 def _plural(n, word, many=None):
@@ -704,6 +925,35 @@ def _other_vault(ctx):
         return (f"the memory tools write to {a} but tonight's snapshot is of {b}; "
                 "nothing applied")
     return ""
+
+
+def _unattended(run_, sd, active, config):
+    """Carry out the pending automatic items ``unattended_ok`` lets through,
+    within the caps; returns how many the caps held back (they stay pending
+    and automatic for the next pass)."""
+    per_entity = int(_setting(config, "night_auto_per_entity"))
+    per_night = int(_setting(config, "night_auto_per_night"))
+    share = float(_setting(config, "night_auto_max_share"))
+    total, per, capped = run_.unattended_today(), Counter(), 0
+    items = [p for p in proposals.all_items(sd, status="pending") if _automatic(p[1])]
+    # Retirements first: a merge may retire the survivor they name.
+    items.sort(key=lambda p: p[1].get("kind") == "merge")
+    for name, item in items:
+        if awaits_second_look(item):
+            continue
+        if unattended_ok(item):                 # turned over to a person, not capped
+            run_.apply(name, item["id"], "pending", unattended=True)
+            continue
+        ent = str(item.get("entity") or "").casefold()
+        n = RETIRES[item["kind"]]
+        if (total + n > per_night or per[ent] + n > per_entity
+                or per[ent] + n > math.floor(share * active.get(ent, 0))):
+            capped += 1
+            continue
+        if run_.apply(name, item["id"], "pending", unattended=True):
+            total += n
+            per[ent] += n
+    return capped
 
 
 def run(ctx):
@@ -730,6 +980,8 @@ def run(ctx):
         run_.notes.append(f"unreadable proposal files left alone: {', '.join(bad)}")
         ctx.log(f"WARNING unreadable proposal files: {', '.join(bad)}")
 
+    active = _active_counts(sd) if armed else {}
+
     # 1. Undo, newest change first.
     wanted = proposals.all_items(sd, status="undo_requested")
 
@@ -743,30 +995,24 @@ def run(ctx):
     for name, item in proposals.all_items(sd, status="approved"):
         run_.apply(name, item["id"], "approved")
 
-    # 3. Armed: automatic retirements, capped per local date.
-    capped = 0
+    # 3. Armed: what may run unattended, retirements before merges, capped.
+    capped, paused, look, you = 0, "", 0, 0
     if armed:
-        total, per = run_.unattended_today()
-        for name, item in proposals.all_items(sd, status="pending"):
-            if not _auto_candidate(item):
-                continue
-            if unattended_ok(item):             # turned over to a person, not capped
-                run_.apply(name, item["id"], "pending", unattended=True)
-                continue
-            ent = str(item.get("entity", "")).casefold()
-            if total >= CAP_PER_DAY or per[ent] >= CAP_PER_ENTITY:
-                capped += 1
-                continue
-            if run_.apply(name, item["id"], "pending", unattended=True):
-                total += 1
-                per[ent] += 1
-
-    waiting = [it for _, it in proposals.all_items(sd, status="pending")
-               if not (armed and _auto_candidate(it))]
+        paused = paused_why(run_.journal, run_.now(), ctx.config)
+        if paused:
+            ctx.log(f"WARNING {paused}")
+        else:
+            capped = _unattended(run_, sd, active, ctx.config)
+    pending = [it for _, it in proposals.all_items(sd, status="pending")]
+    if armed:
+        look = sum(1 for it in pending if awaits_second_look(it))
+        you = sum(1 for it in pending if not awaits_second_look(it) and not _automatic(it))
     c = run_.counts
     parts = []
     if c["applied_expire"]:
         parts.append(f"retired {_plural(c['applied_expire'], 'fact')}")
+    if c["applied_merge"]:
+        parts.append(f"merged {c['applied_merge']}")
     if c["applied_move_facts"]:
         parts.append(f"made {_plural(c['applied_move_facts'], 'move')}")
     if c["applied_alias"]:
@@ -780,12 +1026,21 @@ def run(ctx):
         parts.append(f"refused {c['refused']}")
     if c["undo_stopped"]:
         parts.append(f"{_plural(c['undo_stopped'], 'undo')} stopped part-way")
-    if waiting:
-        parts.append(f"{_plural(len(waiting), 'item waits', 'items wait')} for review")
-    report = ", ".join(parts)
+    if armed:
+        # Counts only: this reaches the morning's line and Alfie's context.
+        tail = [paused]
+        if look:
+            tail.append(f"{look} {'waits' if look == 1 else 'wait'} for a second look")
+        if you:
+            tail.append(f"{you} {'waits' if you == 1 else 'wait'} for you")
+        report = "; ".join(x for x in [", ".join(parts)] + tail if x)
+    else:
+        if pending:
+            parts.append(f"{_plural(len(pending), 'item waits', 'items wait')} for review")
+        report = ", ".join(parts)
     summary = report or "nothing to apply"
     if capped:
-        summary += f"; {capped} automatic held by today's caps"
+        summary += f"; {capped} automatic held by the caps"
     if c["held"]:
         summary += f"; {c['held']} automatic turned over to a person"
     if not armed:

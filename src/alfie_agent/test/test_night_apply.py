@@ -3,13 +3,13 @@
 import json
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from alfie_agent import entities, night
-from alfie_agent.night_jobs import apply, consolidate, proposals
+from alfie_agent import entities, night, night_store
+from alfie_agent.night_jobs import apply, consolidate, proposals, verify
 from alfie_agent.tools import facts, memory_tools, vault
 
 LA = ZoneInfo("America/Los_Angeles")
@@ -33,13 +33,14 @@ def put(entity, category, rows):
                 facts.render_fact_file(entity, category, keep, "2026-12-17T00:00:00+00:00"))
 
 
-def ctx(root, mode="plan", snapshot=True):
+def ctx(root, mode="plan", snapshot=True, clock=None, **config):
     if snapshot:
         snap = root / "state" / "snapshots" / "2026-12-18" / "facts" / "Danny"
         snap.mkdir(parents=True, exist_ok=True)
         (snap / "Danny-general.md").write_text("---\ntype: facts\n---\n")
     return night.Ctx(vault=root, state_dir=root / "state", night="2026-12-18",
-                     config={"night_consolidate_mode": mode}, state={}, clock=lambda: NOW)
+                     config={"night_consolidate_mode": mode, **config}, state={},
+                     clock=clock or (lambda: NOW))
 
 
 def propose(root, *items, status="pending", name="2026-12-18"):
@@ -73,10 +74,41 @@ DINO = [("pref-001", "Danny's favorite dinosaur is the Rontosaurus.", "12-03"),
 
 def expire(fid="pref-001", text=DINO[0][1], reason="superseded", by="preference/pref-003",
            by_fact=DINO[2][1], auto=True, entity="Danny", category="preference",
-           basis="model"):
-    return {"kind": "expire", "auto": auto, "entity": entity, "category": category,
-            "fact_id": fid, "fact": text, "reason": reason, "by": by, "by_fact": by_fact,
-            "basis": basis}
+           basis="model", verdict=None):
+    row = {"kind": "expire", "auto": auto, "entity": entity, "category": category,
+           "fact_id": fid, "fact": text, "reason": reason, "by": by, "by_fact": by_fact,
+           "basis": basis}
+    if verdict:
+        row["verify"] = {"verdict": verdict, "answer": verdict.upper(), "why": "",
+                         "at": "2026-12-18T02:50:00-08:00", "tries": 1}
+    return row
+
+
+def agreed(**kw):
+    """An expire item the second look agreed with (``verify`` set ``auto``)."""
+    return expire(verdict="agree", **{"auto": True, **kw})
+
+
+# A made-up person; each pair below differs in a detail the other lacks.
+ZOE = [("fact-001", "Zoe plays the violin.", "12-01"),
+       ("fact-002", "Zoe plays in the school orchestra.", "12-02"),
+       ("fact-003", "Zoe is in the school orchestra.", "12-01"),
+       ("fact-004", "Zoe waved at Alfie this morning.", "12-03"),
+       ("fact-005", "Zoe's kite is red.", "12-01"),
+       ("fact-006", "Zoe's kite is blue now.", "12-05"),
+       ("fact-007", "Zoe likes tea.", "12-01"),
+       ("fact-008", "Zoe likes green tea.", "12-06"),
+       ("fact-009", "Zoe has a brother.", "12-01"),
+       ("fact-010", "Zoe has a younger brother.", "12-06")]
+MERGED = "Zoe plays the violin in the school orchestra."
+
+
+def merge(text=MERGED, auto=True, first=ZOE[0], second=ZOE[1], basis="verify"):
+    return {"kind": "merge", "auto": auto, "entity": "Zoe",
+            "sources": [{"handle": f"general/{first[0]}", "fact": first[1]},
+                        {"handle": f"general/{second[0]}", "fact": second[1]}],
+            "category": "general", "text": text, "reason": "merged", "basis": basis,
+            "from_item": "2026-12-18-001", "note": ""}
 
 
 # --- what runs when ----------------------------------------------------------------------
@@ -99,15 +131,15 @@ def test_plan_mode_applies_only_what_a_person_approved(v):
 
 def test_armed_applies_automatic_retirements(v):
     put("Danny", "preference", DINO)
-    ids = propose(v, expire(reason="restated"),
+    ids = propose(v, agreed(reason="restated"),
                   expire("pref-002", DINO[1][1], "not_durable", None, None, auto=False))
     res = apply.run(ctx(v, "armed"))
     assert item(v, ids[0])["status"] == "applied"
-    assert item(v, ids[1])["status"] == "pending"       # not durable waits for a person
+    assert item(v, ids[1])["status"] == "pending"       # no second look yet
     f = fact("Danny", "preference", "pref-001")
     assert f["superseded_by"] == "preference/pref-003"
     assert f["expired_reason"] == f"restated ({ids[0]})"
-    assert res.report == "retired 1 fact, 1 item waits for review"
+    assert res.report == "retired 1 fact; 1 waits for a second look"
     assert [r["op"] for r in journal(v)] == ["begin", "apply"]
     rows = applied_rows(v)
     assert rows[0]["item"] == ids[0] and rows[0]["unattended"] is True
@@ -117,28 +149,38 @@ def test_armed_applies_automatic_retirements(v):
 COLOURS = ["red", "blue", "green", "yellow", "black", "white", "pink", "brown"]
 
 
-def test_armed_caps_per_entity_and_per_day(v):
+def test_armed_caps_per_entity_and_per_night(v):
     # Words, not numbers: a number on one side only is never unattended.
     for n in range(8):
         put(f"Person{n}", "general",
             [(f"fact-{i:03d}", f"Person{n} owns a {COLOURS[i - 1]} thing.", f"12-{i:02d}")
              for i in range(1, 9)] + [("fact-020", f"Person{n} owns many things.", "12-20")])
     for n in range(8):
-        propose(v, *[expire(f"fact-{i:03d}", f"Person{n} owns a {COLOURS[i - 1]} thing.",
-                            "restated",
-                            "general/fact-020", f"Person{n} owns many things.",
+        propose(v, *[agreed(fid=f"fact-{i:03d}", text=f"Person{n} owns a {COLOURS[i - 1]} thing.",
+                            reason="restated", by="general/fact-020",
+                            by_fact=f"Person{n} owns many things.",
                             entity=f"Person{n}", category="general") for i in range(1, 9)])
-    res = apply.run(ctx(v, "armed"))
+    caps = {"night_auto_per_entity": 3, "night_auto_per_night": 20, "night_auto_max_share": 1}
+    res = apply.run(ctx(v, "armed", **caps))
     done = proposals.all_items(v / "state", status="applied")
-    assert len(done) == apply.CAP_PER_DAY
+    assert len(done) == 20
     per = {}
     for _, it in done:
         per[it["entity"]] = per.get(it["entity"], 0) + 1
-    assert max(per.values()) == apply.CAP_PER_ENTITY
-    assert res.partial and "held by today's caps" in res.summary
+    assert max(per.values()) == 3
+    assert res.partial and "44 automatic held by the caps" in res.summary
+    # Held back, not turned over: still pending and automatic.
+    assert all(it["auto"] for _, it in proposals.all_items(v / "state", status="pending"))
     # A second run on the same local date (a hand run of night/run) adds none.
-    apply.run(ctx(v, "armed"))
-    assert len(proposals.all_items(v / "state", status="applied")) == apply.CAP_PER_DAY
+    apply.run(ctx(v, "armed", **caps))
+    assert len(proposals.all_items(v / "state", status="applied")) == 20
+
+
+def test_the_settings_default_to_the_parameters():
+    for key in ("night_auto_per_entity", "night_auto_per_night", "night_auto_max_share",
+                "night_regret_days", "night_regret_min", "night_regret_share"):
+        assert apply._setting({}, key) is not None
+    assert apply._setting({"night_auto_per_entity": 2}, "night_auto_per_entity") == 2
 
 
 def test_approved_items_are_not_capped(v):
@@ -425,15 +467,6 @@ def test_a_move_of_facts_none_still_there_is_refused(v):
     assert not facts.retired(fact("User", "general", "fact-001"))
 
 
-def test_an_automatic_move_never_runs_unattended(v):
-    put("User", "general", [("fact-001", "The user likes Diet Coke.", "11-01")])
-    put("Alan", "general", [("fact-001", "Alan builds robots.", "11-03")])
-    item_id = propose(v, {"kind": "move_facts", "auto": True, "src": "User", "dst": "Alan",
-                          "fact_ids": None})[0]
-    apply.run(ctx(v, "armed"))
-    assert item(v, item_id)["status"] == "pending"
-
-
 def test_alias_and_its_undo(v):
     put("Alan", "general", [("fact-001", "Alan builds robots.", "11-03")])
     entities.note_candidate("Allen")
@@ -533,26 +566,45 @@ def test_the_journal_survives_a_torn_last_line(v):
     assert json.loads(lines[-1])["item"] == item_id
 
 
-# --- review fixes: unattended only for plainly related facts ---------------------------------
+# --- the unattended rule: the model-less pass, or two looks that agree ------------------------
 
 ALLERGY = [("fact-001", "Alan is allergic to penicillin.", "12-01"),
            ("fact-002", "Alan plays jazz piano.", "12-05")]
 
 
-def unrelated(auto=True, basis="model"):
+def unrelated(auto=True, basis="model", verdict=None):
     return expire("fact-001", ALLERGY[0][1], "restated", "general/fact-002", ALLERGY[1][1],
-                  auto=auto, entity="Alan", category="general", basis=basis)
+                  auto=auto, entity="Alan", category="general", basis=basis, verdict=verdict)
 
 
-def test_an_unrelated_pair_is_never_retired_unattended(v):
+def test_an_automatic_item_with_no_second_look_waits_for_it(v):
+    """An older file's item consolidate marked automatic: verify's next pass
+    looks at it; it is neither applied nor turned over to a person."""
     put("Alan", "general", ALLERGY)
-    item_id = propose(v, unrelated())[0]       # marked auto, as an older file might
+    item_id = propose(v, unrelated())[0]
     res = apply.run(ctx(v, "armed"))
     got = item(v, item_id)
-    assert got["status"] == "pending" and got["auto"] is False
-    assert "shares 0 content words" in got["note"]
+    assert got["status"] == "pending" and got["auto"] is True and got["note"] == ""
+    assert not facts.retired(fact("Alan", "general", "fact-001")) and not journal(v)
+    assert res.report == "1 waits for a second look"
+    assert "turned over" not in res.summary
+
+
+@pytest.mark.parametrize("verdict,tries", [("disagree", 1), ("merge", 1), ("unclear", 1),
+                                           ("unclear", 2)])
+def test_only_an_agreeing_second_look_runs(v, verdict, tries):
+    put("Alan", "general", ALLERGY)
+    row = unrelated(verdict=verdict)
+    row["verify"]["tries"] = tries
+    item_id = propose(v, row)[0]
+    apply.run(ctx(v, "armed"))
+    got = item(v, item_id)
+    assert got["status"] == "pending"
     assert not facts.retired(fact("Alan", "general", "fact-001"))
-    assert "turned over to a person" in res.summary
+    if verdict == "unclear" and tries < verify.MAX_TRIES:   # asked again, not a person's yet
+        assert got["auto"] is True
+    else:
+        assert got["auto"] is False and f"did not agree ({verdict})" in got["note"]
 
 
 def test_a_person_may_still_approve_an_unrelated_pair(v):
@@ -562,70 +614,78 @@ def test_a_person_may_still_approve_an_unrelated_pair(v):
     assert item(v, item_id)["status"] == "applied"
 
 
-# --- superseded is for a person; restated only when little is lost ---------------------------
-
-def test_a_superseded_item_never_runs_unattended(v):
+@pytest.mark.parametrize("reason,fid,text,by,by_fact", [
+    ("superseded", "pref-001", DINO[0][1], "preference/pref-003", DINO[2][1]),
+    ("not_durable", "pref-002", DINO[1][1], None, None),
+    ("restated", "pref-001", DINO[0][1], "preference/pref-003", DINO[2][1]),
+])
+def test_each_reason_runs_once_the_second_look_agrees(v, reason, fid, text, by, by_fact):
     put("Danny", "preference", DINO)
-    item_id = propose(v, expire())[0]          # superseded, marked auto by hand
-    res = apply.run(ctx(v, "armed"))
-    got = item(v, item_id)
-    assert got["status"] == "pending" and got["auto"] is False
-    assert got["note"] == "superseded: a person decides"
-    assert not facts.retired(fact("Danny", "preference", "pref-001"))
-    assert not journal(v) and "turned over to a person" in res.summary
-
-
-def test_a_person_may_still_approve_a_superseded_item(v):
-    put("Danny", "preference", DINO)
-    item_id = propose(v, expire(auto=False), status="approved")[0]
+    item_id = propose(v, agreed(fid=fid, text=text, reason=reason, by=by, by_fact=by_fact))[0]
     apply.run(ctx(v, "armed"))
     assert item(v, item_id)["status"] == "applied"
-    assert fact("Danny", "preference", "pref-001")["expired_reason"] == f"superseded ({item_id})"
+    assert fact("Danny", "preference", fid)["expired_reason"] == f"{reason} ({item_id})"
+    assert applied_rows(v)[0]["unattended"] is True
 
 
-LUNCH = [("fact-001", "The user knows a person named Lisa and plays cards with her.", "12-01"),
-         ("fact-002", "The user knows people named Danny and Lisa.", "12-05")]
-
-
-def test_a_restated_fact_holding_three_words_more_goes_to_a_person(v):
-    put("User", "general", LUNCH)
-    item_id = propose(v, expire("fact-001", LUNCH[0][1], "restated", "general/fact-002",
-                                LUNCH[1][1], entity="User", category="general"))[0]
+def test_an_agreed_superseded_item_still_needs_the_newer_survivor(v):
+    put("Danny", "preference", DINO)
+    item_id = propose(v, agreed(fid="pref-003", text=DINO[2][1], by="preference/pref-001",
+                                by_fact=DINO[0][1]))[0]
     apply.run(ctx(v, "armed"))
-    got = item(v, item_id)
-    assert got["status"] == "pending" and got["auto"] is False
-    assert "holds 3 words its survivor lacks (goes, lunch, person)" in got["note"]
-    assert not facts.retired(fact("User", "general", "fact-001"))
+    assert item(v, item_id)["status"] == "refused" and "not newer" in item(v, item_id)["note"]
 
 
-def test_a_restated_fact_holding_two_words_more_runs(v):
-    put("Danny", "general", [("fact-001", "Danny likes space, planets and black holes.",
-                              "12-01"),
-                             ("fact-002", "Danny likes space and holes and robots.", "12-05")])
-    item_id = propose(v, expire("fact-001", "Danny likes space, planets and black holes.",
-                                "restated", "general/fact-002",
-                                "Danny likes space and holes and robots.", category="general"))[0]
-    apply.run(ctx(v, "armed"))
-    assert item(v, item_id)["status"] == "applied"
+LUNCH_GONE = "Zoe knows a person named Omar and plays cards with him."
+LUNCH_KEPT = "Zoe knows people named Priya and Omar."
 
 
 @pytest.mark.parametrize("change,why", [
-    ({}, "superseded: a person decides"),
-    ({"reason": "restated", "text": LUNCH[0][1], "by_fact": LUNCH[1][1], "entity": "User"},
-     "holds 3 words its survivor lacks"),
-    ({"reason": "restated", "text": ALLERGY[0][1], "by_fact": ALLERGY[1][1],
-      "entity": "Alan"}, "shares 0 content words"),
-    ({"reason": "restated"}, ""),
-    ({"reason": "restated", "text": "Alan is allergic to tree nuts.",
+    ({}, "the second look did not agree (none yet)"),
+    ({"verdict": "agree"}, ""),
+    ({"verdict": "agree", "reason": "restated"}, ""),
+    ({"verdict": "agree", "reason": "not_durable", "by": None, "by_fact": None}, ""),
+    ({"verdict": "agree", "reason": "placeholder"}, "placeholder: a person decides"),
+    ({"verdict": "agree", "auto": False}, "not marked automatic"),
+    ({"verdict": "disagree"}, "did not agree (disagree)"),
+    # The second look stands for the word counts, not for the hard vetoes.
+    ({"verdict": "agree", "reason": "restated", "text": LUNCH_GONE, "by_fact": LUNCH_KEPT,
+      "entity": "Zoe"}, ""),
+    ({"verdict": "agree", "reason": "restated", "text": "Alan is allergic to tree nuts.",
       "by_fact": "Alan is not allergic to tree nuts.", "entity": "Alan"}, "only one says not"),
-    ({"reason": "restated", "text": "Danny is 6 years old.",
+    ({"verdict": "agree", "reason": "restated", "text": "Danny is 6 years old.",
       "by_fact": "Danny is 7 years old."}, "the numbers differ"),
-    ({"reason": "restated", "text": "The user's name is Alan.",
+    ({"verdict": "agree", "reason": "restated", "text": "The user's name is Alan.",
       "by_fact": "The user's name is probably Alan.", "entity": "User"}, "only one is hedged"),
+    ({"verdict": "agree", "reason": "superseded", "by_fact": ""}, "without the fact"),
 ])
 def test_unattended_ok_judges_from_the_texts(change, why):
     got = apply.unattended_ok(expire(**change))
     assert (why in got) if why else got == ""
+
+
+def test_a_veto_clears_auto_and_says_why(v):
+    put("Zoe", "general", [("fact-001", "Zoe has 2 cats.", "12-01"),
+                           ("fact-002", "Zoe has 3 cats.", "12-05")])
+    item_id = propose(v, agreed(fid="fact-001", text="Zoe has 2 cats.", reason="restated",
+                                by="general/fact-002", by_fact="Zoe has 3 cats.",
+                                entity="Zoe", category="general"))[0]
+    res = apply.run(ctx(v, "armed"))
+    got = item(v, item_id)
+    assert got["status"] == "pending" and got["auto"] is False
+    assert "the numbers differ" in got["note"]
+    assert "1 automatic turned over to a person" in res.summary
+    assert res.report == "1 waits for you"
+
+
+def test_an_automatic_move_never_runs_unattended_and_keeps_its_flag(v):
+    put("User", "general", [("fact-001", "The user likes Diet Coke.", "11-01")])
+    put("Alan", "general", [("fact-001", "Alan builds robots.", "11-03")])
+    item_id = propose(v, {"kind": "move_facts", "auto": True, "src": "User", "dst": "Alan",
+                          "fact_ids": None})[0]
+    assert apply.unattended_ok(item(v, item_id)) == "not a kind that runs unattended"
+    apply.run(ctx(v, "armed"))
+    assert item(v, item_id)["status"] == "pending"
 
 
 # --- a possessive is another subject (code review 2026-12-18) -------------------------------
@@ -642,9 +702,9 @@ def test_a_subject_shift_never_runs_unattended(entity, a, b):
         assert apply.unattended_ok(expire(text=gone, by_fact=keep, reason="restated",
                                           entity=entity, basis="same_claim")) == (
             "no longer the same claim")
-    # The model's: the fact about the person is never retired unattended for
-    # one about someone of theirs.
-    got = apply.unattended_ok(expire(text=a, by_fact=b, reason="restated", entity=entity))
+    # The model's, though both looks agreed: the fact about the person is
+    # never retired unattended for one about someone of theirs.
+    got = apply.unattended_ok(agreed(text=a, by_fact=b, reason="restated", entity=entity))
     assert "a person decides" in got
 
 
@@ -733,6 +793,10 @@ def setup_kind(v, kind):
         return (propose(v, {"kind": "move_facts", "auto": False, "src": "User", "dst": "Alan",
                             "fact_ids": None}, status="approved")[0],
                 lambda: facts.retired(fact("User", "general", "fact-001")))
+    if kind == "merge":
+        put("Zoe", "general", ZOE[:2])
+        return (propose(v, merge(), status="approved")[0],
+                lambda: facts.retired(fact("Zoe", "general", "fact-002")))
     if kind == "alias":
         put("Alan", "general", [("fact-001", "Alan builds robots.", "11-03")])
         return (propose(v, {"kind": "alias", "auto": False, "alias": "Allen",
@@ -744,7 +808,7 @@ def setup_kind(v, kind):
             lambda: ENTRIES[1] not in memory_tools.read_entries())
 
 
-KIND_NAMES = ["expire", "move_facts", "alias", "memory_md"]
+KIND_NAMES = ["expire", "merge", "move_facts", "alias", "memory_md"]
 
 
 @pytest.mark.parametrize("kind", KIND_NAMES)
@@ -947,3 +1011,273 @@ def test_a_renamed_category_file_refuses(v):
     apply.run(ctx(v))
     assert item(v, item_id)["status"] == "refused"
     assert "Danny-prefs.md" in item(v, item_id)["note"]
+
+
+# --- merge: one fact for two -------------------------------------------------------------
+
+def merged_fact():
+    return next(f for f in facts.rows("Zoe", include_retired=False) if f.get("merged_from"))
+
+
+def test_an_approved_merge_files_one_fact_and_retires_both(v):
+    put("Zoe", "general", ZOE[:2])
+    item_id = propose(v, merge(auto=False), status="approved")[0]
+    res = apply.run(ctx(v))
+    assert item(v, item_id)["status"] == "applied"
+    m = merged_fact()
+    handle = f"general/{m['id']}"
+    assert m["fact"] == MERGED and m["provenance"] == "ALFIE_NIGHT"
+    assert m["merged_from"] == ["general/fact-001", "general/fact-002"]
+    for fid in ("fact-001", "fact-002"):
+        f = fact("Zoe", "general", fid)
+        assert f["expired_reason"] == "merged" and f["superseded_by"] == handle
+    assert res.report == "merged 1"
+    row = applied_rows(v)[0]
+    assert row["kind"] == "merge" and row["undo"]["merged"] == handle
+    assert row["unattended"] is False
+
+
+@pytest.mark.parametrize("change,why", [
+    ({"text": "Zoe plays the violin in the big school orchestra."}, "adds 'big'"),
+    ({"text": "Zoe plays in the school orchestra."}, "loses"),
+    ({"second": ("fact-002", "Zoe plays in a school orchestra.", "")}, "changed since"),
+    ({"second": ("fact-009", "Zoe has a brother.", "")}, "not on file"),
+    ({"second": ZOE[0]}, "not a complete merge item"),
+])
+def test_a_merge_that_does_not_hold_is_refused_and_changes_nothing(v, change, why):
+    put("Zoe", "general", ZOE[:2])
+    before = (v / facts._rel("Zoe", "general")).read_bytes()
+    item_id = propose(v, merge(**change), status="approved")[0]
+    apply.run(ctx(v))
+    got = item(v, item_id)
+    assert got["status"] == "refused" and why in got["note"]
+    assert (v / facts._rel("Zoe", "general")).read_bytes() == before
+    assert not journal(v)
+
+
+def test_a_merge_a_third_fact_already_says_is_refused(v):
+    put("Zoe", "general", ZOE[:2] + [("fact-011", "Zoe plays the violin in the school "
+                                                  "orchestra on Fridays.", "12-07")])
+    item_id = propose(v, merge(), status="approved")[0]
+    apply.run(ctx(v))
+    assert "general/fact-011 already says it" in item(v, item_id)["note"]
+
+
+def test_a_merge_whose_source_was_retired_is_refused(v):
+    put("Zoe", "general", ZOE[:2])
+    facts.expire_fact("Zoe", "general", "fact-002", reason="by hand")
+    item_id = propose(v, merge(), status="approved")[0]
+    apply.run(ctx(v))
+    assert "general/fact-002 is no longer active" in item(v, item_id)["note"]
+
+
+def test_an_automatic_merge_needs_the_guard_and_the_second_look(v):
+    assert apply.unattended_ok(merge()) == ""
+    assert "a person decides" in apply.unattended_ok(merge(basis="model"))
+    assert "adds 'big'" in apply.unattended_ok(
+        merge(text="Zoe plays the violin in the big school orchestra."))
+    assert apply.unattended_ok(merge(auto=False)) == "not marked automatic"
+
+
+def test_a_merge_cut_off_after_one_source_is_finished_and_undone(v, monkeypatch):
+    put("Zoe", "general", ZOE[:2])
+    item_id = propose(v, merge(), status="approved")[0]
+    real, calls = facts.expire_fact, []
+
+    def cut_after_one(*a, **k):
+        calls.append(a)
+        if len(calls) > 1:
+            raise PowerCut()              # merged fact filed, one source retired
+        return real(*a, **k)
+    with monkeypatch.context() as m:
+        m.setattr(facts, "expire_fact", cut_after_one)
+        with pytest.raises(PowerCut):
+            apply.run(ctx(v))
+    assert facts.retired(fact("Zoe", "general", "fact-001"))
+    assert not facts.retired(fact("Zoe", "general", "fact-002"))
+    apply.run(ctx(v))
+    got = item(v, item_id)
+    assert got["status"] == "applied" and got["note"] == "found applied"
+    assert facts.retired(fact("Zoe", "general", "fact-002"))
+    assert len([f for f in facts.rows("Zoe") if f.get("merged_from")]) == 1   # not twice
+    proposals.update(v / "state", item_id, status="undo_requested")
+    apply.run(ctx(v))
+    assert item(v, item_id)["status"] == "undone"
+    assert [f["id"] for f in facts.rows("Zoe", include_retired=False)] == [
+        "fact-001", "fact-002"]
+
+
+def test_an_undo_of_a_merge_stops_on_a_source_retired_again(v):
+    put("Zoe", "general", ZOE[:2])
+    item_id = propose(v, merge(), status="approved")[0]
+    apply.run(ctx(v))
+    facts.restore_fact("Zoe", "general", "fact-002")
+    facts.expire_fact("Zoe", "general", "fact-002", reason="by hand")
+    proposals.update(v / "state", item_id, status="undo_requested")
+    apply.run(ctx(v))
+    got = item(v, item_id)
+    assert got["status"] == "applied" and "general/fact-002 was retired again" in got["note"]
+    # Nothing lost while it waits: the merged fact still stands.
+    assert merged_fact()["fact"] == MERGED
+
+
+# --- a whole armed pass --------------------------------------------------------------------
+
+def test_a_whole_armed_pass(v):
+    put("Zoe", "general", ZOE)
+    ids = propose(
+        v,
+        merge(),                                    # first in the file, applied last
+        agreed(fid="fact-003", text=ZOE[2][1], reason="restated", by="general/fact-002",
+               by_fact=ZOE[1][1], entity="Zoe", category="general"),
+        agreed(fid="fact-004", text=ZOE[3][1], reason="not_durable", by=None, by_fact=None,
+               entity="Zoe", category="general"),
+        agreed(fid="fact-005", text=ZOE[4][1], reason="superseded", by="general/fact-006",
+               by_fact=ZOE[5][1], entity="Zoe", category="general"),
+        expire(fid="fact-007", text=ZOE[6][1], reason="restated", by="general/fact-008",
+               by_fact=ZOE[7][1], entity="Zoe", category="general", auto=False,
+               verdict="disagree"),
+        expire(fid="fact-009", text=ZOE[8][1], reason="restated", by="general/fact-010",
+               by_fact=ZOE[9][1], entity="Zoe", category="general"))
+    res = apply.run(ctx(v, "armed"))
+    status = {i: item(v, i)["status"] for i in ids}
+    assert [status[i] for i in ids] == ["applied"] * 4 + ["pending", "pending"]
+    # Retirements went first: the restated item's survivor was still active.
+    order = [r["item"] for r in applied_rows(v)]
+    assert order == ids[1:4] + [ids[0]]
+    assert fact("Zoe", "general", "fact-003")["superseded_by"] == "general/fact-002"
+    assert fact("Zoe", "general", "fact-002")["expired_reason"] == "merged"
+    assert item(v, ids[4])["auto"] is False             # the disagree, left alone
+    assert item(v, ids[5])["auto"] is True              # no second look yet
+    assert all(r["unattended"] is True for r in applied_rows(v))
+    assert res.report == "retired 3 facts, merged 1; 1 waits for a second look; 1 waits for you"
+    active = {f["fact"] for f in facts.rows("Zoe", include_retired=False)}
+    assert active == {MERGED, ZOE[5][1], ZOE[6][1], ZOE[7][1], ZOE[8][1], ZOE[9][1]}
+    # The merge undone afterwards: both sources back, the merged fact retired.
+    proposals.update(v / "state", ids[0], status="undo_requested")
+    res = apply.run(ctx(v, "armed"))
+    assert item(v, ids[0])["status"] == "undone"
+    assert res.report.startswith("undid 1 change")
+    gone = next(f for f in facts.rows("Zoe") if f.get("merged_from"))
+    assert facts.retired(gone) and gone["expired_reason"] == "undone"
+    for fid in ("fact-001", "fact-002"):
+        assert not facts.retired(fact("Zoe", "general", fid))
+    # The undo is not refiled by the next pass: the item is done.
+    apply.run(ctx(v, "armed"))
+    assert item(v, ids[0])["status"] == "undone"
+
+
+def test_an_entity_loses_at_most_its_share_in_one_pass(v):
+    put("Zoe", "general", ZOE[:4])                  # 4 active: at most 2 go
+    ids = propose(v, *[agreed(fid=f, text=t, reason="not_durable", by=None, by_fact=None,
+                              entity="Zoe", category="general") for f, t, _ in ZOE[:3]])
+    res = apply.run(ctx(v, "armed"))
+    assert [item(v, i)["status"] for i in ids] == ["applied", "applied", "pending"]
+    assert item(v, ids[2])["auto"] is True and "1 automatic held by the caps" in res.summary
+    # The next pass counts again: 2 active, so 1 may go; with 1 left, none.
+    apply.run(ctx(v, "armed"))
+    assert item(v, ids[2])["status"] == "applied"
+    assert apply._active_counts(v / "state") == {}
+    assert len(facts.rows("Zoe", include_retired=False)) == 1
+
+
+def test_a_merge_counts_as_two_for_the_caps(v):
+    put("Zoe", "general", ZOE)
+    ids = propose(v, merge(),
+                  agreed(fid="fact-004", text=ZOE[3][1], reason="not_durable", by=None,
+                         by_fact=None, entity="Zoe", category="general"))
+    apply.run(ctx(v, "armed", night_auto_per_entity=2))
+    assert [item(v, i)["status"] for i in ids] == ["pending", "applied"]
+
+
+# --- the pause rule ------------------------------------------------------------------------
+
+def came_back(entity, n, reason="restated (2026-12-01-001)", days_ago=2):
+    """``n`` facts of ``entity`` retired as covered and then filed again."""
+    back = (NOW - timedelta(days=days_ago)).astimezone(timezone.utc).isoformat()
+    rows = [{"id": f"fact-{i:03d}", "fact": f"{entity} owns a {COLOURS[i]} thing.",
+             "confidence": 0.8, "created_at": "2026-11-01T12:00:00+00:00",
+             "provenance": "ALFIE_VOICE", "expired_at": "2026-11-20T12:00:00+00:00",
+             "expired_reason": reason, "superseded_by": "general/fact-099",
+             "returned_at": [back], "returned_as": "general/fact-100", "invalid_at": None}
+            for i in range(n)]
+    vault.write(facts._rel(entity, "general"),
+                facts.render_fact_file(entity, "general", rows, "2026-12-17T00:00:00+00:00"))
+
+
+def unattended_rows(root, n, days_ago=3):
+    t = (NOW - timedelta(days=days_ago)).isoformat(timespec="seconds")
+    for i in range(n):
+        night_store.append_jsonl(root / "state" / apply.APPLIED_FILE,
+                                 {"t": t, "op": "apply", "item": f"x-{i:03d}", "kind": "expire",
+                                  "unattended": True})
+
+
+def a_pending_agreed_item(v):
+    put("Danny", "preference", DINO)
+    return propose(v, agreed(fid="pref-002", text=DINO[1][1], reason="not_durable", by=None,
+                             by_fact=None))[0]
+
+
+def test_three_returns_pause_unattended_changes(v):
+    came_back("Omar", 3)
+    item_id = a_pending_agreed_item(v)
+    approved = propose(v, expire(auto=False), status="approved")[0]
+    res = apply.run(ctx(v, "armed"))
+    assert item(v, item_id)["status"] == "pending" and item(v, item_id)["auto"] is True
+    assert item(v, approved)["status"] == "applied"          # a person's still runs
+    why = "automatic changes paused: 3 retired facts were filed again in the last 14 days"
+    assert why in res.report and why in res.summary
+
+
+def test_below_the_threshold_nothing_pauses(v):
+    came_back("Omar", 2)
+    item_id = a_pending_agreed_item(v)
+    res = apply.run(ctx(v, "armed"))
+    assert item(v, item_id)["status"] == "applied" and "paused" not in res.summary
+
+
+def test_the_threshold_grows_with_what_ran_unattended(v):
+    came_back("Omar", 4)
+    unattended_rows(v, 40)          # 10 % of 40 is 4: exactly at the threshold
+    assert apply.paused_why(journal(v), NOW, {}).startswith("automatic changes paused: 4")
+    unattended_rows(v, 1)           # 4.1 needed now
+    assert apply.paused_why(journal(v), NOW, {}) == ""
+    # Rows outside the window do not count.
+    unattended_rows(v, 60, days_ago=20)
+    assert apply.paused_why(journal(v), NOW, {}) == ""
+
+
+def test_an_empty_journal_pauses_at_the_minimum(v):
+    came_back("Omar", 3)
+    assert not journal(v)
+    assert "3 retired facts were filed again" in apply.paused_why([], NOW, {})
+    assert apply.paused_why([], NOW, {"night_regret_min": 4}) == ""
+
+
+def test_the_pause_clears_by_itself(v):
+    came_back("Omar", 3, days_ago=13)
+    item_id = a_pending_agreed_item(v)
+    assert apply.run(ctx(v, "armed")).summary.count("paused") == 1
+    assert item(v, item_id)["status"] == "pending"
+    later = NOW + timedelta(days=2)
+    apply.run(ctx(v, "armed", clock=lambda: later))
+    assert item(v, item_id)["status"] == "applied"
+
+
+def test_a_passing_moment_that_comes_back_is_no_regret(v):
+    came_back("Omar", 5, reason="not_durable (2026-12-01-001)")
+    assert apply.paused_why([], NOW, {}) == ""
+
+
+def test_a_retirement_filed_again_counts_as_returned(v):
+    """End to end: apply retires a fact unattended, the summarizer files the
+    same claim again, and the pause rule sees it."""
+    put("Zoe", "general", ZOE[:2])
+    item_id = propose(v, agreed(fid="fact-001", text=ZOE[0][1], reason="not_durable",
+                                by=None, by_fact=None, entity="Zoe", category="general"))[0]
+    apply.run(ctx(v, "armed"))
+    assert item(v, item_id)["status"] == "applied"
+    facts.add_facts("Zoe", "general", ["Zoe plays the violin."])
+    [row] = facts.returned()
+    assert row["handle"] == "general/fact-001" and row["reason"] == "not_durable"

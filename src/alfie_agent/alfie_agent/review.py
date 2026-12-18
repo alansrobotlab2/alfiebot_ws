@@ -2,9 +2,11 @@
 review — ``memory_review``: what the night jobs propose, for a person to decide.
 
 The night jobs write their proposals to ``<state_dir>/proposals/<name>.json``
-(``night_jobs/proposals.py``): retire this fact, move those, add an alias,
-drop a MEMORY.md line. This command shows them, sets their status (approve,
-reject, ask for an undo), builds the one-time cleanup of the legacy fact
+(``night_jobs/proposals.py``): retire this fact, merge two into one, move
+those, add an alias, drop a MEMORY.md line; the second look (``verify``)
+notes on each retirement whether it agrees. This command shows them, sets
+their status (approve, reject, ask for an undo), lists what was decided with
+nobody involved (``log``), builds the one-time cleanup of the legacy fact
 folders (``migrate``), says how the last night pass went (``status``) and
 turns a job the runner turned off back on (``enable``)::
 
@@ -13,6 +15,7 @@ turns a job the runner turned off back on (``enable``)::
     memory_review approve <id>... | --file F | --entity E [--kind K] [--reason R] [--yes]
     memory_review reject  <id>... | --file F | --entity E [--kind K] [--reason R] [--yes]
     memory_review undo <id>... | --file F [--yes]
+    memory_review log [--days N] [--returned]
     memory_review migrate [--dry-run] [--user-to NAME]
     memory_review status
     memory_review enable <job>
@@ -33,13 +36,14 @@ Exit codes: 0 done, 1 nothing matched (or a file is corrupt), 2 usage error.
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
-from alfie_agent import entities, night_store
+from alfie_agent import claims, entities, night_store
 from alfie_agent.night_jobs import apply, proposals
 from alfie_agent.tools import facts, vault
 
@@ -50,15 +54,17 @@ MEMORY_MD = "alfie/MEMORY.md"
 
 OK, NOTHING, USAGE = 0, 1, 2
 
-_KIND_WORDS = {"expire": "retire", "move_facts": "move", "alias": "alias",
+_KIND_WORDS = {"expire": "retire", "merge": "merge", "move_facts": "move", "alias": "alias",
                "memory_md": "MEMORY.md"}
 # What a person may type for --kind.
-_KIND_ARGS = {"expire": "expire", "retire": "expire", "move_facts": "move_facts",
-              "move": "move_facts", "alias": "alias", "memory_md": "memory_md",
-              "memory": "memory_md"}
+_KIND_ARGS = {"expire": "expire", "retire": "expire", "merge": "merge",
+              "move_facts": "move_facts", "move": "move_facts", "alias": "alias",
+              "memory_md": "memory_md", "memory": "memory_md"}
+_KIND_CHOICES = "retire, merge, move, alias or memory_md"
 _REASON_WORDS = {"restated": "restated by", "superseded": "superseded by",
                  "not_durable": "not worth keeping",
-                 "placeholder": "placeholder name"}
+                 "placeholder": "placeholder name",
+                 "merged": "merged into one"}
 _REASON_LONG = {"placeholder": "filed under a placeholder name, so it is about nobody in "
                                "particular",
                 "not_durable": "not worth keeping (passing, or not about anyone)"}
@@ -188,6 +194,8 @@ def _what(item, budget=None):
     kind = item.get("kind")
     if kind == "expire":
         return _cut(_what_expire(item, budget), budget)
+    if kind == "merge":
+        return _cut(_what_merge(item, budget), budget)
     if kind == "move_facts":
         why = _MOVE_WORDS.get(item.get("reason"), item.get("reason") or "")
         text = f"{item.get('src')} -> {item.get('dst')}  {_fact_count(item)}"
@@ -258,13 +266,64 @@ def _what_expire(item, budget):
     return f'{where} "{_clip(item.get("fact"), room)}"{tail}'
 
 
+def _sources(item):
+    """A merge item's sources as ``[(handle, text)]``, whatever their shape."""
+    out = []
+    for s in item.get("sources") or []:
+        if isinstance(s, dict):
+            out.append((str(s.get("handle") or "?"), _one_line(s.get("fact"))))
+    return out
+
+
+def _what_merge(item, budget):
+    """The two sources' ids and the merged text: the sources are in ``show``."""
+    ids = " + ".join(_ref(h, item.get("category")) for h, _ in _sources(item))
+    where = f"{item.get('entity')} {ids} -> "
+    room = None if budget is None else max(12, budget - len(where) - 2)
+    return f'{where}"{_clip(item.get("text"), room)}"'
+
+
+def _look(item):
+    """The second look's verdict in a few words, '' when it has none."""
+    look = item.get("verify")
+    if not isinstance(look, dict) or not look.get("verdict"):
+        return ""
+    verdict, why = look["verdict"], _one_line(look.get("why"))
+    if verdict == "agree":
+        return "second look: agrees"
+    if verdict == "disagree":
+        return f"second look: keeps both ({why})" if why else "second look: keeps both"
+    if verdict == "merge":
+        return f"merged instead: {look.get('merge_item') or '?'}"
+    return f"second look: {verdict}"
+
+
 def _line(item, width=None, status=False):
     head = f"  {item.get('id', '?')}"
     if status:
         head += f"  {str(item.get('status', '?')):<{_STATUS_WIDTH}}"
     head += f"  {_KIND_WORDS.get(item.get('kind'), item.get('kind') or '?'):<7}  "
-    budget = None if width is None else width - len(head)
-    return head + _what(item, budget)
+    look = _clip(_look(item), 48)
+    tail = f"  [{look}]" if look else ""
+    budget = None if width is None else max(24, width - len(head) - len(tail))
+    return head + _what(item, budget) + tail
+
+
+def _by_status(items):
+    """Counts by status, the second look's closings (``decided_by: verify``)
+    apart from a person's: "rejected 2, kept as they are by the second look 12"."""
+    counts = Counter()
+    for item in items:
+        status = item.get("status")
+        if status == "rejected" and item.get("decided_by") == "verify":
+            merged = (item.get("verify") or {}).get("verdict") == "merge"
+            status = "merged instead" if merged else "kept as they are by the second look"
+        counts[status] += 1
+    labels = []
+    for s in proposals.STATUSES:
+        labels += [s] + (["kept as they are by the second look", "merged instead"]
+                         if s == "rejected" else [])
+    return ", ".join(f"{s.replace('_', ' ')} {counts[s]}" for s in labels if counts.get(s))
 
 
 # --- reading proposal files ---------------------------------------------------
@@ -488,6 +547,25 @@ def _show_expire(out, item):
     return stale
 
 
+def _show_merge(out, item):
+    """Each source as it is now, and the merge guard's verdict on the texts
+    as they are now (the texts proposed where a source is gone)."""
+    stale, texts = [], []
+    for handle, proposed in _sources(item):
+        cat, _, fid = handle.partition("/")
+        f, problem = _fact_now(item.get("entity"), cat, fid)
+        words, bad = _fact_state(f, proposed, problem)
+        out.line(f"  {handle}: {words}")
+        if bad:
+            stale.append(f"{handle} is not as proposed")
+        texts.append(f.get("fact") if f is not None and not problem else proposed)
+    if len(texts) == 2:
+        why = claims.merge_why(item.get("entity") or "", texts[0], texts[1], item.get("text"))
+        out.line("  The merge guard now: " + (f"refuses it: {why}" if why
+                                              else "passes it (adds nothing, loses nothing)"))
+    return stale
+
+
 def _show_move(out, item):
     stale = []
     src, dst = item.get("src"), item.get("dst")
@@ -609,6 +687,19 @@ def cmd_show(args, out):
         if item.get("by_fact"):
             out.line(f"Kept:       \"{_one_line(item.get('by_fact'))}\"")
         shown |= {"entity", "category", "fact_id", "fact", "reason", "by", "by_fact"}
+    elif kind == "merge":
+        src = _sources(item)
+        out.line(f"What:       merge {_plural(len(src), 'fact')} of {item.get('entity')} into one "
+                 f"({item.get('category')})")
+        roles = ("the one the judge wanted retired", "the one it wanted kept")
+        for n, (handle, text) in enumerate(src):
+            role = f" ({roles[n]})" if n < len(roles) else ""
+            out.line(f"Source {n + 1}:   {handle}{role}")
+            out.line(f"            \"{text}\"")
+        out.line(f"Merged:     \"{_one_line(item.get('text'))}\"")
+        if item.get("from_item"):
+            out.line(f"Instead of: {item['from_item']}")
+        shown |= {"entity", "sources", "category", "text", "reason", "from_item", "basis"}
     elif kind == "move_facts":
         out.line(f"What:       move {_fact_count(item)} from {item.get('src')} "
                  f"to {item.get('dst')}")
@@ -624,9 +715,29 @@ def cmd_show(args, out):
     else:
         out.line(f"What:       {_KIND_WORDS.get(kind, kind)} {_what(item)}")
         shown |= {"alias", "canonical"}
-    out.line("Automatic:  " + ("yes, once the night job is armed it applies this unattended"
-                               if item.get("auto") else "no, only after you approve it"))
+    if apply.awaits_second_look(item):
+        auto = "not yet: the second look asks the model about it on the next pass"
+    elif item.get("auto"):
+        auto = "yes, once the night job is armed it applies this unattended"
+    else:
+        auto = "no, only after you approve it"
+    out.line(f"Automatic:  {auto}")
     shown.add("auto")
+    look = item.get("verify")
+    if isinstance(look, dict):
+        phrase = _look(item).removeprefix("second look: ")
+        out.line(f"Second look: {phrase or 'none'}"
+                 + (f", {_when(look.get('at'))}" if look.get("at") else "")
+                 + (f", asked {_plural(int(look['tries']), 'time')}"
+                    if isinstance(look.get("tries"), int) else ""))
+        if look.get("answer"):
+            out.line(f"            answered: \"{_one_line(look['answer'])}\"")
+        if look.get("why"):
+            out.line(f"            why: {_one_line(look['why'])}")
+        shown.add("verify")
+    if item.get("decided_by") == "verify":
+        out.line("Decided by: the second look, with nobody involved")
+        shown.add("decided_by")
     for key in ("note", "reviewed_at", "applied_at"):
         shown.add(key)
         if item.get(key):
@@ -636,8 +747,8 @@ def cmd_show(args, out):
             out.line(f"{key + ':':<11} {json.dumps(value, ensure_ascii=False)}")
     out.line("")
     out.line("In the vault now:")
-    show = {"expire": _show_expire, "move_facts": _show_move, "alias": _show_alias,
-            "memory_md": _show_memory_md}.get(kind)
+    show = {"expire": _show_expire, "merge": _show_merge, "move_facts": _show_move,
+            "alias": _show_alias, "memory_md": _show_memory_md}.get(kind)
     stale = show(out, item) if show else []
     status = item.get("status")
     if status in ("pending", "approved"):
@@ -665,7 +776,7 @@ def cmd_list(args, out):
     docs, bad = _docs(state_dir)
     kind = _KIND_ARGS.get(args.kind) if args.kind else None
     if args.kind and not kind:
-        out.error(f"Unknown kind {args.kind!r}; one of: retire, move, alias, memory_md.")
+        out.error(f"Unknown kind {args.kind!r}; one of: {_KIND_CHOICES}.")
         return USAGE
     every = _filter(_rows(docs), kind=kind, entity=args.entity, file=args.file)
     shown = every if args.all else _filter(every, status="pending")
@@ -695,8 +806,7 @@ def cmd_list(args, out):
         out.line("")
     counts = Counter(i.get("status") for _, i in every)
     if counts:
-        out.line("By status: " + ", ".join(f"{s.replace('_', ' ')} {counts[s]}"
-                                           for s in proposals.STATUSES if counts.get(s)))
+        out.line("By status: " + _by_status(i for _, i in every))
     _report_corrupt(out, bad)
     if shown:
         out.line("See one in full: memory_review show <id> (its last digits, e.g. 004, are "
@@ -706,6 +816,7 @@ def cmd_list(args, out):
     if counts.get("pending"):
         out.line("Decide: memory_review approve <id>... or reject <id>...; "
                  "--file NAME or --entity NAME picks many.")
+    out.line("What ran with nobody involved, to undo any of it: memory_review log")
     return NOTHING if bad or not shown else OK
 
 
@@ -973,6 +1084,166 @@ def cmd_migrate(args, out):
     return OK
 
 
+# --- log ----------------------------------------------------------------------
+
+_AFTER = {"undone": "undone since", "undo_requested": "undo asked"}
+_STAMP_ID = re.compile(r"\(([^()\s]+)\)\s*$")
+
+
+def _time(value):
+    """An aware datetime from an ISO stamp (a stamp without a zone is local), or None."""
+    try:
+        dt = datetime.fromisoformat(str(value or ""))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.astimezone()
+
+
+def _alone(state_dir, rows, since):
+    """What was decided with nobody involved since ``since``, by local night:
+    ``{night: {"retired" | "merged" | "kept": [(item, journal row or None)]}}``.
+
+    Retired and merged: the journal's ``apply`` rows marked ``unattended``.
+    Kept: retirements the second look closed (``decided_by: verify``) because
+    it did not agree; one it turned into a merge shows as that merge."""
+    index = {i.get("id"): i for _, i in rows}
+    nights = {}
+    for row in apply.read_journal(state_dir):
+        t = _time(row.get("t"))
+        if row.get("op") != "apply" or row.get("unattended") is not True \
+                or t is None or t < since:
+            continue
+        bare = {"id": row.get("item"), "kind": row.get("kind"), "entity": row.get("entity")}
+        item = index.get(row.get("item")) or bare
+        key = "merged" if row.get("kind") == "merge" else "retired"
+        nights.setdefault(t.astimezone().date().isoformat(), {}).setdefault(key, []).append(
+            (item, row))
+    for _, item in rows:
+        look = item.get("verify") if isinstance(item.get("verify"), dict) else {}
+        t = _time(look.get("at"))
+        if item.get("decided_by") != "verify" or item.get("status") != "rejected" \
+                or look.get("verdict") != "disagree" or t is None or t < since:
+            continue
+        nights.setdefault(t.astimezone().date().isoformat(), {}).setdefault("kept", []).append(
+            (item, None))
+    return nights
+
+
+def _log_retired(out, item, pad):
+    after = _AFTER.get(item.get("status"), "")
+    out.line(f"    {item.get('id')}  {item.get('entity')} {item.get('category')}/"
+             f"{item.get('fact_id')} \"{_one_line(item.get('fact'))}\""
+             + (f"  ({after})" if after else ""))
+    reason = item.get("reason") or ""
+    if item.get("by"):
+        out.line(f"{pad}{reason}; kept {item['by']} \"{_one_line(item.get('by_fact'))}\"")
+    else:
+        out.line(f"{pad}{_REASON_WORDS.get(reason, reason)}")
+
+
+def _log_merged(out, item, row, pad):
+    after = _AFTER.get(item.get("status"), "")
+    src = _sources(item)
+    merged = ((row or {}).get("undo") or {}).get("merged") or "?"
+    out.line(f"    {item.get('id')}  {item.get('entity')} "
+             f"{' + '.join(h for h, _ in src)} -> {merged}" + (f"  ({after})" if after else ""))
+    out.line(pad + " + ".join(f'"{t}"' for _, t in src))
+    out.line(f'{pad}-> "{_one_line(item.get("text"))}"')
+
+
+def _log_kept(out, item, pad):
+    look = item.get("verify") or {}
+    out.line(f"    {item.get('id')}  {item.get('entity')} {item.get('category')}/"
+             f"{item.get('fact_id')} \"{_one_line(item.get('fact'))}\"")
+    why = _one_line(look.get("why")) or "it did not agree"
+    keep = f" for {item['by']} \"{_one_line(item.get('by_fact'))}\"" if item.get("by") else ""
+    out.line(f"{pad}{item.get('reason')}{keep} turned down: {why}")
+
+
+def _retired_by(rows, entity, handle, fact):
+    """The proposal item that retired ``fact`` (``handle`` of ``entity``):
+    the id apply stamps in ``expired_reason``, or the merge whose source it was."""
+    hit = _STAMP_ID.search(str((fact or {}).get("expired_reason") or ""))
+    if hit:
+        return hit.group(1)
+    for _, item in rows:
+        if item.get("kind") == "merge" and str(item.get("entity")).casefold() == \
+                str(entity).casefold() and handle in [h for h, _ in _sources(item)] \
+                and item.get("status") in ("applied", "undo_requested"):
+            return item.get("id")
+    return ""
+
+
+def _log_returned(out, rows, since, days):
+    back = facts.returned(since=since)
+    if not back:
+        out.line(f"No retired fact was filed again in the last {_plural(days, 'day')}.")
+        return False
+    out.line(out.bold(f"Retired facts filed again, the last {_plural(days, 'day')} "
+                      "(newest first):"))
+    for r in back:
+        cat, _, fid = str(r.get("handle")).partition("/")
+        f, _ = _fact_now(r.get("entity"), cat, fid)
+        item = _retired_by(rows, r.get("entity"), r.get("handle"), f)
+        counts = ("  counts toward the pause" if r.get("reason") in facts.COVERED_REASONS
+                  else "")
+        out.line(f"  {r.get('entity')} {r.get('handle')} "
+                 f"\"{_one_line((f or {}).get('fact'))}\"" + (f"  ({item})" if item else ""))
+        out.line(f"      retired {_when(r.get('expired_at'))} ({r.get('reason')}), filed again "
+                 f"{_when(r.get('returned_at'))} as {r.get('returned_as')}{counts}")
+    return True
+
+
+def cmd_log(args, out):
+    """What was decided with nobody involved: newest night first, each with
+    its id for ``memory_review undo``. Reads the journal, the proposal files
+    and (``--returned``) the vault; writes nothing."""
+    state_dir = Path(args.state_dir).expanduser()
+    vault.configure(args.vault)
+    if args.days < 1:
+        out.error("--days must be 1 or more.")
+        return USAGE
+    since = datetime.now().astimezone() - timedelta(days=args.days)
+    docs, bad = _docs(state_dir)
+    rows = _rows(docs)
+    if args.returned:
+        found = _log_returned(out, rows, since, args.days)
+        paused = apply.paused_why(apply.read_journal(state_dir),
+                                  datetime.now().astimezone(), {})
+        if paused:
+            out.line(out.warn(paused[0].upper() + paused[1:] + "."))
+        _report_corrupt(out, bad)
+        return OK if found else NOTHING
+    nights = _alone(state_dir, rows, since)
+    if not nights:
+        out.line(f"Nothing was decided with nobody involved in the last "
+                 f"{_plural(args.days, 'day')}.")
+        _report_corrupt(out, bad)
+        return NOTHING
+    out.line(out.bold(f"Decided with nobody involved, the last {_plural(args.days, 'day')} "
+                      "(newest night first):"))
+    pad = " " * 22
+    for night in sorted(nights, reverse=True):
+        out.line(night)
+        got = nights[night]
+        if got.get("retired"):
+            out.line("  Retired:")
+            for item, _ in got["retired"]:
+                _log_retired(out, item, pad)
+        if got.get("merged"):
+            out.line("  Merged, one fact for two:")
+            for item, row in got["merged"]:
+                _log_merged(out, item, row, pad)
+        if got.get("kept"):
+            out.line("  Kept as they are by the second look:")
+            for item, _ in got["kept"]:
+                _log_kept(out, item, pad)
+    out.line("Reverse one: memory_review undo <id> (the next night pass carries it out). "
+             "Retired facts filed again since: memory_review log --returned")
+    _report_corrupt(out, bad)
+    return OK
+
+
 # --- status -------------------------------------------------------------------
 
 def _read_json(path):
@@ -1042,6 +1313,14 @@ def cmd_status(args, out):
                           "is turned off; turn one back on with: memory_review enable <job>"))
     if asked:
         out.line(f"Turned back on at the next pass (memory_review enable): {', '.join(asked)}.")
+    # apply's own rule, with the settings' defaults (the node's own values
+    # are not readable from here).
+    vault.configure(args.vault)
+    paused = apply.paused_why(apply.read_journal(state_dir), datetime.now().astimezone(), {})
+    if paused:
+        out.line(out.warn(paused[0].upper() + paused[1:] + ". Approved items still run; it "
+                          "clears by itself as those returns age. Which: "
+                          "memory_review log --returned"))
     overnight, _ = _read_json(state_dir / night_store.OVERNIGHT_FILE)
     if isinstance(overnight, dict) and overnight.get("line"):
         out.line(f"Overnight line ({overnight.get('night')}): {overnight['line']}")
@@ -1051,8 +1330,7 @@ def cmd_status(args, out):
     rows = _rows(docs)
     counts = Counter(i.get("status") for _, i in rows)
     if counts:
-        out.line("Proposals: " + ", ".join(f"{s.replace('_', ' ')} {counts[s]}"
-                                           for s in proposals.STATUSES if counts.get(s)))
+        out.line("Proposals: " + _by_status(i for _, i in rows))
         per_file = Counter(n for n, i in rows if i.get("status") == "pending")
         if per_file:
             out.line("  pending in: " + ", ".join(f"{n} ({k})" for n, k in per_file.items()))
@@ -1117,7 +1395,7 @@ def _parser():
 
     s = sub.add_parser("list", parents=[common], help="items waiting for review")
     s.add_argument("--all", action="store_true", help="every status, not only pending")
-    s.add_argument("--kind", help="retire, move, alias or memory_md")
+    s.add_argument("--kind", help=_KIND_CHOICES)
     s.add_argument("--entity", help="only items about this name")
     s.add_argument("--file", help="only this proposal file (e.g. 2026-12-18)")
     s.add_argument("--wide", action="store_true", help="do not cut long lines")
@@ -1131,9 +1409,9 @@ def _parser():
         s.add_argument("ids", nargs="*", metavar="id")
         s.add_argument("--file", help="every pending item of this proposal file")
         s.add_argument("--entity", help="every pending item about this name")
-        s.add_argument("--kind", help="narrow to retire, move, alias or memory_md")
+        s.add_argument("--kind", help=f"narrow to {_KIND_CHOICES}")
         s.add_argument("--reason", help="narrow to items with this reason "
-                                        "(restated, superseded, not_durable, placeholder)")
+                                        "(restated, superseded, not_durable, placeholder, merged)")
         s.add_argument("--yes", action="store_true", help="do not ask before a bulk change")
 
     s = sub.add_parser("undo", parents=[common], help="ask the agent to reverse applied items")
@@ -1146,6 +1424,12 @@ def _parser():
     s.add_argument("--dry-run", action="store_true", help="print the plan, write nothing")
     s.add_argument("--user-to", metavar="NAME",
                    help="also propose moving the whole User folder to NAME")
+
+    s = sub.add_parser("log", parents=[common],
+                       help="what was decided with nobody involved, newest night first")
+    s.add_argument("--days", type=int, default=7, help="how far back (default 7)")
+    s.add_argument("--returned", action="store_true",
+                   help="retired facts whose claim was filed again")
 
     sub.add_parser("status", parents=[common], help="how the last night pass went")
 
@@ -1198,13 +1482,13 @@ def _dispatch(args, out):
                       + (" or --entity." if args.cmd != "undo" else "."))
             return USAGE
         if getattr(args, "kind", None) and args.kind not in _KIND_ARGS:
-            out.error(f"Unknown kind {args.kind!r}; one of: retire, move, alias, memory_md.")
+            out.error(f"Unknown kind {args.kind!r}; one of: {_KIND_CHOICES}.")
             return USAGE
         if args.cmd == "undo":
             return _change(args, out, expect="applied", status="undo_requested", verb="undo")
         status = "approved" if args.cmd == "approve" else "rejected"
         return _change(args, out, expect="pending", status=status, verb=args.cmd)
-    return {"list": cmd_list, "show": cmd_show, "migrate": cmd_migrate,
+    return {"list": cmd_list, "show": cmd_show, "log": cmd_log, "migrate": cmd_migrate,
             "status": cmd_status, "enable": cmd_enable}[args.cmd](args, out)
 
 
