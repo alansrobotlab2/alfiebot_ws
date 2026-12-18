@@ -113,13 +113,10 @@ def test_words_keep_a_negation():
     assert claims.normalized("?!") == ""
 
 
-# --- claim_differs, shared and extra words, unattended_why ---------------------------
+# --- claim_differs, content and extra words --------------------------------------------
 
 def test_content_words():
     assert claims.content_words("Danny", "Danny's cameras are broken.") == {"camera", "broken"}
-    assert claims.shared_words("Danny", "Danny's favorite dinosaur is a Rontosaurus.",
-                               "Danny's favorite dinosaur is the Brontosaurus.") == {
-        "favorite", "dinosaur"}
     assert claims.extra_words("Danny", "Danny likes space, planets and black holes.",
                               "Danny likes space and holes and robots.") == {"planet", "black"}
 
@@ -135,36 +132,12 @@ def test_claim_differs(a, b, why):
     assert claims.claim_differs(a, b) == why
 
 
-@pytest.mark.parametrize("entity,reason,gone,keep,why", [
-    ("Danny", "superseded", "Danny's favorite dinosaur is the Rontosaurus.",
-     "Danny's favorite dinosaur is the Brontosaurus.", "superseded: a person decides"),
-    ("Alan", "restated", "Alan is allergic to penicillin.", "Alan plays jazz piano.",
-     "shares 0 content words with its survivor; a person decides"),
-    ("Danny", "restated", "Danny likes space, planets, and black holes.",
-     "Danny likes space and robots.",
-     "holds 3 words its survivor lacks (black, holes, planets); a person decides"),
-    ("Danny", "restated", "Danny likes space, planets and black holes.",
-     "Danny likes space and holes and robots.", ""),
-    # Where same_claim says the claim changes, the model's "restated" is not
-    # enough: a negation, a number, a hedge (the last two from the robot's
-    # real proposal file).
-    ("Alan", "restated", "Alan is allergic to tree nuts.", "Alan is not allergic to tree nuts.",
-     "only one says not; a person decides"),
-    ("Danny", "restated", "Danny is 6 years old.", "Danny is 7 years old.",
-     "the numbers differ (6, 7); a person decides"),
-    ("User", "restated", "The user's name is Alan.", "The user's name is probably Alan.",
-     "only one is hedged (probably); a person decides"),
-    ("Lisa", "restated", "Lisa is located in the media room.",
-     "Lisa is likely located in or associated with the media room.",
-     "only one is hedged (likely); a person decides"),
-    # A fact retired for one about someone of its subject: never unattended.
-    ("Alan", "restated", "Alan is a pilot.", "Alan's brother is a pilot.",
-     "shares 1 content word with its survivor; a person decides"),
-    ("Danny", "restated", "Danny is in second grade.", "Danny's friend Max is in second grade.",
-     "its survivor is about another subject (friend); a person decides"),
-])
-def test_unattended_why_from_the_texts(entity, reason, gone, keep, why):
-    assert claims.unattended_why(entity, reason, gone, keep) == why
+def test_too_much_extra():
+    assert claims.too_much_extra("Danny", "Danny likes space, planets, and black holes.",
+                                 "Danny likes space and robots.") == (
+        "holds 3 words its survivor lacks (black, holes, planets); a person decides")
+    assert claims.too_much_extra("Danny", "Danny likes space, planets and black holes.",
+                                 "Danny likes space and holes and robots.") == ""
 
 
 # --- which of a pair stays: one tie rule ----------------------------------------------
@@ -188,18 +161,6 @@ def test_subsumed():
     assert not claims.subsumed("is the", "is the", True)
 
 
-def test_unattended_refuses_a_subject_shift_either_way_round():
-    max_ = "Danny's friend Max is in second grade."
-    danny = "Danny is in second grade."
-    assert "another subject" in claims.unattended_why("Danny", "restated", danny, max_)
-    # The fact about Max would be lost for one about Danny.
-    assert "another subject" in claims.unattended_why("Danny", "restated", max_, danny)
-    # The same subject on both sides still runs.
-    assert claims.unattended_why(
-        "Alan", "restated", "Alan's wife likes green tea.",
-        "Alan's wife likes green tea a lot.") == ""
-
-
 # --- after a second look: agreed_why ---------------------------------------------------
 
 @pytest.mark.parametrize("reason,gone,keep,why", [
@@ -210,7 +171,7 @@ def test_unattended_refuses_a_subject_shift_either_way_round():
      "superseded without the fact that takes over; a person decides"),
     ("restated", "Bob likes kites.", None,
      "restated without the fact that takes over; a person decides"),
-    # The word counts of unattended_why do not apply: the two answers stand for them.
+    # No word counts: the two answers stand for them.
     ("restated", "Bob flies kites on the beach.", "Bob enjoys flying a kite.", ""),
     ("restated", "Bob likes kites, boats, trains and planes.", "Bob likes kites.", ""),
     # ... its hard vetoes do.
@@ -223,18 +184,18 @@ def test_unattended_refuses_a_subject_shift_either_way_round():
      "its survivor is about another subject (friend); a person decides"),
     ("restated", "Bob's friend Max is in second grade.", "Bob is in second grade.",
      "it is about another subject than its survivor (friend); a person decides"),
+    # ... but a person's own favorite is still about the person, either way round.
+    ("restated", "Bob is a fan of red kites.", "Bob's favorite kite is red.", ""),
+    ("restated", "Bob's favourite kite is red.", "Bob is a fan of red kites.", ""),
+    # What the exception costs: a favorite PERSON gets past this check too, so
+    # for that pair only the second look's answer stands in the way
+    # (consolidate_eval --probes asks the model one like it).
+    ("restated", "Bob's favorite uncle flies kites.", "Bob flies kites.", ""),
     ("placeholder", "He is tall.", "", "placeholder: a person decides"),
     ("moved", "Bob is tall.", "Bob is tall.", "moved: a person decides"),
 ])
 def test_agreed_why(reason, gone, keep, why):
     assert claims.agreed_why(reason, gone, keep) == why
-
-
-def test_unattended_why_is_unchanged_by_the_second_look():
-    assert claims.unattended_why("Bob", "not_durable", "Bob waved.", "") == (
-        "not_durable: a person decides")
-    assert claims.unattended_why("Bob", "superseded", "Bob's kite is red.",
-                                 "Bob's kite is blue.") == "superseded: a person decides"
 
 
 # --- one fact for two: merge_why -------------------------------------------------------

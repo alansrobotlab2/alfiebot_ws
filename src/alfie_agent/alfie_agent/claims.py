@@ -3,9 +3,10 @@ claims — when two facts make the same claim, and when one may stand for the ot
 
 The rules about a pair of facts, in one place: the write gate
 (``tools/facts.py``: a new fact that adds nothing is not filed), the night's
-proposals (``night_jobs/consolidate.py``: which fact of a pair to retire, and
-whether that may run with nobody involved) and their check before anything
-changes (``night_jobs/apply.py``) all ask here. A rule tuned in one of them
+proposals (``night_jobs/consolidate.py``: which fact of a pair to retire),
+the second look at them (``night_jobs/verify.py``) and the check before
+anything changes (``night_jobs/apply.py``: what may run with nobody
+involved) all ask here. A rule tuned in one of them
 and not the others fails closed, silently: consolidate proposes an automatic
 item that apply then refuses.
 
@@ -102,11 +103,6 @@ def content_words(entity, text):
     name, pronouns and glue words (``GLUE``), plurals folded."""
     drop = {stem(w) for w in words(entity)}
     return {stem(w) for w in claim_words(text) if w not in GLUE} - drop
-
-
-def shared_words(entity, a, b):
-    """The content words texts ``a`` and ``b`` share."""
-    return content_words(entity, a) & content_words(entity, b)
 
 
 def extra_words(entity, gone, keep):
@@ -262,66 +258,42 @@ def subsumed(gone, keep, keep_newer):
 
 # --- what may run with nobody involved ---------------------------------------------
 
-# A model's restated answer is applied unattended only when the two facts
-# share at least this many content words (``shared_words``). One wrong line
-# from the model otherwise retired "Alan is allergic to penicillin." as
-# restated by "Alan plays jazz piano." with nobody involved. Measured on the
-# gold set (2026-12-17): 42 of its 46 restated pairs share 2 or more, against
-# 14 % of the other pairs that share a request and 4 % of all other
-# same-entity pairs. Below it the item is still proposed, for a person.
-AUTO_MIN_SHARED = 2
-# ... and only when the retired fact holds at most this many content words
-# its survivor lacks (``extra_words``): "restated" by the model also covered
-# "Danny likes space, planets, and black holes." for "Danny likes space and
-# robots.", and "knows a person named Lisa and plays cards with her" for
-# "knows people named Danny and Lisa". On the first real run's saved replies
-# (2026-12-17) every such loss added 3 or more words; of the pairs adding 2
-# or fewer, 9 of 10 were right (the miss kept the other copy of one pair).
+# The model-less pass's items lose nothing by construction (``subsumed``);
+# ``apply`` checks it all the same before it retires one: at most this many
+# content words of the retired fact may be missing from its survivor
+# (``extra_words``). The model's own "restated" once covered "Danny likes
+# space, planets, and black holes." for "Danny likes space and robots.", and
+# "knows a person named Lisa and plays cards with her" for "knows people
+# named Danny and Lisa"; what the model proposes now goes through a second
+# look (``agreed_why``) and no word count.
 AUTO_MAX_EXTRA = 2
-# A superseded answer never runs unattended: that something stopped being
-# true is for a person to judge, and sharing words is no evidence for it (only
-# 6 of the gold set's 67 superseded pairs share two; the first real run's one
-# wrong automatic item was "left hand is stuck in an open position" retired for
-# a list of gestures that shared two words by accident).
 
 
-def unattended_why(entity, reason, gone, keep):
-    """'' when the model's ``reason`` for retiring text ``gone`` for text
-    ``keep`` may run with nobody involved, else a note saying why not.
-
-    Asked by ``consolidate`` (which sets ``auto``) and by ``apply`` (which
-    checks again from the item's texts, whatever its ``auto`` says)."""
-    if reason != "restated":
-        return f"{reason}: a person decides"
-    differs = claim_differs(gone, keep)
-    if differs:
-        return f"{differs}; a person decides"
-    shared = shared_words(entity, gone, keep)
-    if len(shared) < AUTO_MIN_SHARED:
-        return (f"shares {len(shared)} content word{'' if len(shared) == 1 else 's'}"
-                " with its survivor; a person decides")
-    lost = too_much_extra(entity, gone, keep)
-    if lost:
-        return lost
-    shift = _subject_why(gone, keep)
-    return f"{shift}; a person decides" if shift else ""
+# A possessive with one of these heads is still about the person: "Bob's
+# favorite dinosaur is the Brontosaurus." states Bob's own taste, as "Bob is a
+# fan of the Brontosaurus." does. Only ``agreed_why`` makes the exception (the
+# second look has said the two are one claim; on the first real run,
+# 2026-12-18, the subject check turned down two true repeats of this kind and
+# nothing else). The model-less ``same_claim`` stays strict.
+_OWN_HEADS = frozenset(("favorite", "favourite"))
 
 
-def _subject_why(gone, keep):
+def _subject_why(gone, keep, own=frozenset()):
     """'' unless one of two facts is about someone or something of the
-    other's subject, else a note naming the heads.
+    other's subject, else a note naming the heads. Heads in ``own`` do not
+    count.
 
     Either way round: a survivor about someone of the retired fact's subject
     would stand for a claim it does not make, and a retired fact about
     someone of the survivor's subject ("Danny's friend Max is in second
     grade." for "Danny is in second grade.") would be lost.
     """
-    shift = subject_shift(gone, keep)
-    if shift:
-        return shift
-    back = _subject_heads(gone) - words(keep)
+    heads = sorted(_subject_heads(keep) - words(gone) - own)
+    if heads:
+        return f"its survivor is about another subject ({', '.join(heads)})"
+    back = sorted(_subject_heads(gone) - words(keep) - own)
     if back:
-        return f"it is about another subject than its survivor ({', '.join(sorted(back))})"
+        return f"it is about another subject than its survivor ({', '.join(back)})"
     return ""
 
 
@@ -330,11 +302,13 @@ def agreed_why(reason, gone, keep):
     '' for none), which the second look (night_jobs/verify.py) agreed with,
     may run with nobody involved, else a note saying why not.
 
-    Two agreeing answers from the model replace ``unattended_why``'s word
-    counts; its hard vetoes stay. All six wrong calls on the gold set (171
+    Two agreeing answers from the model stand where word counts once did
+    (at least two shared content words, at most two lost); the hard vetoes
+    stay. All six wrong calls on the gold set (171
     real facts, 2026-12-17) named a survivor that did not say what the
     retired fact said: the second look asks exactly that, and a number, a
-    negation, a hedge or a change of subject is checked here, not trusted to it.
+    negation, a hedge or a change of subject is checked here, not trusted to it
+    (a person's own favorite is not a change of subject: ``_OWN_HEADS``).
     That the survivor of a superseded fact is the newer is ``apply``'s check,
     from the dates.
     """
@@ -346,7 +320,7 @@ def agreed_why(reason, gone, keep):
         return f"{reason} without the fact that takes over; a person decides"
     if reason == "superseded":
         return ""
-    differs = claim_differs(gone, keep) or _subject_why(gone, keep)
+    differs = claim_differs(gone, keep) or _subject_why(gone, keep, _OWN_HEADS)
     return f"{differs}; a person decides" if differs else ""
 
 
