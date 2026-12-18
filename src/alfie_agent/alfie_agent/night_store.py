@@ -44,6 +44,19 @@ NIGHT_PARAMS = {
     "night_resume_idle_s": 300.0,
     "night_consolidate_mode": "plan",
     "night_max_requests": 20,
+    # The second look (night_jobs/verify.py): requests a pass, one per item.
+    "night_verify_max_requests": 150,
+    # Unattended changes (apply): per entity a pass, per local date, and the
+    # share of an entity's active facts (at the pass's start) one pass may retire.
+    "night_auto_per_entity": 20,
+    "night_auto_per_night": 60,
+    "night_auto_max_share": 0.5,
+    # The pause rule (apply): unattended retirement stops while, within
+    # night_regret_days, retired facts filed again number at least
+    # max(night_regret_min, night_regret_share * the facts retired unattended).
+    "night_regret_days": 14,
+    "night_regret_min": 3,
+    "night_regret_share": 0.1,
     "night_snapshots_keep": 14,
     "night_runs_keep_days": 90,
 }

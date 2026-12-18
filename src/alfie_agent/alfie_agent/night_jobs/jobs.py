@@ -9,24 +9,30 @@ The order is a rule, not a preference:
      daily row shows what the previous day left;
   3. ``consolidate`` asks the model which facts to retire and writes proposals
      (it changes no fact);
-  4. ``apply`` is the only job that changes facts, from proposals: approved
+  4. ``verify`` gives each proposed retirement a second, narrow look by the
+     model and stamps its verdict on the item, before ``apply`` reads them (it
+     changes no fact either);
+  5. ``apply`` is the only job that changes facts, from proposals: approved
      ones always, the automatic ones only in ``armed`` mode;
-  5. ``digest`` writes one note per finished day for the next conversations.
+  6. ``digest`` writes one note per finished day for the next conversations.
 
-Time caps: the two model jobs get the long ones. A cap only bites at a job's
-next model request (``night.Ctx.ask``); what a job wrote before it stands.
+Time caps: the model jobs get the long ones. A cap only bites at a job's next
+model request (``night.Ctx.ask``); what a job wrote before it stands.
 ``night_max_requests`` (20) keeps ``consolidate`` well inside its 900 s: a
 request of about 1,500 prompt tokens takes a few seconds on the Orin.
+``verify``'s requests are short (two facts, a one-line answer), so its
+``night_verify_max_requests`` (150) fits the same cap.
 """
 from alfie_agent import night
 from alfie_agent.night_jobs import apply as apply_job
-from alfie_agent.night_jobs import consolidate, digest, housekeeping, measure
+from alfie_agent.night_jobs import consolidate, digest, housekeeping, measure, verify
 
 # (name, module, needs the model, time cap in seconds)
 ORDER = (
     ("housekeeping", housekeeping, False, 120.0),
     ("measure", measure, False, 120.0),
     ("consolidate", consolidate, True, 900.0),
+    ("verify", verify, True, 900.0),
     ("apply", apply_job, False, 120.0),
     ("digest", digest, True, 600.0),
 )

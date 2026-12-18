@@ -172,8 +172,8 @@ def test_jobs_in_pass_order_with_their_caps():
     from alfie_agent.night_jobs import jobs
     got = [(j.name, j.needs_llm, j.cap_s) for j in jobs.build()]
     assert got == [("housekeeping", False, 120.0), ("measure", False, 120.0),
-                   ("consolidate", True, 900.0), ("apply", False, 120.0),
-                   ("digest", True, 600.0)]
+                   ("consolidate", True, 900.0), ("verify", True, 900.0),
+                   ("apply", False, 120.0), ("digest", True, 600.0)]
     assert all(callable(j.run) for j in jobs.build())
 
 
@@ -849,8 +849,8 @@ def test_a_whole_pass_through_the_node_touches_no_speech_and_no_motion(v, tmp_pa
     assert n.night_ctl.runner is not None
     assert [c.args[1] for c in n.create_service.call_args_list] == ["night/run", "night/status"]
     rows = n.night_ctl.runner.run_pass(force=True)
-    assert [r["job"] for r in rows] == ["housekeeping", "measure", "consolidate", "apply",
-                                        "digest"]
+    assert [r["job"] for r in rows] == ["housekeeping", "measure", "consolidate", "verify",
+                                        "apply", "digest"]
     assert n.llm.calls                       # the model jobs did ask
     for pub in pubs.values():
         assert pub.method_calls == []

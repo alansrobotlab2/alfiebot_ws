@@ -2,9 +2,14 @@
 proposals — what the night jobs would change, written down before it is done.
 
 One JSON file per night (``<state_dir>/proposals/<name>.json``) holds a list of
-items: retire this fact, move those, add an alias, drop a MEMORY.md line. The
-consolidate job appends items, ``memory_review`` (a second process) sets their
-status, and the apply job carries out the ones that may run and stamps them.
+items: retire this fact, merge two into one, move those, add an alias, drop a
+MEMORY.md line. The consolidate job appends items, the verify job stamps its
+second look on them (and appends a ``merge`` in place of a retirement),
+``memory_review`` (a second process) sets their status, and the apply job
+carries out the ones that may run and stamps them.
+
+``decided_by: "verify"`` on an item marks a status the second look set; with
+none, a person (or apply) set it.
 
 Two processes change these files, so every change is one locked
 read-change-write (``flock`` on ``proposals/.lock``) and lands by rename. A
@@ -21,7 +26,7 @@ from alfie_agent import night_store
 
 STATUSES = ("pending", "approved", "rejected", "applied", "refused",
             "undo_requested", "undone")
-KINDS = ("expire", "move_facts", "alias", "memory_md")
+KINDS = ("expire", "merge", "move_facts", "alias", "memory_md")
 
 
 class Corrupt(Exception):
@@ -93,19 +98,28 @@ def append(state_dir, name, items, source="night"):
         path = _path(state_dir, name)
         doc = _read(path) or {"name": name, "created": _now(), "source": source,
                               "items": []}
-        n = len(doc["items"])
-        out = []
-        for item in items:
-            n += 1
-            row = {"id": f"{name}-{n:03d}", **item}
-            row.setdefault("status", "pending")
-            row.setdefault("note", "")
-            row.setdefault("applied_at", None)
-            doc["items"].append(row)
-            out.append(row)
+        out = add_items(doc, name, items)
         if out:
             _write(path, doc)
         return out
+
+
+def add_items(doc, name, items):
+    """Add ``items`` to ``doc``, file ``name``'s dict (from ``transaction``),
+    as ``append`` does, ids and defaults included; returns them. The caller
+    holds the lock: verify closes a retirement and adds the merge that
+    replaces it in one write."""
+    n = len(doc["items"])
+    out = []
+    for item in items:
+        n += 1
+        row = {"id": f"{name}-{n:03d}", **item}
+        row.setdefault("status", "pending")
+        row.setdefault("note", "")
+        row.setdefault("applied_at", None)
+        doc["items"].append(row)
+        out.append(row)
+    return out
 
 
 def all_items(state_dir, status=None, kind=None):

@@ -89,3 +89,16 @@ def test_transaction_writes_changes_and_holds_the_lock(tmp_path):
             doc["items"][0]["status"] = "undone"
             raise RuntimeError("the change failed")
     assert proposals.find(tmp_path, "2026-12-18-001")[1]["status"] == "applied"
+
+
+def test_add_items_inside_a_transaction_numbers_on(tmp_path):
+    proposals.append(tmp_path, "2026-12-18", [_expire()])
+    with proposals.transaction(tmp_path, "2026-12-18") as doc:
+        doc["items"][0]["status"] = "rejected"
+        new, = proposals.add_items(doc, "2026-12-18", [
+            {"kind": "merge", "auto": True, "entity": "Danny", "text": "y"}])
+    assert new["id"] == "2026-12-18-002" and new["status"] == "pending"
+    doc = proposals.load(tmp_path, "2026-12-18")
+    assert [(i["id"], i["status"]) for i in doc["items"]] == [
+        ("2026-12-18-001", "rejected"), ("2026-12-18-002", "pending")]
+    assert "merge" in proposals.KINDS

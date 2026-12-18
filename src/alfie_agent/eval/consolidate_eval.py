@@ -44,18 +44,44 @@ Everything is written to ``--out`` as it happens (every request and reply,
 every proposal with its gold label, each entity's stats, the scores so far),
 so a cut-off run keeps what it had; ``--resume`` carries on from it.
 
+``--verify`` adds the second stage, the night's ``verify`` job: after the
+judge, ``verify.check`` asks about every proposal the model made (the same
+asker: its requests go to the same ``requests.jsonl``, its verdicts to
+``verify.jsonl``) and both stages are scored. Per reason: the judge alone (as
+above) and after the second look: how many it agreed on and how many of those
+are right, how many of the judge's wrong proposals it caught (disagree or
+merge), how many right ones it turned down (lost). Every merge the model wrote
+is printed in full with the gold labels of its two facts. The headline:
+
+  unattended precision  right / scored among what an armed night would apply
+                        with nobody involved: the same_claim items, the
+                        agreed items and the merges (a merge is right when
+                        gold retires its first fact as restated or
+                        superseded, and not scored otherwise)
+  unattended share      that set / every proposal
+
+``--replay DIR`` scores a saved run's replies (its ``requests.jsonl``)
+without the model, both stages: a request the saved run does not hold is
+counted and answered NONE (an unclear second look).
+
 ``--fake`` sends no request: ``--fake`` (``none``) runs the real
 ``judge_entity`` with a model that keeps everything, so only its model-less
 same_claim pass proposes, and the request count and prompt sizes are the ones
 the real run will have; ``--fake pairing`` uses a stand-in judge here (pairs
-by ``claims.same_claim``, newest kept) and needs no consolidate module at all.
+by ``claims.same_claim``, newest kept) and needs no consolidate module at all;
+``--fake model`` runs the real judge and second look against a stand-in
+model that answers from the texts in a fixed way (``fake_model``).
 ``--self-check`` checks the scoring on a made-up set with known answers.
 
     PYTHONPATH=src/alfie_agent python3 src/alfie_agent/eval/consolidate_eval.py [--fake]
+    PYTHONPATH=src/alfie_agent python3 src/alfie_agent/eval/consolidate_eval.py --verify
+    PYTHONPATH=src/alfie_agent python3 src/alfie_agent/eval/consolidate_eval.py --replay DIR
 """
 import argparse
 import json
+import re
 import sys
+import tempfile
 import time
 from collections import Counter
 from datetime import date
@@ -160,6 +186,7 @@ class Asker:
         self.llm = llm
         self.reply = reply
         self.entity = ""
+        self.stage = "judge"
         self.sizes, self.times = [], []
 
     def __call__(self, messages, max_tokens=512):
@@ -174,7 +201,8 @@ class Asker:
         self.sizes.append(chars)
         self.times.append(dt)
         append(self.out / "requests.jsonl",
-               {"t": time.time(), "entity": self.entity, "n": len(self.sizes),
+               {"t": time.time(), "stage": self.stage, "entity": self.entity,
+                "n": len(self.sizes),
                 "prompt_chars": chars, "max_tokens": max_tokens, "s": round(dt, 2),
                 "messages": messages, "reply": None if text is None else str(text)})
         print(f"  request {len(self.sizes):3} {self.entity:8} {chars:5} chars "
@@ -386,6 +414,229 @@ def run(gold, judge, ask, out, *, max_requests=None, resume=False):
     return score(gold, proposals, entity_rows)
 
 
+# --- the second look ---------------------------------------------------------------
+
+def _first(gold, proposals):
+    """``[(entity, handle, item, gold record or None)]``: each fact's first
+    proposal, as ``score`` counts them."""
+    by_entity = {e: {r["handle"]: r for r in recs} for e, recs in gold.items()}
+    seen, rows = set(), []
+    for entity, item in proposals:
+        handle = f"{item.get('category')}/{item.get('fact_id')}"
+        if (entity, handle) in seen:
+            continue
+        seen.add((entity, handle))
+        rows.append((entity, handle, item, by_entity.get(entity, {}).get(handle)))
+    return rows
+
+
+def _looked_at(item):
+    """True for a proposal the night's second look asks about."""
+    from alfie_agent.night_jobs import verify
+    return (item.get("kind", "expire") == "expire" and item.get("basis") != "same_claim"
+            and item.get("reason") in verify.REASONS)
+
+
+def verify_stage(gold, proposals, ask, out, *, resume=False):
+    """``verify.check`` on each first proposal the model made, writing each
+    verdict to ``verify.jsonl`` as it comes; returns the rows. With
+    ``resume``, verdicts already there are not asked again."""
+    from alfie_agent.night_jobs import verify
+    by_entity = {e: {r["handle"]: r for r in recs} for e, recs in gold.items()}
+    done = {}
+    if resume:
+        done = {(r["entity"], r["handle"]): r for r in _read_jsonl(out / "verify.jsonl")
+                if r.get("result", {}).get("verdict") != "error"}
+    ask.stage = "verify"
+    rows = []
+    for entity, handle, item, rec in _first(gold, proposals):
+        if not _looked_at(item):
+            continue
+        if (entity, handle) in done:
+            rows.append(done[(entity, handle)])
+            continue
+        by_rec = by_entity.get(entity, {}).get(item.get("by") or "") or {}
+        ask.entity = entity
+        first, t0 = len(ask.sizes), time.monotonic()
+        try:
+            result = verify.check(item, ask, dates=((rec or {}).get("created_at"),
+                                                    by_rec.get("created_at")))
+        except Exception as e:  # noqa: BLE001 - one item's failure is reported, not fatal
+            result = {"verdict": "error", "answer": "", "why": f"{type(e).__name__}: {e}"}
+        row = {"entity": entity, "handle": handle, "item": item, "result": result,
+               "gold": (rec or {}).get("label"), "gold_by": by_rec.get("label"),
+               "s": round(time.monotonic() - t0, 2), "prompt_sizes": ask.sizes[first:]}
+        append(out / "verify.jsonl", row)
+        rows.append(row)
+    ask.stage = "judge"
+    return rows
+
+
+def score_verify(gold, proposals, vrows):
+    """The second stage's scores (``verify_stage`` rows) beside the judge's."""
+    looked = {(r["entity"], r["handle"]): r for r in vrows}
+    first = _first(gold, proposals)
+
+    def verdict(e, h):
+        return looked.get((e, h), {}).get("result", {}).get("verdict")
+
+    by_reason = {}
+    for reason in sorted(RETIRE):
+        sel = [(e, h, i, r) for e, h, i, r in first
+               if _looked_at(i) and i.get("reason") == reason]
+        scored = [(e, h, r) for e, h, _, r in sel if r and r.get("label") in SCORED]
+        right = [(e, h) for e, h, r in scored if r["label"] in RETIRE]
+        wrong = [(e, h) for e, h, r in scored if r["label"] == "keep"]
+        agreed = [(e, h, r) for e, h, r in scored if verdict(e, h) == "agree"]
+        by_reason[reason] = {
+            "asked": sum(1 for e, h, _, _ in sel if (e, h) in looked),
+            "judge": _share(len(right), len(scored)),
+            "agreed": sum(1 for e, h, _, _ in sel if verdict(e, h) == "agree"),
+            "agreed_right": _share(sum(1 for *_, r in agreed if r["label"] in RETIRE),
+                                   len(agreed)),
+            "caught": _share(sum(1 for x in wrong if verdict(*x) in ("disagree", "merge")),
+                             len(wrong)),
+            "lost": _share(sum(1 for x in right if verdict(*x) == "disagree"), len(right)),
+            "merged": sum(1 for e, h, _, _ in sel if verdict(e, h) == "merge"),
+            "unclear": sum(1 for e, h, _, _ in sel if verdict(e, h) in ("unclear", "error")),
+        }
+    # What an armed night would apply with nobody involved.
+    unattended, not_scored, wrong_rows = [], [], []
+    for e, h, i, r in first:
+        v = verdict(e, h)
+        if i.get("basis") == "same_claim" and i.get("auto") is True:
+            kind = "same_claim"
+        elif v == "agree":
+            kind = "agreed"
+        elif v == "merge":
+            kind = "merged"
+        else:
+            continue
+        label = (r or {}).get("label")
+        if kind == "merged":
+            # Nothing is lost by a merge the guard passed; it is right when
+            # gold retires its first fact for another, and not scored otherwise.
+            ok = True if label in PAIRED else None
+        else:
+            ok = (label in RETIRE) if label in SCORED else None
+        unattended.append((kind, ok))
+        if ok is None:
+            not_scored.append({"entity": e, "handle": h, "kind": kind, "gold": label})
+        elif not ok:
+            wrong_rows.append({"entity": e, "handle": h, "kind": kind, "reason": i.get("reason"),
+                               "fact": i.get("fact"), "by_fact": i.get("by_fact"),
+                               "gold": label, "verify": looked.get((e, h), {}).get("result")})
+    sc = [ok for _, ok in unattended if ok is not None]
+    merges = [{"entity": r["entity"], "handle": r["handle"], "by": r["item"].get("by"),
+               "a": r["item"].get("fact"), "b": r["item"].get("by_fact"),
+               "text": r["result"]["text"], "passed": r["result"]["verdict"] == "merge",
+               "why": r["result"].get("why", ""), "gold_a": r.get("gold"),
+               "gold_b": r.get("gold_by")}
+              for r in vrows if "text" in r.get("result", {})]
+    sizes = [x for r in vrows for x in r.get("prompt_sizes", [])]
+    return {
+        "asked": len(vrows), "by_reason": by_reason,
+        "verdicts": dict(Counter(r["result"].get("verdict") for r in vrows)),
+        "unattended": _share(sum(sc), len(sc)),
+        "unattended_count": dict(Counter(k for k, _ in unattended)),
+        "unattended_share": _share(len(unattended), len(first)),
+        "unattended_not_scored": not_scored, "unattended_wrong": wrong_rows,
+        "merges": merges, "merges_passed": sum(1 for m in merges if m["passed"]),
+        "requests": len(sizes), "prompt_chars": {"max": max(sizes, default=0)},
+        "wall_s": round(sum(r.get("s", 0) for r in vrows), 1),
+    }
+
+
+def report_verify(v):
+    """The second stage's lines, after the judge's."""
+    out = ["", f"second look: {v['asked']} model proposals asked, verdicts {v['verdicts']}"]
+    for reason, x in v["by_reason"].items():
+        out.append(f"  {reason:12} judge {_pct(x['judge'])}  agreed {x['agreed']}, right "
+                   f"{_pct(x['agreed_right'])}  caught {_pct(x['caught'])} wrong  lost "
+                   f"{_pct(x['lost'])} right  merged {x['merged']}  unclear {x['unclear']}")
+    out.append(f"merges: {len(v['merges'])} written by the model, {v['merges_passed']} passed "
+               "claims.merge_why")
+    for m in v["merges"]:
+        out += [f"MERGE {m['entity']} {m['handle']} + {m['by']}: "
+                + ("passed" if m["passed"] else f"refused ({m['why']})"),
+                f"    A: {m['a']}   [gold {m['gold_a']}]",
+                f"    B: {m['b']}   [gold {m['gold_b']}]",
+                f"    merged: {m['text']}"]
+    for w in v["unattended_wrong"]:
+        out += [f"UNATTENDED WRONG {w['entity']} {w['handle']} ({w['kind']}, {w['reason']}): "
+                f"gold {w['gold']}", f"    retired: {w['fact']}"]
+        if w["by_fact"]:
+            out.append(f"    kept:    {w['by_fact']}")
+    counts = ", ".join(f"{k} {n}" for k, n in sorted(v["unattended_count"].items()))
+    out += [f"unattended precision {_pct(v['unattended'])}   ({counts}; not scored "
+            f"{len(v['unattended_not_scored'])})",
+            f"unattended share     {_pct(v['unattended_share'])}   (of every proposal)",
+            f"second look requests {v['requests']}, prompt chars max "
+            f"{v['prompt_chars']['max']}, wall {v['wall_s']} s"]
+    return "\n".join(out)
+
+
+# --- stand-in models -----------------------------------------------------------------
+
+_FACT_LINE = re.compile(r"^(F\d+) \(([^)]*)\) (.*)$")
+_PAIR_LINE = re.compile(r"^([AB]) \(([^)]*)\) (.*)$")
+
+
+def fake_model(messages):
+    """``--fake model``: every question answered from the texts, the same way each time.
+
+    The judge: the older of two facts that make the same claim
+    (``claims.same_claim``) is restated by the newer. The second look: SAME
+    when A's content words are all in B, a merge of the two sentences joined
+    by "and" when they share two content words, DIFFERENT otherwise;
+    REPLACED; PASSING.
+    """
+    from alfie_agent import claims
+    from alfie_agent.night_jobs import consolidate, verify
+    system, user = messages[0]["content"], messages[-1]["content"]
+    if system == consolidate.CONSOLIDATE_PROMPT:
+        lines = [m.groups() for m in map(_FACT_LINE.match, user.splitlines()) if m]
+        out, gone = [], set()
+        for i, (h, _, text) in enumerate(lines):
+            for h2, _, text2 in lines[i + 1:]:
+                if h not in gone and claims.same_claim(text, text2):
+                    out.append(f"{h} restated {h2}")
+                    gone.add(h)
+        return "\n".join(out) or consolidate.NONE
+    if system == verify.SUPERSEDED_PROMPT:
+        return "REPLACED"
+    if system == verify.NOT_DURABLE_PROMPT:
+        return "PASSING"
+    if system == verify.RESTATED_PROMPT:
+        pair = {m.group(1): m.group(3) for m in map(_PAIR_LINE.match, user.splitlines()) if m}
+        a, b = pair.get("A", ""), pair.get("B", "")
+        if claims.claim_words(a) <= claims.claim_words(b):
+            return "SAME"
+        if len(claims.claim_words(a) & claims.claim_words(b)) >= 2:
+            return f"MERGE: {a.rstrip('.')} and {b}"
+        return "DIFFERENT"
+    return "NONE"
+
+
+class Replay:
+    """``reply(messages)`` from a saved run's ``requests.jsonl``; a request it
+    does not hold is counted (per ``Asker.stage``) and answered NONE."""
+
+    def __init__(self, folder):
+        self.table = {json.dumps(r["messages"], sort_keys=True): r.get("reply")
+                      for r in _read_jsonl(Path(folder).expanduser() / "requests.jsonl")
+                      if "messages" in r}
+        self.missing = Counter()
+        self.asker = None
+
+    def __call__(self, messages):
+        key = json.dumps(messages, sort_keys=True)
+        if key in self.table and self.table[key] is not None:
+            return self.table[key]
+        self.missing[self.asker.stage if self.asker else "judge"] += 1
+        return "NONE"
+
+
 def keep_everything(messages):
     """The ``--fake`` model: every fact kept."""
     return "NONE"
@@ -442,7 +693,80 @@ def self_check():
     items, stats = pairing_judge("Biscuit", rows, None)
     assert [(i["fact_id"], i["by"]) for i in items] == [("fact-001", "preference/pref-001")], items
     assert stats["requests"] == 0
+    _self_check_verify(rec)
     print("self-check ok")
+
+
+def _self_check_verify(rec):
+    """The second stage's scoring and stand-ins on a made-up set."""
+    from alfie_agent.night_jobs import verify
+    gold = {"X": [rec("general/a", "keep"), rec("general/b", "restated", "general/c"),
+                  rec("general/c", "keep"), rec("general/d", "superseded", "general/e"),
+                  rec("general/e", "keep"), rec("general/f", "not_durable"),
+                  rec("general/g", "keep"), rec("general/h", "restated", "general/c"),
+                  rec("general/i", "not_durable"), rec("general/j", "keep")]}
+
+    def item(fid, reason, by=None, basis="model", auto=False):
+        return ("X", {"kind": "expire", "category": "general", "fact_id": fid,
+                      "fact": f"fact general/{fid}", "reason": reason,
+                      "by": by and f"general/{by}", "by_fact": by and f"fact general/{by}",
+                      "basis": basis, "auto": auto})
+    proposals = [item("a", "restated", "c"),               # wrong: caught (disagree)
+                 item("b", "restated", "c"),               # right: agreed
+                 item("d", "superseded", "e"),             # right: lost (disagree)
+                 item("f", "not_durable"),                 # right: agreed
+                 item("g", "not_durable"),                 # wrong: agreed (gets through)
+                 item("h", "restated", "c"),               # right: merged
+                 item("j", "restated", "c"),               # wrong: merged (not scored)
+                 item("i", "not_durable", basis="same_claim", auto=False),  # not asked
+                 item("b", "restated", "a")]               # a repeat: not asked
+    answers = {"a": "disagree", "b": "agree", "d": "disagree", "f": "agree", "g": "agree",
+               "h": "merge", "j": "merge"}
+    vrows = []
+    for e, it in proposals[:7]:
+        res = {"verdict": answers[it["fact_id"]], "why": ""}
+        if res["verdict"] == "merge":
+            res["text"] = "merged"
+        vrows.append({"entity": e, "handle": f"general/{it['fact_id']}", "item": it,
+                      "result": res, "gold": None, "gold_by": "keep", "s": 1.0,
+                      "prompt_sizes": [500]})
+    v = score_verify(gold, proposals, vrows)
+    r = v["by_reason"]
+    assert r["restated"]["judge"] == {"right": 2, "of": 4, "share": 0.5}, r["restated"]
+    assert r["restated"]["agreed"] == 1 and r["restated"]["agreed_right"]["right"] == 1
+    assert r["restated"]["caught"] == {"right": 2, "of": 2, "share": 1.0}, r["restated"]
+    assert r["restated"]["merged"] == 2 and r["restated"]["lost"]["right"] == 0
+    assert r["superseded"]["lost"] == {"right": 1, "of": 1, "share": 1.0}, r["superseded"]
+    assert r["not_durable"]["agreed_right"] == {"right": 1, "of": 2, "share": 0.5}
+    # Unattended: b, f, g (agreed) and h, j (merged); h right, j not scored.
+    assert v["unattended"] == {"right": 3, "of": 4, "share": 0.75}, v["unattended"]
+    assert v["unattended_share"] == {"right": 5, "of": 8, "share": 0.625}
+    assert [x["handle"] for x in v["unattended_not_scored"]] == ["general/j"]
+    assert [x["handle"] for x in v["unattended_wrong"]] == ["general/g"]
+    assert len(v["merges"]) == 2 and v["merges_passed"] == 2 and v["requests"] == 7
+    text = report_verify(v)
+    assert "unattended precision 3/4 (75%)" in text and "MERGE X general/h" in text
+    # The stand-in model and the real check, end to end on made-up facts.
+    same = {"kind": "expire", "entity": "Sam", "category": "general", "fact_id": "fact-001",
+            "fact": "Sam owns a kayak.", "reason": "restated", "by": "general/fact-002",
+            "by_fact": "Sam owns a red kayak.", "basis": "model"}
+    assert verify.check(same, lambda m, max_tokens: fake_model(m))["verdict"] == "agree"
+    merge = dict(same, fact="Sam paddles a kayak on weekends.",
+                 by_fact="Sam owns a kayak in the garage.")
+    got = verify.check(merge, lambda m, max_tokens: fake_model(m))
+    assert got["verdict"] == "merge", got
+    other = dict(same, fact="Sam likes tea.", by_fact="Sam owns a red kayak.")
+    assert verify.check(other, lambda m, max_tokens: fake_model(m))["verdict"] == "disagree"
+    for reason in ("superseded", "not_durable"):
+        assert verify.check(dict(same, reason=reason),
+                            lambda m, max_tokens: fake_model(m))["verdict"] == "agree"
+    # A replay answers what it holds and counts the rest.
+    with tempfile.TemporaryDirectory() as d:
+        msgs = verify.messages(same)[0]
+        append(Path(d) / "requests.jsonl", {"messages": msgs, "reply": "SAME"})
+        rp = Replay(d)
+        assert rp(msgs) == "SAME" and rp([{"role": "user", "content": "x"}]) == "NONE"
+        assert rp.missing == {"judge": 1}
 
 
 def main():
@@ -450,15 +774,21 @@ def main():
     ap.add_argument("--gold", default=str(GOLD))
     ap.add_argument("--out", default=None,
                     help="results folder (default "
-                         "~/alfie_data/llm_eval/<date>-consolidate[-fake-<how>])")
+                         "~/alfie_data/llm_eval/<date>-consolidate[-fake-<how>]; "
+                         "a new temporary folder with --replay)")
     ap.add_argument("--resume", action="store_true",
                     help="carry on in --out: entities finished there are not judged again")
     ap.add_argument("--entities", default="", help="only these, comma-separated")
     ap.add_argument("--max-requests", type=int, default=None,
                     help="per entity, as night_max_requests caps a pass (default: no cap)")
-    ap.add_argument("--fake", nargs="?", const="none", choices=("none", "pairing"),
+    ap.add_argument("--verify", action="store_true",
+                    help="add the second stage: the night's second look at each model proposal")
+    ap.add_argument("--replay", default=None, metavar="DIR",
+                    help="no model: answer from DIR/requests.jsonl, a saved run (both stages)")
+    ap.add_argument("--fake", nargs="?", const="none", choices=("none", "pairing", "model"),
                     help="no model: 'none' = judge_entity with a model that keeps "
-                         "everything; 'pairing' = the stand-in same_claim judge")
+                         "everything; 'pairing' = the stand-in same_claim judge; 'model' = "
+                         "the real judge and second look with a stand-in model")
     ap.add_argument("--self-check", action="store_true")
     ap.add_argument("--llm", default="http://localhost:8000/v1")
     ap.add_argument("--temperature", type=float, default=0.0)
@@ -466,24 +796,42 @@ def main():
     if args.self_check:
         self_check()
         return 0
+    if args.replay and args.fake:
+        print("--replay and --fake are two ways of not asking the model: give one",
+              file=sys.stderr)
+        return 2
     gold = load_gold(args.gold)
     only = [e.strip() for e in args.entities.split(",") if e.strip()]
     if only:
         gold = {e: gold[e] for e in only}
-    suffix = f"-fake-{args.fake}" if args.fake else ""
-    out = Path(args.out or Path.home() / "alfie_data/llm_eval"
-               / f"{date.today().isoformat()}-consolidate{suffix}").expanduser()
+    if args.replay:
+        args.verify = True
+        out = Path(args.out or tempfile.mkdtemp(prefix="consolidate-replay-")).expanduser()
+    else:
+        suffix = f"-fake-{args.fake}" if args.fake else ""
+        out = Path(args.out or Path.home() / "alfie_data/llm_eval"
+                   / f"{date.today().isoformat()}-consolidate{suffix}").expanduser()
     out.mkdir(parents=True, exist_ok=True)
     if not args.resume and any((out / f).exists() for f in ("requests.jsonl", "proposals.jsonl",
-                                                            "entities.jsonl")):
+                                                            "entities.jsonl", "verify.jsonl")):
         print(f"{out} holds an earlier run: give another --out, or --resume", file=sys.stderr)
         return 2
+    replay = None
     if args.fake == "pairing":
         judge, asker = pairing_judge, Asker(out, reply=keep_everything)
     else:
         from alfie_agent.night_jobs import consolidate
         judge = consolidate.judge_entity
-        if args.fake:
+        if args.replay:
+            replay = Replay(args.replay)
+            if not replay.table:
+                print(f"{args.replay} holds no saved requests", file=sys.stderr)
+                return 2
+            asker = Asker(out, reply=replay)
+            replay.asker = asker
+        elif args.fake == "model":
+            asker = Asker(out, reply=fake_model)
+        elif args.fake:
             asker = Asker(out, reply=keep_everything)
         else:
             from alfie_agent.llm_client import LLMClient
@@ -491,11 +839,20 @@ def main():
             asker = Asker(out, llm=llm)
     append(out / "runs.jsonl", {"t": time.time(), "gold": str(args.gold),
                                 "entities": list(gold), "fake": args.fake,
+                                "replay": args.replay, "verify": args.verify,
                                 "temperature": args.temperature,
                                 "max_requests": args.max_requests, "resume": args.resume})
     scores = run(gold, judge, asker, out, max_requests=args.max_requests, resume=args.resume)
-    (out / "scores.json").write_text(json.dumps(scores, indent=2, ensure_ascii=False))
     text = report(scores)
+    if args.verify:
+        proposals = [(p["entity"], p["item"]) for p in _read_jsonl(out / "proposals.jsonl")]
+        vrows = verify_stage(gold, proposals, asker, out, resume=args.resume)
+        scores["verify"] = score_verify(gold, proposals, vrows)
+        text += "\n" + report_verify(scores["verify"])
+    if replay is not None:
+        text += (f"\nrequests not in the saved run: {sum(replay.missing.values())} (judge "
+                 f"{replay.missing['judge']}, second look {replay.missing['verify']})")
+    (out / "scores.json").write_text(json.dumps(scores, indent=2, ensure_ascii=False))
     (out / "report.txt").write_text(text + "\n")
     print("\n" + text + f"\n\nresults in {out}")
     return 0

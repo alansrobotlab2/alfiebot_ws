@@ -162,3 +162,13 @@ def test_the_settings_and_the_default_state_dir_are_one():
     assert night_wiring.NIGHT_PARAMS is store.NIGHT_PARAMS
     assert store.NIGHT_PARAMS["night_state_dir"] == store.DEFAULT_STATE_DIR
     assert review.DEFAULT_STATE_DIR == store.DEFAULT_STATE_DIR
+
+
+def test_the_unattended_settings_are_declared_with_their_defaults():
+    p = store.NIGHT_PARAMS
+    assert p["night_verify_max_requests"] == 150
+    assert (p["night_auto_per_entity"], p["night_auto_per_night"]) == (20, 60)
+    assert p["night_auto_max_share"] == 0.5
+    assert (p["night_regret_days"], p["night_regret_min"], p["night_regret_share"]) == (14, 3, 0.1)
+    # agent_node declares each key from its default: a ROS type per value.
+    assert all(isinstance(v, (bool, int, float, str)) for v in p.values())

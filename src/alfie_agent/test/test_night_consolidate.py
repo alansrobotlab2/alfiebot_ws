@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from alfie_agent import claims, entities, night
+from alfie_agent import entities, night
 from alfie_agent.night_jobs import consolidate, proposals
 from alfie_agent.tools import facts, memory_tools, vault
 
@@ -304,6 +304,8 @@ def test_a_restatement_of_a_passing_moment_goes_to_a_person_too():
     assert got["state/stat-001"]["reason"] == "not_durable"
     assert got["state/stat-001"]["auto"] is False and got["state/stat-001"]["by"] is None
     assert got["state/stat-002"]["reason"] == "not_durable"
+    # Not durable is the model's call: both get the second look.
+    assert {i["basis"] for i in items} == {"model"}
 
 
 def test_undated_facts_are_never_paired():
@@ -645,59 +647,51 @@ def test_an_unreadable_entity_table_is_left_alone(v):
     assert (v / entities.ENTITIES_PATH).read_text() == "entities: [unclosed\n"
 
 
-# --- review fixes ---------------------------------------------------------------------------
+# --- every model item waits for the second look -----------------------------------------
+# What once decided ``auto`` here (shared words, words lost, hedges, superseded
+# for a person) no longer does: a model item is written ``auto: false`` and
+# the verify job decides. Only the model-less pass's items stay automatic.
 
-def test_an_unrelated_pair_from_the_model_goes_to_a_person():
+def test_an_unrelated_pair_from_the_model_waits_for_the_second_look():
     rows = [row("fact-001", "Alan is allergic to penicillin.", "12-01", "general"),
             row("fact-002", "Alan plays penicillin jazz piano.", "12-02", "general"),
             row("fact-003", "Alan keeps the jazz records upstairs.", "12-03", "general"),
             row("fact-004", "Alan plays jazz piano.", "12-05", "general")]
     model = FakeModel(answering(("allergic", "restated", "Alan plays jazz piano.")))
     items, _ = consolidate.judge_entity("Alan", rows, model)
-    assert [(i["fact_id"], i["auto"]) for i in items] == [("fact-001", False)]
-    assert "shares 0 content words" in items[0]["note"]
+    assert [(i["fact_id"], i["auto"], i["basis"]) for i in items] == [
+        ("fact-001", False, "model")]
+    assert "note" not in items[0]
 
 
-def test_a_pair_about_the_same_thing_stays_automatic():
-    assert claims.shared_words("Danny", "Danny's favorite dinosaur is a Rontosaurus.",
-                               "Danny's favorite dinosaur is the Brontosaurus.") == {
-        "favorite", "dinosaur"}
+def test_a_model_pair_about_the_same_thing_is_not_automatic_either():
     items, _ = consolidate.judge_entity(
         "Danny", DINO, FakeModel(answering(("the Rontosaurus.", "restated", "Brontosaurus."))))
-    assert [(i["fact_id"], i["reason"], i["auto"]) for i in items] == [
-        ("pref-001", "restated", True), ("pref-002", "restated", True)]
+    # pref-001's first-pass survivor (pref-002) went too, so the model's
+    # answer decided where it goes.
+    assert [(i["fact_id"], i["reason"], i["basis"], i["auto"]) for i in items] == [
+        ("pref-001", "restated", "model", False), ("pref-002", "restated", "model", False)]
 
 
-# --- superseded is for a person; restated only when little is lost ---------------------------
-
-def test_a_superseded_item_is_never_automatic():
+def test_a_superseded_item_carries_no_note():
     items, _ = consolidate.judge_entity(
         "Danny", DINO, FakeModel(answering(("the Rontosaurus.", "superseded", "Brontosaurus."))))
     got = by_fact(items)["preference/pref-002"]
-    assert got["reason"] == "superseded" and got["auto"] is False
-    assert got["note"] == "superseded: a person decides"
+    assert got["reason"] == "superseded" and got["auto"] is False and "note" not in got
 
 
-def test_a_restated_fact_holding_three_words_more_goes_to_a_person():
-    rows = [row("fact-001", "The user knows a person named Lisa and plays cards with her.",
-                "12-01", "general"),
-            row("fact-002", "The user knows people named Danny and Lisa.", "12-05", "general")]
-    model = FakeModel(answering(("plays cards", "restated", "Danny and Lisa.")))
-    items, _ = consolidate.judge_entity("User", rows, model)
+@pytest.mark.parametrize("gone,keep", [
+    ("The user knows a person named Lisa and plays cards with her.",
+     "The user knows people named Danny and Lisa."),
+    ("Danny likes space, planets and black holes.", "Danny likes space and holes and robots."),
+])
+def test_words_lost_no_longer_decide_auto(gone, keep):
+    rows = [row("fact-001", gone, "12-01", "general"), row("fact-002", keep, "12-05", "general")]
+    model = FakeModel(answering((gone[-12:], "restated", keep[-12:])))
+    items, _ = consolidate.judge_entity("Sam", rows, model)
     assert [(i["fact_id"], i["by"], i["auto"]) for i in items] == [
         ("fact-001", "general/fact-002", False)]
-    assert items[0]["note"] == ("holds 3 words general/fact-002 lacks (goes, lunch, person); "
-                                "a person decides")
-
-
-def test_a_restated_fact_holding_two_words_more_stays_automatic():
-    rows = [row("fact-001", "Danny likes space, planets and black holes.", "12-01", "general"),
-            row("fact-002", "Danny likes space and holes and robots.", "12-05", "general")]
-    model = FakeModel(answering(("black holes", "restated", "and robots.")))
-    items, _ = consolidate.judge_entity("Danny", rows, model)
-    assert [(i["fact_id"], i["auto"]) for i in items] == [("fact-001", True)]
-    assert claims.extra_words("Danny", rows[0]["fact"], rows[1]["fact"]) == {
-        "planet", "black"}
+    assert "note" not in items[0]
 
 
 def test_a_moved_in_fact_counts_as_new():
@@ -814,14 +808,13 @@ def test_the_runners_exceptions_from_the_name_step_still_propagate(v, monkeypatc
     assert ctx.state["pass"]["names_done"] is False
 
 
-def test_a_model_restated_pair_that_differs_in_a_hedge_goes_to_a_person():
+def test_a_model_restated_pair_that_differs_in_a_hedge_is_not_automatic():
     rows = [row("stat-002", "Lisa is located in the media room.", "12-01", "state"),
             row("fact-001", "Lisa is likely located in or associated with the media room.",
                 "12-05", "general")]
     model = FakeModel(answering(("Lisa is located", "restated", "likely located")))
     items, _ = consolidate.judge_entity("Lisa", rows, model)
     assert [(i["fact_id"], i["auto"]) for i in items] == [("stat-002", False)]
-    assert items[0]["note"] == "only one is hedged (likely); a person decides"
 
 
 # --- review: a request is counted once it is answered ---------------------------------------
@@ -922,3 +915,104 @@ def test_a_memory_md_too_long_for_one_request_is_noted_not_asked(v):
     assert not [m for m in model.sent if "Alfie's notes:" in m[-1]["content"]]
     assert "MEMORY.md not asked about" in res.summary
     assert "memory_hash" not in state         # asked once it is shorter
+
+
+# --- what the second look's decisions hold --------------------------------------------------
+
+PALS = [
+    row("rel-001", "Bob is a friend of Max.", "11-01", "relationship"),
+    row("rel-002", "Bob and Max became pals at school.", "12-01", "relationship"),
+    row("rel-003", "Bob and Max are friends from school.", "12-10", "relationship"),
+]
+
+
+def maybe(*lines):
+    """``answering``, or NONE when a fact it names was not sent."""
+    def answer(messages):
+        text = messages[-1]["content"]
+        if all(a in text and (b is None or b in text) for a, _, b in lines):
+            return answering(*lines)(messages)
+        return consolidate.NONE
+    return answer
+
+
+def close_as_verify(root, name="2026-12-18"):
+    with proposals.transaction(root / "state", name) as doc:
+        for it in doc["items"]:
+            it.update(status="rejected", decided_by="verify",
+                      verify={"verdict": "disagree", "answer": "DIFFERENT", "why": "x",
+                              "at": "2026-12-18T02:00:00-08:00", "tries": 1})
+
+
+def test_a_proposal_the_second_look_turned_down_is_not_written_again(v):
+    put("Bob", "relationship", PALS)
+    wrong = FakeModel(answering(("a friend of Max.", "restated", "pals")))
+    consolidate.run(make_ctx(v, wrong))
+    assert [(i["fact_id"], i["by"]) for i in proposal_items(v)] == [
+        ("rel-001", "relationship/rel-002")]
+    close_as_verify(v)
+    # The job's state lost: Bob is judged whole again, and the model repeats itself.
+    again = FakeModel(answering(("a friend of Max.", "restated", "pals")))
+    consolidate.run(make_ctx(v, again, night_="2026-12-19"))
+    assert "a friend of Max." in again.sent[0][-1]["content"]      # the fact is judged
+    assert proposal_items(v, "2026-12-19") == []                   # the same call is not kept
+
+
+def test_the_same_fact_with_another_survivor_or_reason_is_proposed(v):
+    put("Bob", "relationship", PALS)
+    consolidate.run(make_ctx(v, FakeModel(maybe(("a friend of Max.", "restated", "pals")))))
+    close_as_verify(v)
+    other = FakeModel(maybe(("a friend of Max.", "restated", "friends from school")))
+    consolidate.run(make_ctx(v, other, night_="2026-12-19"))
+    assert [(i["fact_id"], i["by"]) for i in proposal_items(v, "2026-12-19")] == [
+        ("rel-001", "relationship/rel-003")]
+    passing = FakeModel(maybe(("a friend of Max.", "not_durable", None)))
+    consolidate.run(make_ctx(v, passing, night_="2026-12-20"))
+    # rel-001 is held by the 12-19 item (pending): not judged again.
+    assert "a friend of Max." not in passing.sent[0][-1]["content"]
+    close_as_verify(v, "2026-12-19")
+    consolidate.run(make_ctx(v, passing, night_="2026-12-21"))
+    assert [(i["fact_id"], i["reason"]) for i in proposal_items(v, "2026-12-21")] == [
+        ("rel-001", "not_durable")]
+
+
+def test_a_person_rejecting_still_holds_the_fact(v):
+    put("Bob", "relationship", PALS)
+    consolidate.run(make_ctx(v, FakeModel(maybe(("a friend of Max.", "restated", "pals")))))
+    proposals.set_status(v / "state", [proposal_items(v)[0]["id"]], "rejected", expect="pending")
+    model = FakeModel(maybe(("a friend of Max.", "restated", "friends from school")))
+    consolidate.run(make_ctx(v, model, night_="2026-12-19"))
+    assert proposal_items(v, "2026-12-19") == []
+    assert "a friend of Max." not in model.sent[0][-1]["content"]
+
+
+def merge(status, **extra):
+    return {"kind": "merge", "auto": True, "entity": "Bob", "status": status,
+            "sources": [{"handle": "relationship/rel-001", "fact": PALS[0]["fact"]},
+                        {"handle": "Relationship/rel-002", "fact": PALS[1]["fact"]}],
+            "category": "relationship", "text": "x", "reason": "merged", "basis": "verify",
+            "from_item": "2026-12-17-001", **extra}
+
+
+@pytest.mark.parametrize("status,holds", [
+    ("pending", True), ("approved", True), ("undo_requested", True), ("undone", True),
+    ("rejected", True), ("applied", False), ("refused", False)])
+def test_a_merge_holds_its_two_sources_while_open(v, status, holds):
+    proposals.append(v / "state", "2026-12-17", [merge(status)])
+    held = consolidate._open_items(make_ctx(v, FakeModel()))
+    both = {("bob", "relationship/rel-001"), ("bob", "relationship/rel-002")}
+    assert (both <= held["facts"]) is holds
+    assert held["exact"] == set()
+
+
+def test_an_expire_the_second_look_closed_holds_only_itself(v):
+    item = {"kind": "expire", "auto": False, "entity": "Bob", "category": "Relationship",
+            "fact_id": "rel-001", "fact": "x", "reason": "restated",
+            "by": "relationship/rel-002", "by_fact": "y", "basis": "model",
+            "status": "rejected", "decided_by": "verify"}
+    person = dict(item, decided_by=None, fact_id="rel-003")
+    proposals.append(v / "state", "2026-12-17", [item, person])
+    held = consolidate._open_items(make_ctx(v, FakeModel()))
+    assert held["exact"] == {("bob", "relationship/rel-001", "restated",
+                              "relationship/rel-002")}
+    assert held["facts"] == {("bob", "relationship/rel-003")}

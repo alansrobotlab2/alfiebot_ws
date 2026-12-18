@@ -69,7 +69,8 @@ def _problem(module, name):
 def test_the_night_modules_exist():
     names = {p.name for p in _night_modules()}
     assert {"night.py", "night_store.py", "apply.py", "consolidate.py", "digest.py",
-            "housekeeping.py", "measure.py", "jobs.py", "proposals.py"} <= names
+            "housekeeping.py", "measure.py", "jobs.py", "proposals.py",
+            "verify.py"} <= names
 
 
 def test_night_code_imports_only_the_memory_modules():

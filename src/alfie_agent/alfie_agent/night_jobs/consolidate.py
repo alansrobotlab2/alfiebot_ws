@@ -26,14 +26,15 @@ that changes facts. Per entity:
    (``F3 restated F7``); Python checks every line and decides. The model's
    answer is evidence, never a verdict: of a pair the model calls restated
    the one that says more stays (``claims.stands_for``), ``superseded``
-   needs a newer fact, chains resolve to one survivor, and ``not_durable`` is
-   always for a person to approve.
+   needs a newer fact, and chains resolve to one survivor.
 
-Only ``restated`` items may be marked ``auto`` (applied with nobody involved
-when armed): from the first pass, or from the model when the two facts share
-``claims.AUTO_MIN_SHARED`` content words and the retired one holds no more
-than ``claims.AUTO_MAX_EXTRA`` its survivor lacks (``claims.unattended_why``).
-``superseded`` always goes to a person.
+Only the first pass's items are written ``auto`` (applied with nobody
+involved when armed). Every item the model proposed is written ``auto:
+false`` with ``basis: model``: the ``verify`` job gives it a second, narrow
+look, and only an item both looks agree on is made automatic there
+(``night_jobs/verify.py``). An item the second look closed holds only that
+exact proposal: the judge may propose the same fact again for another reason
+or another survivor, never the same one twice (``_open_items``).
 
 The model is Qwen on the robot, one request at a time and shared with live
 conversation, so a request stays under about 1,500 prompt tokens (the name
@@ -156,7 +157,7 @@ _MEMORY_ENTRY_MAX = 300
 _NAME_FACTS, _NAME_FACT_CHARS = 3, 150
 # A proposal item on a fact in one of these states holds the fact: it is not
 # judged again until a person or apply settles it ("refused" and "applied"
-# release it).
+# release it). One the second look rejected holds only itself (_open_items).
 OPEN = ("pending", "approved", "rejected", "undo_requested", "undone")
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.S)
@@ -403,7 +404,7 @@ class _Entity:
         more nor is newer than that member (``claims.stands_for``): then the member
         stays. ``superseded`` edges then chain to one survivor; a cycle is
         broken by keeping its newest fact. A fact whose survivor is itself
-        proposed not durable goes the same way, for a person to decide.
+        proposed not durable goes the same way.
         """
         refused = stats["refused"]
         age = {k: self.by_key[k].age for k in self.by_key}
@@ -479,7 +480,9 @@ class _Entity:
             root, via_superseded = resolve(key)
             _, reason, basis = target[key]
             if root in transient:
-                items.append(self._item(f, "not_durable", None, basis,
+                # Not durable is the model's call, whatever paired the two:
+                # the second look asks about it (it skips same_claim items).
+                items.append(self._item(f, "not_durable", None, "model",
                                         note=f"same as {root}, proposed not durable"))
                 continue
             r = self.by_key[root]
@@ -491,12 +494,9 @@ class _Entity:
         return items
 
     def _item(self, f, reason, by, basis, note=""):
-        auto = reason != "not_durable"
-        if auto and (basis != "same_claim" or reason != "restated"):
-            why = claims.unattended_why(self.entity, reason, f.text, by.text)
-            if why:
-                auto = False
-                note = note or why.replace("its survivor", by.key)
+        # The model-less pass's own restatements run unattended as before;
+        # anything the model proposed waits for the second look (verify).
+        auto = basis == "same_claim" and reason == "restated"
         item = {"kind": "expire", "auto": auto, "entity": self.entity,
                 "category": f.category, "fact_id": f.id, "fact": f.text, "reason": reason,
                 "by": by.key if by else None, "by_fact": by.text if by else None,
@@ -741,18 +741,47 @@ def memory_messages(entries):
 
 # --- the job ---------------------------------------------------------------------
 
+def _fact_key(category, fact_id):
+    return f"{facts.normalize_category(category)}/{fact_id}"
+
+
+def _exact(entity, item):
+    """An expire item as the one proposal it is: (entity, fact, reason, survivor)."""
+    by = item.get("by")
+    if by:
+        cat, _, fid = str(by).partition("/")
+        by = _fact_key(cat, fid)
+    return (str(entity or "").casefold(), _fact_key(item.get("category"), item.get("fact_id")),
+            item.get("reason"), by or None)
+
+
 def _open_items(ctx):
     """What earlier proposals already hold: fact keys per entity, alias names,
-    MEMORY.md entries."""
-    held = {"facts": set(), "alias": set(), "memory": set()}
+    MEMORY.md entries, and the exact proposals the second look turned down.
+
+    An item in an ``OPEN`` status holds its fact, but one the second look
+    closed (rejected, ``decided_by: verify``) holds only that proposal
+    (``exact``): the
+    same fact may come back with another reason or survivor. A ``merge``
+    item holds its two sources while it is open; applied or refused, it
+    holds nothing (they are retired, or it no longer fits the vault).
+    """
+    held = {"facts": set(), "alias": set(), "memory": set(), "exact": set()}
     for _, item in proposals.all_items(ctx.state_dir):
         if item.get("status") not in OPEN:
             continue
         kind = item.get("kind")
-        if kind == "expire":
-            held["facts"].add((str(item.get("entity", "")).casefold(),
-                               f"{facts.normalize_category(item.get('category'))}"
-                               f"/{item.get('fact_id')}"))
+        entity = str(item.get("entity", "")).casefold()
+        if (kind == "expire" and item.get("status") == "rejected"
+                and item.get("decided_by") == "verify"):
+            held["exact"].add(_exact(entity, item))
+        elif kind == "expire":
+            held["facts"].add((entity, _fact_key(item.get("category"), item.get("fact_id"))))
+        elif kind == "merge":
+            for source in item.get("sources") or []:
+                cat, _, fid = str((source or {}).get("handle") or "").partition("/")
+                if cat and fid:
+                    held["facts"].add((entity, _fact_key(cat, fid)))
         elif kind == "move_facts":
             src = str(item.get("src", "")).casefold()
             for k in item.get("fact_ids") or []:
@@ -859,6 +888,8 @@ def _do_facts(ctx, run, held):
             before = stats["requests"]
             items = ent.judge(unit, ctx.ask, stats)
             p["requests"] += stats["requests"] - before
+            # The second look turned this very proposal down before: not again.
+            items = [it for it in items if _exact(entity, it) not in held["exact"]]
             run.append(items)
             p["same_claim"] += sum(1 for it in items if it["basis"] == "same_claim")
             progress[entity].extend(unit.keys())
