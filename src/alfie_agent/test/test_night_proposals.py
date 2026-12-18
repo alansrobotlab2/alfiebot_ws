@@ -75,3 +75,17 @@ def test_set_status_only_changes_items_still_as_expected(tmp_path):
                         "2026-12-20-001": "gone"}
     assert proposals.find(tmp_path, "2026-12-18-001")[1]["reviewed_at"] == "now"
     assert proposals.find(tmp_path, "2026-12-18-002")[1]["status"] == "applied"
+
+
+def test_transaction_writes_changes_and_holds_the_lock(tmp_path):
+    proposals.append(tmp_path, "2026-12-18", [_expire()])
+    with proposals.transaction(tmp_path, "2026-12-18") as doc:
+        doc["items"][0]["status"] = "applied"
+    assert proposals.find(tmp_path, "2026-12-18-001")[1]["status"] == "applied"
+    with proposals.transaction(tmp_path, "2026-12-19") as doc:
+        assert doc is None
+    with pytest.raises(RuntimeError):
+        with proposals.transaction(tmp_path, "2026-12-18") as doc:
+            doc["items"][0]["status"] = "undone"
+            raise RuntimeError("the change failed")
+    assert proposals.find(tmp_path, "2026-12-18-001")[1]["status"] == "applied"

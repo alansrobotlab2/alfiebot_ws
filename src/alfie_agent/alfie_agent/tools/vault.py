@@ -22,6 +22,7 @@ Security model (the first two kept verbatim from lloyd):
     those are read back into later prompts, so one bad write would stay. The
     agent's own code writes them through ``write()``.
 """
+import os
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -154,6 +155,24 @@ def _vault_write(params):
     return write(rel, params.get("content"))
 
 
+def _write_whole(target, data):
+    """Put ``data`` at ``target`` so a reader sees the old file or the new one.
+
+    Written beside the target, synced, then renamed over it. Writing in place
+    truncates first: a power cut then (the Orin lost power without a shutdown
+    on 2026-12-17) leaves a shorter file, and a cut ``memory/entities.yaml``
+    still parses as a smaller table 12 times out of 16, which the next save
+    makes permanent. The temporary name does not end in ``.md``, so the search
+    index never picks it up.
+    """
+    tmp = target.with_name(f".{target.name}.tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, target)
+
+
 def write(rel, content):
     """Write ``content`` to the vault-relative path ``rel`` (the agent's own
     writes: memory, facts, episode notes). Result dict as the tool's."""
@@ -170,7 +189,7 @@ def write(rel, content):
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         data = str(content)
-        target.write_text(data, encoding="utf-8")
+        _write_whole(target, data)
     except OSError as e:
         return _err(f"could not write {rel}: {e}")
     byte_count = len(data.encode("utf-8"))

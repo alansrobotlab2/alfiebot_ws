@@ -219,3 +219,23 @@ def set_status(state_dir, item_ids, status, expect, **fields):
             if hit:
                 _write(path, doc)
     return changed, moved_on
+
+
+@contextmanager
+def transaction(state_dir, name):
+    """Hold the proposals lock over one file while its items are acted on.
+
+    Yields the file's dict (None when there is none); whatever the caller
+    changed in it is written when the block ends without an exception. The
+    apply job does each item inside one of these, so "read the status, change
+    the vault, write the status" cannot be interleaved with ``memory_review``:
+    without it a reject that landed between the read and the write was applied
+    anyway, after the command had said "Rejected". Raises ``Corrupt``.
+    """
+    with _locked(state_dir):
+        path = _path(state_dir, name)
+        doc = _read(path)
+        before = json.dumps(doc, sort_keys=True)
+        yield doc
+        if doc is not None and json.dumps(doc, sort_keys=True) != before:
+            _write(path, doc)
