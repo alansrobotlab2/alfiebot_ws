@@ -3,11 +3,15 @@ housekeeping — the nightly restore point, a search-daemon check, and trimming
 the run log.
 
 1. Copies ``memory/facts``, ``memory/entities.yaml`` and ``alfie/MEMORY.md`` to
-   ``<state_dir>/snapshots/<night>/`` before any job of the pass changes them,
-   and keeps the newest ``night_snapshots_keep`` (14). On 2026-12-17 the copy
-   was 49 fact files and MEMORY.md, 0.18 MB (0.4 MB on disk). A missing or
-   empty fact tree is not copied: it would sit there looking like a valid
-   restore point. Pruning never removes the last snapshot that has facts in it.
+   ``<state_dir>/snapshots/<night>/`` before any job of the pass changes them.
+   A pass can be started by hand several times a day: when the memory changed
+   since this night's latest snapshot, a further one is taken as
+   ``<night>.<HHMM>``, so facts filed between two passes are never in no
+   snapshot; when nothing changed, none is. Snapshots of the newest
+   ``night_snapshots_keep`` (14) nights are kept. On 2026-12-17 a copy was 49
+   fact files and MEMORY.md, 0.18 MB (0.4 MB on disk). A missing or empty fact
+   tree is not copied: it would sit there looking like a valid restore point.
+   Pruning never removes the last snapshot that has facts in it.
 2. Asks the search daemon (``qmd_url``) for ``/health`` once, 2 s. A down
    daemon is reported in the summary, never a failure: it is not this job's to
    fix.
@@ -17,6 +21,7 @@ It writes nothing in the vault. Every JSONL rewrite goes through a sibling file
 and a rename, and a file with a line that does not parse is left as it is
 (lloyd: a bare cp shrank an 11-row series to 1).
 """
+import hashlib
 import json
 import os
 import re
@@ -38,7 +43,9 @@ DEFAULT_KEEP = 14
 DEFAULT_RUNS_KEEP_DAYS = 90
 DEFAULT_QMD_URL = "http://localhost:8181/query"
 QMD_TIMEOUT_S = 2.0
-_NIGHT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# ``<night>`` (the pass's first snapshot) or ``<night>.<HHMM>`` (a later one
+# the same night); any other name in the folder is not ours.
+_SNAP_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(\.\d{4})?$")
 
 
 class Refused(Exception):
@@ -56,18 +63,68 @@ def _tree_size(root):
     return files, size
 
 
+def _files(facts_dir, extras):
+    """(name in a snapshot, path) of every file a snapshot holds or would hold."""
+    out = []
+    if facts_dir.is_dir():
+        out += [(f"facts/{p.relative_to(facts_dir).as_posix()}", p)
+                for p in facts_dir.rglob("*") if p.is_file()]
+    out += [(name, path) for name, path in extras if path.is_file()]
+    return sorted(out)
+
+
+def _digest(files):
+    h = hashlib.sha256()
+    for name, path in files:
+        h.update(name.encode("utf-8") + b"\0")
+        h.update(path.read_bytes() + b"\0")
+    return h.hexdigest()
+
+
+def source_digest(vault):
+    """The content of the three snapshotted sources, as one hash."""
+    return _digest(_files(vault / FACTS_DIR,
+                          [(name, vault / rel) for rel, name in COPIED]))
+
+
+def snapshot_digest(folder):
+    """The same hash over a snapshot's copy (read from disk, so a snapshot
+    made before digests were recorded, or by hand, compares too)."""
+    return _digest(_files(folder / "facts", [(name, folder / name) for _, name in COPIED]))
+
+
+def _night_snapshots(root, night_):
+    """This night's snapshots, oldest first."""
+    if not root.is_dir():
+        return []
+    return sorted((p for p in root.iterdir() if p.is_dir()
+                   and (m := _SNAP_RE.match(p.name)) and m.group(1) == night_),
+                  key=lambda p: p.name)
+
+
 def snapshot(ctx):
-    """Copy the memory files to ``snapshots/<night>/``; returns the manifest
-    path, or None when this night's snapshot already exists.
+    """Copy the memory files to ``snapshots/<night>/`` (or ``<night>.<HHMM>``
+    when this night has one already and the memory changed since its latest);
+    returns ``(folder, '')``, or ``(None, why none was made)``.
 
     The copy is made in a hidden sibling folder and renamed into place, so a
     pass cut off half-way leaves no folder that looks complete; the next pass
     starts that copy again.
     """
     root = ctx.state_dir / SNAPSHOTS
-    dest = root / ctx.night
-    if dest.exists():
-        return None
+    taken = _night_snapshots(root, ctx.night)
+    digest = None
+    if taken:
+        latest = taken[-1]
+        digest = source_digest(ctx.vault)
+        if snapshot_digest(latest) == digest:
+            return None, f"snapshot {latest.name} is current"
+        name = f"{ctx.night}.{ctx.now():%H%M}"
+        if (root / name).exists():
+            return None, f"snapshot {name} already there"
+    else:
+        name = ctx.night
+    dest = root / name
     try:
         folders, bad = measure.read_fact_tree(ctx.vault / FACTS_DIR)
     except measure.Unreadable as e:
@@ -78,22 +135,23 @@ def snapshot(ctx):
     root.mkdir(parents=True, exist_ok=True)
     for stale in root.glob(".*.tmp"):
         shutil.rmtree(stale, ignore_errors=True)
-    tmp = root / f".{ctx.night}.tmp"
+    tmp = root / f".{name}.tmp"
     shutil.copytree(ctx.vault / FACTS_DIR, tmp / "facts")
     copied = ["facts"]
-    for rel, name in COPIED:
+    for rel, fname in COPIED:
         src = ctx.vault / rel
         if src.is_file():
-            shutil.copy2(src, tmp / name)
-            copied.append(name)
+            shutil.copy2(src, tmp / fname)
+            copied.append(fname)
     files, size = _tree_size(tmp)
-    manifest = {"night": ctx.night, "made": ctx.now().isoformat(timespec="seconds"),
+    manifest = {"night": ctx.night, "name": name,
+                "made": ctx.now().isoformat(timespec="seconds"),
                 "facts": facts, "fact_files_unreadable": bad, "copied": copied,
-                "files": files, "bytes": size}
+                "files": files, "bytes": size, "digest": snapshot_digest(tmp)}
     with open(tmp / MANIFEST, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=1)
     os.replace(tmp, dest)
-    return dest / MANIFEST
+    return dest, ""
 
 
 def _has_facts(folder):
@@ -112,7 +170,8 @@ def _has_facts(folder):
 
 
 def prune(state_dir, keep):
-    """Remove all but the newest ``keep`` snapshots; returns the names removed.
+    """Remove the snapshots of all but the newest ``keep`` nights (every
+    snapshot of a kept night stays); returns the names removed.
 
     When none of the kept ones has facts, the newest older one that does is
     kept too: the last good restore point is never the one pruned.
@@ -120,10 +179,12 @@ def prune(state_dir, keep):
     root = state_dir / SNAPSHOTS
     if not root.is_dir():
         return []
-    nights = sorted((p for p in root.iterdir() if p.is_dir() and _NIGHT_RE.match(p.name)),
-                    key=lambda p: p.name, reverse=True)
-    keep = max(1, int(keep))
-    kept, extra = nights[:keep], nights[keep:]
+    snaps = sorted((p for p in root.iterdir() if p.is_dir() and _SNAP_RE.match(p.name)),
+                   key=lambda p: p.name, reverse=True)
+    nights = sorted({_SNAP_RE.match(p.name).group(1) for p in snaps}, reverse=True)
+    kept_nights = set(nights[:max(1, int(keep))])
+    kept = [p for p in snaps if _SNAP_RE.match(p.name).group(1) in kept_nights]
+    extra = [p for p in snaps if p not in kept]
     if extra and not any(_has_facts(p) for p in kept):
         for p in extra:
             if _has_facts(p):
@@ -206,13 +267,13 @@ def run(ctx):
     cfg = ctx.config
     outputs, notes, status = [], [], night.OK
     try:
-        manifest = snapshot(ctx)
-        if manifest is None:
-            notes.append(f"snapshot {ctx.night} already there")
+        folder, why = snapshot(ctx)
+        if folder is None:
+            notes.append(why)
         else:
-            outputs.append(str(manifest))
-            info = json.loads(manifest.read_text(encoding="utf-8"))
-            notes.append(f"snapshot {ctx.night}: {info['files']} files, "
+            outputs.append(str(folder))
+            info = json.loads((folder / MANIFEST).read_text(encoding="utf-8"))
+            notes.append(f"snapshot {folder.name}: {info['files']} files, "
                          f"{info['bytes'] / 1e6:.2f} MB")
     except Refused as e:
         status = night.FAILED

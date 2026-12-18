@@ -62,7 +62,7 @@ def test_snapshot_copies_memory_and_leaves_the_vault_alone(tmp_path):
     res = housekeeping.run(_ctx(tmp_path, vault))
     assert res.status == night.OK, res.summary
     snap = tmp_path / "state" / "snapshots" / "2026-12-18"
-    assert res.outputs == [str(snap / "snapshot.json")]
+    assert res.outputs == [str(snap)]
     assert res.report == ""
     assert (snap / "facts" / "Alan" / "Alan-general.md").read_text() == \
         (vault / "memory" / "facts" / "Alan" / "Alan-general.md").read_text()
@@ -74,15 +74,55 @@ def test_snapshot_copies_memory_and_leaves_the_vault_alone(tmp_path):
     assert not list((tmp_path / "state" / "snapshots").glob(".*"))
 
 
-def test_existing_snapshot_is_left_as_it_is(tmp_path):
+def test_second_pass_with_nothing_changed_takes_no_snapshot(tmp_path):
+    vault = _vault(tmp_path)
+    housekeeping.run(_ctx(tmp_path, vault))
+    snap = tmp_path / "state" / "snapshots" / "2026-12-18"
+    # A snapshot from before digests were recorded compares by its content.
+    manifest = json.loads((snap / "snapshot.json").read_text())
+    del manifest["digest"]
+    (snap / "snapshot.json").write_text(json.dumps(manifest))
+    res = housekeeping.run(_ctx(tmp_path, vault, now=NOW + timedelta(hours=5)))
+    assert res.status == night.OK
+    assert res.outputs == []
+    assert "2026-12-18 is current" in res.summary
+    assert [p.name for p in (tmp_path / "state" / "snapshots").iterdir()] == ["2026-12-18"]
+
+
+def test_second_pass_after_a_change_takes_a_further_snapshot(tmp_path):
+    vault = _vault(tmp_path)
+    housekeeping.run(_ctx(tmp_path, vault))
+    _fact_file(vault, "Gracie", [{"id": "fact-001", "fact": "Gracie is a dog.",
+                                  "expired_at": None, "invalid_at": None}])
+    later = NOW.replace(hour=14, minute=5)
+    res = housekeeping.run(_ctx(tmp_path, vault, now=later))
+    assert res.status == night.OK, res.summary
+    root = tmp_path / "state" / "snapshots"
+    snap = root / "2026-12-18.1405"
+    assert res.outputs == [str(snap)]
+    assert (snap / "facts" / "Gracie" / "Gracie-general.md").exists()
+    assert not (root / "2026-12-18" / "facts" / "Gracie").exists()
+    assert json.loads((snap / "snapshot.json").read_text())["facts"] == 3
+    # Nothing changed since that one: no third.
+    res = housekeeping.run(_ctx(tmp_path, vault, now=later + timedelta(hours=1)))
+    assert res.outputs == [] and "2026-12-18.1405 is current" in res.summary
+    # MEMORY.md is compared too; a name already taken this minute is left as it is.
+    (vault / "alfie" / "MEMORY.md").write_text("# Alfie's memory\n\n- two (2026-12-18)\n")
+    res = housekeeping.run(_ctx(tmp_path, vault, now=later))
+    assert res.outputs == [] and "2026-12-18.1405 already there" in res.summary
+    res = housekeeping.run(_ctx(tmp_path, vault, now=later + timedelta(minutes=1)))
+    assert res.outputs == [str(root / "2026-12-18.1406")]
+    assert (root / "2026-12-18.1406" / "MEMORY.md").read_text().endswith("- two (2026-12-18)\n")
+
+
+def test_hand_made_snapshot_that_differs_is_kept_and_another_taken(tmp_path):
     vault = _vault(tmp_path)
     snap = tmp_path / "state" / "snapshots" / "2026-12-18"
     snap.mkdir(parents=True)
     (snap / "mine.txt").write_text("keep")
     res = housekeeping.run(_ctx(tmp_path, vault))
     assert res.status == night.OK
-    assert res.outputs == []
-    assert "already there" in res.summary
+    assert res.outputs == [str(snap.parent / "2026-12-18.0300")]
     assert [p.name for p in snap.iterdir()] == ["mine.txt"]
 
 
@@ -155,6 +195,30 @@ def test_run_prunes_to_config(tmp_path):
     left = sorted(p.name for p in (state / "snapshots").iterdir())
     assert left == ["2026-12-04", "2026-12-18"]
     assert "pruned 3" in res.summary
+
+
+def test_prune_counts_nights_not_folders(tmp_path):
+    state = tmp_path / "state"
+    for name in ("2026-12-01", "2026-12-01.1400", "2026-12-02", "2026-12-02.0915",
+                 "2026-12-02.2200", "2026-12-03", "2026-12-03.1200"):
+        _old_snapshot(state, name, 10)
+    (state / "snapshots" / "2026-12-01.x").mkdir()          # neither form: left alone
+    removed = housekeeping.prune(state, 2)
+    assert sorted(removed) == ["2026-12-01", "2026-12-01.1400"]
+    left = sorted(p.name for p in (state / "snapshots").iterdir())
+    assert left == ["2026-12-01.x", "2026-12-02", "2026-12-02.0915", "2026-12-02.2200",
+                    "2026-12-03", "2026-12-03.1200"]
+
+
+def test_prune_keeps_the_last_snapshot_with_facts_across_nights(tmp_path):
+    state = tmp_path / "state"
+    _old_snapshot(state, "2026-12-01", 10)
+    _old_snapshot(state, "2026-12-01.1200", 11)
+    _old_snapshot(state, "2026-12-02", 0)
+    _old_snapshot(state, "2026-12-02.1300", 0)
+    removed = housekeeping.prune(state, 1)
+    assert removed == ["2026-12-01"]
+    assert (state / "snapshots" / "2026-12-01.1200").exists()
 
 
 class _Health(http.server.BaseHTTPRequestHandler):
