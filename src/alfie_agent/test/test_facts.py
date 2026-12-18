@@ -556,3 +556,15 @@ def test_returned(v, ent, tmp_path_factory):
     assert facts.expire_fact("Zoe", "general", "fact-001", reason="not_durable",
                              now="2999-01-01T00:00:00+00:00")
     assert [r["entity"] for r in facts.returned()] == ["Bob"]
+
+
+def test_a_return_is_noticed_when_the_stamp_carries_the_proposal(v, ent):
+    """apply stamps "restated (<item id>)", not the bare word."""
+    facts.add_facts("Zoe", "preference", ["Zoe likes green tea."])
+    facts.expire_fact("Zoe", "preference", "pref-001", reason="restated (2026-12-18-004)",
+                      by="preference/pref-009")
+    assert facts.base_reason("restated (2026-12-18-004)") == "restated"
+    assert facts.base_reason(None) == "" and facts.base_reason("merged") == "merged"
+    facts.add_facts("Zoe", "general", ["Zoe likes green tea."])
+    assert facts.get("Zoe", "preference", "pref-001")["returned_as"] == "general/fact-001"
+    assert [r["reason"] for r in facts.returned()] == ["restated"]

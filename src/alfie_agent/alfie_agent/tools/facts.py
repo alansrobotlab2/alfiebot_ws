@@ -81,6 +81,14 @@ _ALIASES = {"preferences": "preference", "likes": "preference",
 COVERED_REASONS = ("restated", "superseded", "merged")
 PASSING_REASONS = ("not_durable",)
 RETURN_REASONS = COVERED_REASONS + PASSING_REASONS
+
+
+def base_reason(reason):
+    """The reason word of an ``expired_reason``: the night's ``apply`` stamps
+    "restated (2026-12-18-004)", the reason and the proposal that asked."""
+    return str(reason or "").split(" (", 1)[0].strip()
+
+
 # A fact's ``returned_at`` keeps the newest of its returns.
 RETURNS_KEPT = 5
 
@@ -404,7 +412,8 @@ def add_facts(entity, category, texts, *, source_doc=None, confidence=0.8):
         mine = all_facts(entity, include_invalid=True)
         held = [f.get("fact") for f in mine if not retired(f)]
         gone = [f for f in mine
-                if f.get("expired_at") and f.get("expired_reason") in RETURN_REASONS]
+                if f.get("expired_at")
+                and base_reason(f.get("expired_reason")) in RETURN_REASONS]
         try:
             rel, facts = _load(entity, category)
         except _Unreadable as e:
@@ -835,7 +844,8 @@ def returned(since=None, tree=None):
             if floor is not None and max(back) < floor:
                 continue
             out.append({"entity": p.parent.name, "handle": f"{cat}/{f.get('id')}",
-                        "reason": f.get("expired_reason"), "expired_at": str(f["expired_at"]),
+                        "reason": base_reason(f.get("expired_reason")),
+                        "expired_at": str(f["expired_at"]),
                         "returned_at": max(back).astimezone(timezone.utc).isoformat(),
                         "returned_as": f.get("returned_as")})
     out.sort(key=lambda r: r["returned_at"], reverse=True)
