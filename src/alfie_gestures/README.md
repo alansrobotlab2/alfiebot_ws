@@ -106,7 +106,7 @@ Clips that use only the right arm play on the left when mirrored.
 |  | `peekaboo` | yes | Hands over the face, then thrown open: peekaboo! |
 |  | `shiver` | yes | Arms hugged in, trembling: brr, it is cold. |
 |  | `startle` |  | Flinch at a sudden noise: arms jerk up, head back, eyes wide. |
-|  | `yawn_stretch` |  | Arms up and out, head back, eyes squeezed: a big yawn and stretch, sleepy. |
+|  | `yawn_stretch` |  | Arms up and apart, head back, eyes squeezed: a big yawn and stretch, sleepy. |
 | Tasks | `flex` | yes | Both arms up in a muscle flex: strong, proud, I did it. |
 |  | `oops` | yes | Both hands to the head: oops, oh no, that went wrong. |
 |  | `shade_eyes` |  | Hand flat over the brow, head scanning left and right: looking for something far away. |
