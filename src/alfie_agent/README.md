@@ -106,6 +106,10 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 - **`tools/`** — in-process tool modules behind lloyd's `list_tools()` /
   `call_tool()` interface (so they can be lifted behind an MCP server later):
   - `vault.py` — `vault_read`, `vault_write` (path-escape-guarded, audited).
+    Every write lands by rename (a temp file beside the target, fsync,
+    replace), so a power cut leaves the old file or the new one: written in
+    place, a cut `memory/entities.yaml` still parsed as a smaller table 12
+    times out of 16, which the next save would have made permanent.
     The model's `vault_write` cannot touch `alfie/SOUL.md`, `alfie/MEMORY.md`
     or `memory/`: his personality, the list injected into every prompt and
     what memory wrote. `MEMORY.md` changes only through the `memory_*` tools,
@@ -229,7 +233,7 @@ prompt.
 | `recent_max_items` | `5` | max recent-interaction summaries injected at episode start |
 | `compaction_enabled` | `true` | write episode summaries into memory on idle |
 | `digest_days` / `digest_max_chars` | `2` / `900` | day digests read into the `# Earlier days` section of every conversation, and its size cap ([Night jobs](#night-jobs)) |
-| `night_enabled` | `true` | the night jobs; `false`: no runner, no services, no `# Earlier days` |
+| `night_enabled` | `true` | the night jobs; `false` turns off the runner, its two services, the 10 Hz watch and `# Earlier days`, not how facts are filed ([Night jobs](#night-jobs)) |
 | `night_state_dir` | `~/.alfie_agent/night` | the night jobs' run records, proposals and snapshots (outside the vault) |
 | `night_window_start_hour` / `night_window_end_hour` | `1` / `5` | local hours a pass may start in |
 | `night_idle_s` | `1200.0` | idle time before a pass starts in the window |
@@ -237,7 +241,7 @@ prompt.
 | `night_resume_idle_s` | `300.0` | a pass that gave way goes on after this much idle time, any hour |
 | `night_consolidate_mode` | `plan` | `plan`: proposals only, applied when approved; `armed`: the automatic ones are applied too, capped |
 | `night_max_requests` | `20` | model requests the consolidation job may send in a pass |
-| `night_snapshots_keep` | `14` | nightly snapshots of the memory files kept |
+| `night_snapshots_keep` | `14` | nights whose snapshots of the memory files are kept |
 | `memory_max_bytes` | `1500` | byte cap on `alfie/MEMORY.md` (injected every episode); adds past it are refused |
 | `prefetch_enabled` | `true` | per-turn `<context>` prefetch (`prefetch.py`) |
 | `prefetch_budget_ms` | `150` | hard wall for the prefetch legs; late legs are abandoned (a late vault hit rides the next turn) |
@@ -488,8 +492,12 @@ Alfie has no "new chat" button, so context is managed automatically as
   - `<vault>/memory/facts/<Entity>/<Entity>-<category>.md` — one file per entity
     and category in **lloyd's fact-file format** (same frontmatter, category
     vocabulary, `<prefix>-NNN` ids and bitemporal `expired_at`/`invalid_at`
-    fields; `provenance: ALFIE_VOICE`). Exact duplicates and paraphrases of a
-    fact the person already has are refused (`facts.same_claim`). A name goes
+    fields; `provenance: ALFIE_VOICE`). A fact that adds nothing to one the
+    person already has, word for word or reworded, is refused; one that adds a
+    word of detail ("severely allergic" beside "allergic") is filed, and the
+    thinner one is left for the night job to retire (on 2026-12-17 the vault
+    held 36 near-duplicate pairs). Moving facts to another name copies on the
+    same rule. A name goes
     through the entity table first (`entities.resolve`): an alias, a declared
     name, a known voice, face or pet name, or an existing folder in another
     case all file under the one spelling; a name that matches nothing is
@@ -515,8 +523,11 @@ Alfie has no "new chat" button, so context is managed automatically as
     while the last one is being summarized no longer waits for it.
   - The summarizer is told the names already on file
     (`entities.names_for_prompt`: declared names, known voices, faces and
-    pets, then the fact folders with the most facts) and to use exactly those
-    spellings. On 2026-12-17 the vault held 414 facts in 20 folders, among
+    pets, then the fact folders with the most facts): when the conversation
+    is about one of them, it spells the name exactly so; anyone else keeps the
+    name as it was said. It is not told to match names by sound: a guest
+    called Dana would be filed under Danny. A name that may be a mishearing
+    is the night job's question, a proposal a person approves. On 2026-12-17 the vault held 414 facts in 20 folders, among
     them `User`, `UserAlan`, `Someone` and `he`, and none had ever been
     retired. The voice, face and pet names come from a cache in the node,
     refreshed hourly and after a learn, forget or rename: the summary and
@@ -545,10 +556,11 @@ Alfie has no "new chat" button, so context is managed automatically as
     when the voice was not recognized), plus entities still in the episode's
     focus → up to 2 entities × 3 facts. A name that is an alias in the entity
     table finds the facts of the name it means (`facts.resolve_entity`, as
-    `fact_get` does). The table is parsed only when its file changes (one
-    `stat` a lookup): on 2026-12-17 the logged prefetch took a median of 79 ms
-    and p90 161 ms a turn before the fact files were cached, against its
-    150 ms budget;
+    `fact_get` does). The table is parsed only when its file changes, but it
+    is copied on each read: five lookups a turn measured 3.3 ms on the Orin
+    with no candidate names, 9 ms with 300 and 48 ms with 2,000. The budget
+    is 150 ms, and on 2026-12-17 the logged prefetch took a median of 79 ms
+    and p90 161 ms a turn before the fact files were cached;
   - **vault** — one OR-mode BM25 qmd query over the message's content words plus
     the episode's decaying focus keywords; a hit is kept only if it shares ≥ 2 of
     the message's own (stemmed) keywords — qmd's fused score is rank-relative and
@@ -598,7 +610,7 @@ process: a second process sending requests took the engine down on
 
 | Job | Model | Cap | What it does |
 |---|---|---|---|
-| `housekeeping` | no | 120 s | copies `memory/facts`, `memory/entities.yaml` and `alfie/MEMORY.md` to `snapshots/<night>/` before anything else of the pass runs (keeps `night_snapshots_keep`, 14); checks the search daemon answers; drops `runs.jsonl` rows older than 90 days |
+| `housekeeping` | no | 120 s | copies `memory/facts`, `memory/entities.yaml` and `alfie/MEMORY.md` to `snapshots/<night>/` before anything else of the pass runs, and a further `snapshots/<night>.<HHMM>/` when a later pass the same night finds memory changed since the last one (keeps the snapshots of the newest `night_snapshots_keep`, 14, nights); checks the search daemon answers; drops `runs.jsonl` rows older than 90 days |
 | `measure` | no | 120 s | one row a night in `measure.jsonl`: current and retired facts, entities, candidates, near-duplicate pairs, `MEMORY.md` size, the day's conversations and turns, how often each prefetch leg found something, proposals waiting |
 | `consolidate` | yes | 900 s | for each entity touched since the last good pass, then the backlog oldest first: which of its facts are restated by, or superseded by, another, or not worth keeping; one question per candidate name (a mishearing of a known name?) and one over `MEMORY.md`. Writes proposals only; at most `night_max_requests` (20) requests a pass |
 | `apply` | no | 120 s | the one job that changes facts, from proposals: what a person approved, and in `armed` mode the automatic ones; undo requests. A fact that changed since it was proposed is refused, not retired |
@@ -625,24 +637,45 @@ conversation summary (about 15 a day): a spoken turn or a plan's step cuts it
 at once, and it is asked again later. A conversation opening, a plan or an
 errand starting stops the pass, and a check on the node's 10 Hz tick stops it
 within a tick of anything else making him busy (a timer starting a skill, an
-`ab_trial` run). It pauses at the job it was in and goes on from there after
+`ab_trial` run). That check stops it again on every tick he is busy, not once,
+so a stop lost at the start of a pass, or a pass that went on, is caught. It pauses at the job it was in and goes on from there after
 `night_resume_idle_s` (5 min) idle, at any hour. The client cannot stop MLC
 reading a prompt, so each request stays under about 1,500 prompt tokens (the
 busiest real day digests in requests of at most about 1,450): that read is
 the most a person waits behind one. With the model not ready (start-up, a
 restart of the model server) nothing is sent; a pass that finds it gone waits
-30 minutes, and that is not counted against the job. A job that fails three
-passes in a row is turned off, with a warning in the log, until its
-`failures` is set back to 0 in `state.json`.
+30 minutes, and that is not counted against the job. The third time in a row
+a job's request gets no answer, the job fails for that night and the pass
+goes on to the next one: a request the server always refused, or always
+answered with nothing, otherwise stalled every job after it, every night,
+with no failure counted. A job that fails three passes in a row is turned
+off, with a warning in the log, until its `failures` is set back to 0 in
+`state.json`.
 
 **Plan and armed.** `night_consolidate_mode: plan` (the default): the
 consolidation proposes, and `apply` carries out only what a person approved
 with `memory_review`. `armed`: `apply` also carries out the automatic
 proposals (a restated or superseded fact; of a restated pair the older goes),
-at most 5 per entity and 25 a pass. Dropping a fact as not worth keeping,
+at most 5 per entity and 25 per local date (counted from `applied.jsonl`, so
+repeated `night/run` calls share them). A model's restated or superseded answer
+is automatic only when the two facts share at least two content words: one
+wrong line otherwise retired "Alan is allergic to penicillin." as restated by
+"Alan plays jazz piano.". On the gold set 42 of 46 restated pairs share two
+or more; the rest are proposed for a person. Dropping a fact as not worth keeping,
 aliases, moving facts to another name and `MEMORY.md` edits always wait for a
 person. Nothing is deleted: retiring a fact stamps `expired_at`,
 `expired_reason` and `superseded_by`, and an undo clears them.
+
+`apply` is the one place a proposal changes memory, so it fails closed:
+- it changes nothing unless this night's snapshot holds the fact files;
+- each item is read, carried out and stamped under the proposals lock, so a
+  `memory_review reject` either lands first and the item is left, or waits
+  and is told the item was already applied;
+- the journal row goes to `applied.jsonl` before the change, for every kind
+  of item, so a crash between a change and its record still leaves something
+  to undo; the next pass finds the open row and finishes or redoes it;
+- before retiring a fact it checks that the fact is still active with the
+  text that was proposed, and that the fact replacing it still stands.
 
 **Where things are.** `night_state_dir` (`~/.alfie_agent/night/`), outside the
 vault and the search index: `state.json` (the pass, each job's stamps and
@@ -655,8 +688,8 @@ place), `runs.jsonl` (a row per job run), `overnight.json` (the counts line),
 `digest_days` (2) digests, oldest first, and a counts-only line about last
 night's work ("retired 12 facts; 4 items wait for review"), at most
 `digest_max_chars` (900) in all (see
-[Context management & memory](#context-management--memory)). The pinned base
-prompt does not change.
+[Context management & memory](#context-management--memory)). Reading it costs
+about 1 ms at a wake on the Orin. The pinned base prompt does not change.
 
 **Reviewing.** `memory_review` (`ros2 run alfie_agent memory_review ...`)
 shows and decides proposals. It writes only proposal files, never the vault,
@@ -685,11 +718,20 @@ while Alfie is busy or a pass runs, and the pass still gives way to a
 conversation. Approved items and undos are carried out by its `apply`.
 
 **Undoing.** One item or one night: `memory_review undo`, then the next pass
-(or `night/run`). Everything: `snapshots/<night>/` holds the fact tree,
-`entities.yaml` and `MEMORY.md` as they were before that pass; copy them back
-with the agent stopped (`alfie stop agent`). To turn it all off, `night_enabled: false`: no
-runner, no services, no `# Earlier days`, and the conversation path is as it
-was.
+(or `night/run`). Everything: `snapshots/<night>/` (and any
+`<night>.<HHMM>/` after it) holds the fact tree, `entities.yaml` and
+`MEMORY.md` as they were before that pass; copy them back with the agent
+stopped (`alfie stop agent`).
+
+**Turning it off.** `night_enabled: false` turns off the runner, the
+`night/run` and `night/status` services, the 10 Hz watch and the
+`# Earlier days` section. It is not a rollback of how facts are filed, which
+stays on whatever it says: `add_facts` still resolves names through the entity
+table, refuses a fact that adds nothing and notes unknown names as
+candidates in `memory/entities.yaml`; `resolve_entity` still follows aliases;
+the summarizer is still told the known names; and the node still keeps the
+cache of voice, face and pet names and refreshes it hourly. Undoing those
+takes the snapshot above or the code.
 
 The runner, the jobs and the wiring are tested on fakes
 (`test/test_night*.py`); the consolidation and digest prompts are to be tuned
