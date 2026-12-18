@@ -290,7 +290,8 @@ def _look(item):
         return ""
     verdict, why = look["verdict"], _one_line(look.get("why"))
     if verdict == "agree":
-        return "second look: agrees"
+        was = look.get("was_reason")
+        return "second look: agrees" + (f", as {item.get('reason')}" if was else "")
     if verdict == "disagree":
         return f"second look: keeps both ({why})" if why else "second look: keeps both"
     if verdict == "merge":
@@ -309,6 +310,11 @@ def _line(item, width=None, status=False):
     return head + _what(item, budget) + tail
 
 
+# How the second look closed an item, by its verdict (``decided_by: verify``).
+_CLOSED_BY_LOOK = {"disagree": "kept as they are by the second look",
+                   "merge": "merged instead"}
+
+
 def _by_status(items):
     """Counts by status, the second look's closings (``decided_by: verify``)
     apart from a person's: "rejected 2, kept as they are by the second look 12"."""
@@ -316,13 +322,12 @@ def _by_status(items):
     for item in items:
         status = item.get("status")
         if status == "rejected" and item.get("decided_by") == "verify":
-            merged = (item.get("verify") or {}).get("verdict") == "merge"
-            status = "merged instead" if merged else "kept as they are by the second look"
+            verdict = (item.get("verify") or {}).get("verdict")
+            status = _CLOSED_BY_LOOK.get(verdict, _CLOSED_BY_LOOK["disagree"])
         counts[status] += 1
     labels = []
     for s in proposals.STATUSES:
-        labels += [s] + (["kept as they are by the second look", "merged instead"]
-                         if s == "rejected" else [])
+        labels += [s] + (list(_CLOSED_BY_LOOK.values()) if s == "rejected" else [])
     return ", ".join(f"{s.replace('_', ' ')} {counts[s]}" for s in labels if counts.get(s))
 
 
@@ -732,6 +737,12 @@ def cmd_show(args, out):
                     if isinstance(look.get("tries"), int) else ""))
         if look.get("answer"):
             out.line(f"            answered: \"{_one_line(look['answer'])}\"")
+        if look.get("solo_answer"):
+            out.line("            then, asked whether the fact alone is a passing moment: "
+                     f"\"{_one_line(look['solo_answer'])}\"")
+        if look.get("was_reason"):
+            was_by = f" for {look['was_by']}" if look.get("was_by") else ""
+            out.line(f"            the judge had said: {look['was_reason']}{was_by}")
         if look.get("why"):
             out.line(f"            why: {_one_line(look['why'])}")
         shown.add("verify")

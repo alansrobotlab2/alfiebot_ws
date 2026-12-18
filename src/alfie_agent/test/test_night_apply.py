@@ -708,6 +708,21 @@ def test_a_subject_shift_never_runs_unattended(entity, a, b):
     assert "a person decides" in got
 
 
+# --- the second look's agreement does not lift the rule about which fact stays ----------------
+
+def test_an_agreed_item_is_still_refused_when_its_survivor_says_less(v):
+    put("Ann", "general", [("fact-001", "Ann plays the cello.", "12-05"),
+                           ("fact-002", "Ann plays the cello in a city orchestra.", "12-01")])
+    looked, = propose(v, agreed(fid="fact-002", text="Ann plays the cello in a city orchestra.",
+                                reason="restated", by="general/fact-001",
+                                by_fact="Ann plays the cello.", entity="Ann",
+                                category="general"))
+    apply.run(ctx(v, "armed"))
+    assert item(v, looked)["status"] == "refused"
+    assert "says less, or no more and is not newer" in item(v, looked)["note"]
+    assert not fact("Ann", "general", "fact-002")["expired_at"]
+
+
 # --- one tie rule: a same-time pair goes by file order in consolidate and in apply ------------
 
 def test_a_same_time_pair_consolidate_marks_automatic_is_applied(v):

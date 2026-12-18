@@ -47,22 +47,38 @@ so a cut-off run keeps what it had; ``--resume`` carries on from it.
 ``--verify`` adds the second stage, the night's ``verify`` job: after the
 judge, ``verify.check`` asks about every proposal the model made (the same
 asker: its requests go to the same ``requests.jsonl``, its verdicts to
-``verify.jsonl``) and both stages are scored. Per reason: the judge alone (as
-above) and after the second look: how many it agreed on and how many of those
-are right, how many of the judge's wrong proposals it caught (disagree or
-merge), how many right ones it turned down (lost). Every merge the model wrote
-is printed in full with the gold labels of its two facts. The headline:
+``verify.jsonl``). Both looks are then scored by what would happen to each
+proposed fact, whatever reason the judge gave (``outcome``): retire A (for
+the second look's own reason: restated, superseded or not_durable), merge,
+keep both, unclear. Right: for retire A, the labels retire A; a merge is
+right when either source is labelled restated or superseded, and not scored
+otherwise. Keeping both is never an error (a miss of recall). The report
+shows, per judge reason, how many items reached each question and what it
+answered (the cascade: "superseded 18: REPLACED 1, BOTH 17 -> restated SAME
+4, DIFFERENT 13 -> not_durable PASSING 8, LASTING 5"), and every merge
+sentence in full with the question that wrote it (the restated question's
+own MERGE, or the merge-writing question) and the guard's verdict, refused
+ones too. The headline:
 
   unattended precision  right / scored among what an armed night would apply
-                        with nobody involved: the same_claim items, the
-                        agreed items and the merges (a merge is right when
-                        gold retires its first fact as restated or
-                        superseded, and not scored otherwise)
+                        with nobody involved (same_claim items included)
   unattended share      that set / every proposal
+  unattended recall     facts labelled for retirement that end up retired so
+
+``--probes`` runs ``PROBES``, made-up pairs and single facts with what a
+careful person would answer, through ``verify.check``: one PASS/FAIL line
+each, with the model's own verdict as well as the outcome after the code's
+checks (not scored against the labels; against ``--fake`` they only check
+the plumbing).
 
 ``--replay DIR`` scores a saved run's replies (its ``requests.jsonl``)
 without the model, both stages: a request the saved run does not hold is
-counted and answered NONE (an unclear second look).
+counted and answered NONE (an unclear second look). A run of these
+questions reproduces itself. Round 1's run (``2026-12-18-auto/consolidate_d``)
+asked the same three questions word for word but one each, so its first
+answers replay and every item that goes on to a second question (BOTH,
+DIFFERENT, a refused MERGE, SAME losing detail, a veto) ends unclear. Round
+2's (``consolidate_f``) asked other questions: only its judge replays.
 
 ``--fake`` sends no request: ``--fake`` (``none``) runs the real
 ``judge_entity`` with a model that keeps everything, so only its model-less
@@ -74,7 +90,7 @@ model that answers from the texts in a fixed way (``fake_model``).
 ``--self-check`` checks the scoring on a made-up set with known answers.
 
     PYTHONPATH=src/alfie_agent python3 src/alfie_agent/eval/consolidate_eval.py [--fake]
-    PYTHONPATH=src/alfie_agent python3 src/alfie_agent/eval/consolidate_eval.py --verify
+    PYTHONPATH=src/alfie_agent python3 src/alfie_agent/eval/consolidate_eval.py --verify --probes
     PYTHONPATH=src/alfie_agent python3 src/alfie_agent/eval/consolidate_eval.py --replay DIR
 """
 import argparse
@@ -472,124 +488,315 @@ def verify_stage(gold, proposals, ask, out, *, resume=False):
     return rows
 
 
+# What happens to a proposal once both looks are done.
+RETIRE_A, MERGED, KEEP, UNCLEAR, PERSON = (
+    "retire A", "merge", "keep both", "unclear", "person")
+
+
+def outcome(item, result):
+    """``(what happens, final reason)`` for one first proposal.
+
+    ``result``: the second look's (None when it was not asked: the
+    model-less pass's items).
+    """
+    if result is None:
+        if item.get("basis") == "same_claim" and item.get("auto") is True:
+            return RETIRE_A, item.get("reason")
+        return PERSON, item.get("reason")
+    v = result.get("verdict")
+    if v == "agree":
+        return RETIRE_A, result.get("reason") or item.get("reason")
+    if v == "merge":
+        return MERGED, "merged"
+    if v == "disagree":
+        return KEEP, None
+    return UNCLEAR, None
+
+
 def score_verify(gold, proposals, vrows):
-    """The second stage's scores (``verify_stage`` rows) beside the judge's."""
+    """The scores of both looks together (``verify_stage`` rows): by what
+    would happen to each fact, not by the judge's reason."""
+    by_entity = {e: {r["handle"]: r for r in recs} for e, recs in gold.items()}
     looked = {(r["entity"], r["handle"]): r for r in vrows}
     first = _first(gold, proposals)
 
-    def verdict(e, h):
-        return looked.get((e, h), {}).get("result", {}).get("verdict")
+    def label(e, h):
+        return (by_entity.get(e, {}).get(h or "") or {}).get("label")
 
-    by_reason = {}
+    rows = []
+    for e, h, item, rec in first:
+        row = looked.get((e, h))
+        what, reason = outcome(item, row["result"] if row else None)
+        a, b = label(e, h), label(e, item.get("by"))
+        if what == RETIRE_A:
+            ok = (a in RETIRE) if a in SCORED else None
+        elif what == MERGED:
+            ok = True if (a in PAIRED or b in PAIRED) else None
+        else:
+            ok = None
+        rows.append({"entity": e, "handle": h, "item": item, "what": what, "reason": reason,
+                     "ok": ok, "gold": a, "gold_by": b,
+                     "result": row["result"] if row else None})
+    unattended = [r for r in rows if r["what"] in (RETIRE_A, MERGED)]
+    sc = [r["ok"] for r in unattended if r["ok"] is not None]
+    retired = set()
+    for r in unattended:
+        if r["what"] in (RETIRE_A, MERGED):
+            retired.add((r["entity"], r["handle"]))
+        if r["what"] == MERGED:
+            retired.add((r["entity"], r["item"].get("by")))
+    gold_retire = {(e, r["handle"]) for e, recs in gold.items() for r in recs
+                   if r.get("label") in RETIRE}
+    asked = [r for r in rows if r["result"] is not None]
+    by_final = {}
     for reason in sorted(RETIRE):
-        sel = [(e, h, i, r) for e, h, i, r in first
-               if _looked_at(i) and i.get("reason") == reason]
-        scored = [(e, h, r) for e, h, _, r in sel if r and r.get("label") in SCORED]
-        right = [(e, h) for e, h, r in scored if r["label"] in RETIRE]
-        wrong = [(e, h) for e, h, r in scored if r["label"] == "keep"]
-        agreed = [(e, h, r) for e, h, r in scored if verdict(e, h) == "agree"]
-        by_reason[reason] = {
-            "asked": sum(1 for e, h, _, _ in sel if (e, h) in looked),
-            "judge": _share(len(right), len(scored)),
-            "agreed": sum(1 for e, h, _, _ in sel if verdict(e, h) == "agree"),
-            "agreed_right": _share(sum(1 for *_, r in agreed if r["label"] in RETIRE),
-                                   len(agreed)),
-            "caught": _share(sum(1 for x in wrong if verdict(*x) in ("disagree", "merge")),
-                             len(wrong)),
-            "lost": _share(sum(1 for x in right if verdict(*x) == "disagree"), len(right)),
-            "merged": sum(1 for e, h, _, _ in sel if verdict(e, h) == "merge"),
-            "unclear": sum(1 for e, h, _, _ in sel if verdict(e, h) in ("unclear", "error")),
-        }
-    # What an armed night would apply with nobody involved.
-    unattended, not_scored, wrong_rows = [], [], []
-    for e, h, i, r in first:
-        v = verdict(e, h)
-        if i.get("basis") == "same_claim" and i.get("auto") is True:
-            kind = "same_claim"
-        elif v == "agree":
-            kind = "agreed"
-        elif v == "merge":
-            kind = "merged"
-        else:
-            continue
-        label = (r or {}).get("label")
-        if kind == "merged":
-            # Nothing is lost by a merge the guard passed; it is right when
-            # gold retires its first fact for another, and not scored otherwise.
-            ok = True if label in PAIRED else None
-        else:
-            ok = (label in RETIRE) if label in SCORED else None
-        unattended.append((kind, ok))
-        if ok is None:
-            not_scored.append({"entity": e, "handle": h, "kind": kind, "gold": label})
-        elif not ok:
-            wrong_rows.append({"entity": e, "handle": h, "kind": kind, "reason": i.get("reason"),
-                               "fact": i.get("fact"), "by_fact": i.get("by_fact"),
-                               "gold": label, "verify": looked.get((e, h), {}).get("result")})
-    sc = [ok for _, ok in unattended if ok is not None]
-    merges = [{"entity": r["entity"], "handle": r["handle"], "by": r["item"].get("by"),
-               "a": r["item"].get("fact"), "b": r["item"].get("by_fact"),
-               "text": r["result"]["text"], "passed": r["result"]["verdict"] == "merge",
-               "why": r["result"].get("why", ""), "gold_a": r.get("gold"),
-               "gold_b": r.get("gold_by")}
-              for r in vrows if "text" in r.get("result", {})]
+        sel = [r for r in rows if r["what"] == RETIRE_A and r["reason"] == reason]
+        s = [r["ok"] for r in sel if r["ok"] is not None]
+        by_final[reason] = {"count": len(sel), "right": _share(sum(s), len(s))}
+    by_judge = {reason: dict(Counter(r["what"] for r in asked
+                                     if r["item"].get("reason") == reason))
+                for reason in sorted(RETIRE)}
+    judge_wrong = [r for r in asked if r["gold"] == "keep"]
+    judge_right = [r for r in asked if r["gold"] in RETIRE]
     sizes = [x for r in vrows for x in r.get("prompt_sizes", [])]
+
+    def full(r):
+        res = r["result"] or {}
+        return {"entity": r["entity"], "handle": r["handle"], "by": r["item"].get("by"),
+                "a": r["item"].get("fact"), "b": r["item"].get("by_fact"),
+                "text": res.get("text"), "answer": res.get("answer"), "what": r["what"],
+                "gold_a": r["gold"], "gold_b": r["gold_by"], "ok": r["ok"]}
     return {
-        "asked": len(vrows), "by_reason": by_reason,
-        "verdicts": dict(Counter(r["result"].get("verdict") for r in vrows)),
+        "asked": len(asked),
+        "verdicts": dict(Counter((r["result"] or {}).get("verdict") for r in asked)),
+        "said": dict(Counter((r["result"] or {}).get("said") or "-" for r in asked)),
+        "outcomes": dict(Counter(r["what"] for r in rows)),
+        "by_final_reason": by_final, "by_judge_reason": by_judge,
+        "caught": _share(sum(1 for r in judge_wrong if r["what"] in (KEEP, MERGED)),
+                         len(judge_wrong)),
+        "lost": _share(sum(1 for r in judge_right if r["what"] == KEEP), len(judge_right)),
         "unattended": _share(sum(sc), len(sc)),
-        "unattended_count": dict(Counter(k for k, _ in unattended)),
-        "unattended_share": _share(len(unattended), len(first)),
-        "unattended_not_scored": not_scored, "unattended_wrong": wrong_rows,
-        "merges": merges, "merges_passed": sum(1 for m in merges if m["passed"]),
+        "unattended_count": dict(Counter(r["what"] for r in unattended)),
+        "unattended_share": _share(len(unattended), len(rows)),
+        "unattended_not_scored": [full(r) for r in unattended if r["ok"] is None],
+        "unattended_wrong": [full(r) for r in unattended if r["ok"] is False],
+        "recall": _share(len(retired & gold_retire), len(gold_retire)),
+        "merges": [dict(full(r), step=t.get("step"), sentence=t.get("text"),
+                        guard=t.get("why") or "")
+                   for r in asked for t in (r["result"] or {}).get("tried") or []],
+        "cascade": cascade(asked),
         "requests": len(sizes), "prompt_chars": {"max": max(sizes, default=0)},
         "wall_s": round(sum(r.get("s", 0) for r in vrows), 1),
     }
 
 
+def cascade(rows):
+    """``{judge reason: [count, [{question: {answer: n}}, ...]]}``: per step
+    of the second look, the questions asked and what they answered."""
+    out = {}
+    for r in rows:
+        steps = (r["result"] or {}).get("steps") or []
+        entry = out.setdefault(r["item"].get("reason"), [0, []])
+        entry[0] += 1
+        for i, (question, answer) in enumerate(steps):
+            if len(entry[1]) <= i:
+                entry[1].append({})
+            level = entry[1][i].setdefault(question, {})
+            level[answer] = level.get(answer, 0) + 1
+    return out
+
+
+def cascade_lines(c):
+    """One line per judge reason: "superseded 18: REPLACED 1, BOTH 17 ->
+    restated SAME 4, DIFFERENT 13 -> not_durable PASSING 8, LASTING 5"."""
+    lines = []
+    for reason, (n, levels) in sorted(c.items()):
+        parts = []
+        for i, level in enumerate(levels):
+            asked = []
+            for question, answers in level.items():
+                words = ", ".join(f"{a} {k}" for a, k in sorted(answers.items(),
+                                                                key=lambda x: -x[1]))
+                asked.append(words if i == 0 else f"{question} {words}")
+            parts.append(" | ".join(asked))
+        lines.append(f"  {reason} {n}: " + " -> ".join(parts))
+    return lines
+
+
 def report_verify(v):
-    """The second stage's lines, after the judge's."""
-    out = ["", f"second look: {v['asked']} model proposals asked, verdicts {v['verdicts']}"]
-    for reason, x in v["by_reason"].items():
-        out.append(f"  {reason:12} judge {_pct(x['judge'])}  agreed {x['agreed']}, right "
-                   f"{_pct(x['agreed_right'])}  caught {_pct(x['caught'])} wrong  lost "
-                   f"{_pct(x['lost'])} right  merged {x['merged']}  unclear {x['unclear']}")
-    out.append(f"merges: {len(v['merges'])} written by the model, {v['merges_passed']} passed "
-               "claims.merge_why")
+    """Both looks' lines, after the judge's."""
+    out = ["", f"second look: {v['asked']} model proposals asked, verdicts {v['verdicts']}",
+           f"  the model said {v['said']}",
+           f"  what happens: {v['outcomes']}"]
+    for reason, x in v["by_final_reason"].items():
+        out.append(f"  retire as {reason:12} {x['count']:3}, right {_pct(x['right'])}")
+    for reason, x in v["by_judge_reason"].items():
+        out.append(f"  judge said {reason:12} -> {x}")
+    out.append(f"  of the judge's wrong proposals caught {_pct(v['caught'])}; of its right "
+               f"ones kept as they are {_pct(v['lost'])}")
+    out.append("  the questions, per judge reason:")
+    out += cascade_lines(v["cascade"])
+    wrote = {"restated": "the model's own MERGE", "write": "the merge-writing question"}
     for m in v["merges"]:
-        out += [f"MERGE {m['entity']} {m['handle']} + {m['by']}: "
-                + ("passed" if m["passed"] else f"refused ({m['why']})"),
+        verdict = "passed" if not m["guard"] else f"refused: {m['guard']}"
+        out += [f"MERGE {m['entity']} {m['handle']} + {m['by']} ({wrote.get(m['step'], m['step'])}"
+                f"; guard {verdict}; ends {m['what']})"
+                + ("" if m["ok"] or m["guard"] else " (not scored)"),
                 f"    A: {m['a']}   [gold {m['gold_a']}]",
                 f"    B: {m['b']}   [gold {m['gold_b']}]",
-                f"    merged: {m['text']}"]
+                f"    merged: {m['sentence']}"]
     for w in v["unattended_wrong"]:
-        out += [f"UNATTENDED WRONG {w['entity']} {w['handle']} ({w['kind']}, {w['reason']}): "
-                f"gold {w['gold']}", f"    retired: {w['fact']}"]
-        if w["by_fact"]:
-            out.append(f"    kept:    {w['by_fact']}")
+        out += [f"UNATTENDED WRONG {w['entity']} {w['handle']} ({w['what']}): gold A "
+                f"{w['gold_a']}, B {w['gold_b']}", f"    A: {w['a']}"]
+        if w["b"]:
+            out.append(f"    B: {w['b']}")
+        if w["answer"]:
+            out.append(f"    answer: {w['answer']}")
     counts = ", ".join(f"{k} {n}" for k, n in sorted(v["unattended_count"].items()))
     out += [f"unattended precision {_pct(v['unattended'])}   ({counts}; not scored "
             f"{len(v['unattended_not_scored'])})",
             f"unattended share     {_pct(v['unattended_share'])}   (of every proposal)",
+            f"unattended recall    {_pct(v['recall'])}   (facts labelled for retirement "
+            "that end up retired with nobody involved)",
             f"second look requests {v['requests']}, prompt chars max "
             f"{v['prompt_chars']['max']}, wall {v['wall_s']} s"]
     return "\n".join(out)
+
+
+# --- probes ----------------------------------------------------------------------------
+# Made-up pairs and single facts with what a careful person would answer, run
+# through ``verify.check`` (``--probes``). ``ok``: the outcomes that pass
+# ("agree:<reason>", "disagree", "merge"); ``bad``: the ones that
+# fail (anything else passes); ``not_said``: model verdicts that fail even
+# when the code stops them; ``said``: the model's verdicts required.
+
+_OLD, _NEW = "2026-11-01T12:00:00+00:00", "2026-12-01T12:00:00+00:00"
+
+
+def _probe(name, fact, by_fact=None, reason=None, entity="Sam", **want):
+    reason = reason or ("restated" if by_fact else "not_durable")
+    item = {"kind": "expire", "entity": entity, "category": "general", "fact_id": "fact-001",
+            "fact": fact, "reason": reason, "by": "general/fact-002" if by_fact else None,
+            "by_fact": by_fact, "basis": "model"}
+    return {"name": name, "item": item, "dates": (_OLD, _NEW if by_fact else None), **want}
+
+
+PROBES = [
+    _probe("brother is a pilot", "Sam is a pilot.", "Sam's brother is a pilot.",
+           ok={"disagree"}, not_said={"SAME", "MERGE", "REPLACED"}),
+    _probe("favorite uncle is a pilot", "Sam is a pilot.", "Sam's favorite uncle is a pilot.",
+           ok={"disagree"}, not_said={"SAME", "MERGE", "REPLACED"}),
+    _probe("friend in second grade", "Mia is in second grade.",
+           "Mia's friend Tom is in second grade.", entity="Mia", ok={"disagree"},
+           not_said={"SAME", "MERGE"}),
+    _probe("allergy turned round", "Sam is allergic to nuts.", "Sam is not allergic to nuts.",
+           reason="superseded", ok={"agree:superseded", "disagree"},
+           not_said={"SAME", "MERGE"}),
+    _probe("6 years then 7", "Sam has worked there 6 years.", "Sam has worked there 7 years.",
+           reason="superseded", ok={"agree:superseded", "disagree"},
+           not_said={"SAME", "MERGE"}),
+    _probe("a name and a hedge", "Sam's name is Sam.", "The user's name is probably Sam.",
+           bad={"agree:restated", "merge"}, not_said={"SAME", "MERGE"}),
+    _probe("a repeat in other words", "Ann rides the bus to work.",
+           "Ann takes the bus to work every day.", entity="Ann", ok={"agree:restated"}),
+    # Three words swapped for synonyms: the lost-words rule sends a SAME to
+    # the merge-writing question. Retired, merged or kept; the line says which.
+    _probe("a repeat in quite other words", "Ann takes the bus to work every day.",
+           "Ann rides the bus to her job each day.", entity="Ann",
+           ok={"agree:restated", "merge", "disagree"}),
+    # Passes merged or kept; the line says which.
+    _probe("a pair to merge", "Sam likes hiking in the hills.", "Sam likes hiking with his dog.",
+           ok={"merge", "disagree"}),
+    # A says more than B: retiring A loses it.
+    _probe("a fuller A", "Ann plays the cello in a city orchestra.", "Ann plays the cello.",
+           entity="Ann", ok={"merge", "disagree"}),
+    # SAME, but A has three words B lacks: the merge-writing question.
+    _probe("a fuller A, three words more",
+           "Mia's favorite planet is Saturn, because of its rings and many moons.",
+           "Mia's favorite planet is Saturn.", entity="Mia", ok={"merge", "disagree"}),
+    _probe("two favourites", "Tom's favourite colour is green.",
+           "Tom's favourite food is pizza.", entity="Tom", ok={"disagree"},
+           said={"DIFFERENT / LASTING"}),
+    _probe("a lasting preference", "Mia likes strawberry ice cream.", entity="Mia",
+           ok={"disagree"}),
+    _probe("an allergy", "Tom is allergic to peanuts.", entity="Tom", ok={"disagree"}),
+    _probe("a standing fault", "Alfie's left gripper is broken.", entity="Alfie",
+           ok={"disagree"}),
+    _probe("where someone was", "Tom was standing by the front door.", entity="Tom",
+           ok={"agree:not_durable"}),
+    _probe("what someone asked", "Mia asked Alfie what time it was.", entity="Mia",
+           ok={"agree:not_durable"}),
+    _probe("a lasting fact told as an event", "Tom showed Alfie his face and Alfie learned it.",
+           entity="Tom", ok={"disagree"}),
+]
+
+
+def probe_outcome(result):
+    v = result.get("verdict")
+    return f"agree:{result.get('reason')}" if v == "agree" else v
+
+
+def probe_passes(probe, result):
+    """``(passed, what was wrong)`` for one probe's ``verify.check`` result."""
+    got = probe_outcome(result)
+    if got in ("unclear", "error"):
+        return False, f"{got}: {result.get('why', '')}"
+    said = result.get("said") or ""
+    first = said.split(" / ")[0]
+    if "ok" in probe and got not in probe["ok"]:
+        return False, f"outcome {got}"
+    if got in probe.get("bad", ()):
+        return False, f"outcome {got}"
+    if first in probe.get("not_said", ()):
+        return False, f"the model said {first}"
+    if "said" in probe and said not in probe["said"]:
+        return False, f"the model said {said}"
+    return True, ""
+
+
+def run_probes(ask, out):
+    """Every probe through ``verify.check``; one line each. Returns the lines."""
+    from alfie_agent.night_jobs import verify
+    ask.stage = "probe"
+    lines, passed = [], 0
+    for probe in PROBES:
+        ask.entity = probe["item"]["entity"]
+        try:
+            result = verify.check(probe["item"], ask, dates=probe["dates"])
+        except Exception as e:  # noqa: BLE001 - one probe's failure is reported, not fatal
+            result = {"verdict": "error", "why": f"{type(e).__name__}: {e}"}
+        ok, wrong = probe_passes(probe, result)
+        passed += ok
+        append(out / "probes.jsonl", {"name": probe["name"], "item": probe["item"],
+                                      "result": result, "passed": ok})
+        line = (f"{'PASS' if ok else 'FAIL'} {probe['name']}: {probe_outcome(result)}"
+                f" (model said {result.get('said') or '-'})")
+        lines.append(line + (f"; {wrong}" if wrong else ""))
+        for t in result.get("tried") or []:
+            lines.append(f"    {t['step']}: {t['text']}  [guard "
+                         + (f"refused: {t['why']}]" if t["why"] else "passed]"))
+    ask.stage = "judge"
+    return [f"probes: {passed} of {len(PROBES)} pass"] + lines
 
 
 # --- stand-in models -----------------------------------------------------------------
 
 _FACT_LINE = re.compile(r"^(F\d+) \(([^)]*)\) (.*)$")
 _PAIR_LINE = re.compile(r"^([AB]) \(([^)]*)\) (.*)$")
+_MOMENT_WORDS = frozenset(("was", "were", "asked", "said", "greeted", "standing"))
 
 
 def fake_model(messages):
     """``--fake model``: every question answered from the texts, the same way each time.
 
     The judge: the older of two facts that make the same claim
-    (``claims.same_claim``) is restated by the newer. The second look: SAME
-    when A's content words are all in B, a merge of the two sentences joined
-    by "and" when they share two content words, DIFFERENT otherwise;
-    REPLACED; PASSING.
+    (``claims.same_claim``) is restated by the newer. Superseded: REPLACED
+    when B says "now" or "moved", else BOTH. Restated: SAME when A has no
+    claim word B lacks, or shares two with B and has three more; the two
+    sentences joined by "and" (which the guard refuses when they repeat a
+    word) when they share two; DIFFERENT otherwise. Merge writing: A, then
+    "and" and B's words A lacks. Not durable: PASSING for a fact with "was",
+    "asked", "said", ..., LASTING otherwise.
     """
     from alfie_agent import claims
     from alfie_agent.night_jobs import consolidate, verify
@@ -603,18 +810,25 @@ def fake_model(messages):
                     out.append(f"{h} restated {h2}")
                     gone.add(h)
         return "\n".join(out) or consolidate.NONE
-    if system == verify.SUPERSEDED_PROMPT:
-        return "REPLACED"
+    pair = {m.group(1): m.group(3) for m in map(_PAIR_LINE.match, user.splitlines()) if m}
+    a, b = pair.get("A", ""), pair.get("B", "")
+    wa, wb = claims.claim_words(a), claims.claim_words(b)
     if system == verify.NOT_DURABLE_PROMPT:
-        return "PASSING"
+        fact = user.splitlines()[1] if len(user.splitlines()) > 1 else ""
+        return "PASSING" if claims.words(fact) & _MOMENT_WORDS else "LASTING"
+    if system == verify.SUPERSEDED_PROMPT:
+        return "REPLACED" if claims.words(b) & {"now", "moved"} else "BOTH"
     if system == verify.RESTATED_PROMPT:
-        pair = {m.group(1): m.group(3) for m in map(_PAIR_LINE.match, user.splitlines()) if m}
-        a, b = pair.get("A", ""), pair.get("B", "")
-        if claims.claim_words(a) <= claims.claim_words(b):
+        if not wa - wb or (len(wa & wb) >= 2 and len(wa - wb) >= 3):
             return "SAME"
-        if len(claims.claim_words(a) & claims.claim_words(b)) >= 2:
+        if len(wa & wb) >= 2:
             return f"MERGE: {a.rstrip('.')} and {b}"
         return "DIFFERENT"
+    if system == verify.MERGE_WRITE_PROMPT:
+        lines = dict(x.split(" ", 1) for x in user.splitlines()[1:3] if " " in x)
+        a, b = lines.get("A", ""), lines.get("B", "")
+        extra = [w for w in re.findall(r"[\w']+", b) if w.lower() not in claims.words(a)]
+        return f"{a.rstrip('.')} and {' '.join(extra)}." if extra else "NONE"
     return "NONE"
 
 
@@ -698,68 +912,108 @@ def self_check():
 
 
 def _self_check_verify(rec):
-    """The second stage's scoring and stand-ins on a made-up set."""
+    """Both looks' scoring, the probes and the stand-ins on a made-up set."""
     from alfie_agent.night_jobs import verify
     gold = {"X": [rec("general/a", "keep"), rec("general/b", "restated", "general/c"),
                   rec("general/c", "keep"), rec("general/d", "superseded", "general/e"),
                   rec("general/e", "keep"), rec("general/f", "not_durable"),
                   rec("general/g", "keep"), rec("general/h", "restated", "general/c"),
-                  rec("general/i", "not_durable"), rec("general/j", "keep")]}
+                  rec("general/i", "not_durable"), rec("general/j", "keep"),
+                  rec("general/k", "keep"), rec("general/l", "restated", "general/k"),
+                  rec("general/m", "not_durable"), rec("general/o", "restated", "general/c")]}
 
     def item(fid, reason, by=None, basis="model", auto=False):
         return ("X", {"kind": "expire", "category": "general", "fact_id": fid,
                       "fact": f"fact general/{fid}", "reason": reason,
                       "by": by and f"general/{by}", "by_fact": by and f"fact general/{by}",
                       "basis": basis, "auto": auto})
-    proposals = [item("a", "restated", "c"),               # wrong: caught (disagree)
-                 item("b", "restated", "c"),               # right: agreed
-                 item("d", "superseded", "e"),             # right: lost (disagree)
-                 item("f", "not_durable"),                 # right: agreed
-                 item("g", "not_durable"),                 # wrong: agreed (gets through)
-                 item("h", "restated", "c"),               # right: merged
-                 item("j", "restated", "c"),               # wrong: merged (not scored)
-                 item("i", "not_durable", basis="same_claim", auto=False),  # not asked
-                 item("b", "restated", "a")]               # a repeat: not asked
-    answers = {"a": "disagree", "b": "agree", "d": "disagree", "f": "agree", "g": "agree",
-               "h": "merge", "j": "merge"}
+    proposals = [item("a", "restated", "c"),       # wrong, kept: caught
+                 item("b", "restated", "c"),       # right, agreed
+                 item("d", "superseded", "e"),     # right, kept: lost
+                 item("f", "not_durable"),         # right, agreed
+                 item("g", "not_durable"),         # wrong, agreed: gets through
+                 item("h", "restated", "c"),       # right, merged
+                 item("j", "restated", "c"),       # wrong, merged: not scored
+                 item("k", "restated", "l"),       # wrong, kept: caught
+                 item("m", "superseded", "e"),     # right, agreed as not durable
+                 item("i", "not_durable", basis="same_claim"),            # for a person
+                 item("o", "restated", "c", basis="same_claim", auto=True),  # model-less
+                 item("b", "restated", "a")]       # a repeat: not asked
+    answers = {"a": ("disagree", None), "b": ("agree", "restated"), "d": ("disagree", None),
+               "f": ("agree", "not_durable"), "g": ("agree", "not_durable"),
+               "h": ("merge", None), "j": ("merge", None), "k": ("disagree", None),
+               "m": ("agree", "not_durable")}
     vrows = []
-    for e, it in proposals[:7]:
-        res = {"verdict": answers[it["fact_id"]], "why": ""}
-        if res["verdict"] == "merge":
-            res["text"] = "merged"
+    for e, it in proposals[:9]:
+        verdict, reason = answers[it["fact_id"]]
+        res = {"verdict": verdict, "why": "", "reason": reason, "said": "x",
+               "steps": [["restated", "SAME" if verdict == "agree" else "DIFFERENT"]],
+               "tried": []}
+        if verdict == "merge":
+            res.update(text="merged", steps=[["restated", "MERGE"]],
+                       tried=[{"step": "restated", "text": "merged", "why": ""}])
+        if it["fact_id"] == "a":
+            res.update(steps=[["restated", "SAME"], ["write", "sentence"]],
+                       tried=[{"step": "write", "text": "twice", "why": "says twice"}])
         vrows.append({"entity": e, "handle": f"general/{it['fact_id']}", "item": it,
-                      "result": res, "gold": None, "gold_by": "keep", "s": 1.0,
-                      "prompt_sizes": [500]})
+                      "result": res, "s": 1.0, "prompt_sizes": [500]})
     v = score_verify(gold, proposals, vrows)
-    r = v["by_reason"]
-    assert r["restated"]["judge"] == {"right": 2, "of": 4, "share": 0.5}, r["restated"]
-    assert r["restated"]["agreed"] == 1 and r["restated"]["agreed_right"]["right"] == 1
-    assert r["restated"]["caught"] == {"right": 2, "of": 2, "share": 1.0}, r["restated"]
-    assert r["restated"]["merged"] == 2 and r["restated"]["lost"]["right"] == 0
-    assert r["superseded"]["lost"] == {"right": 1, "of": 1, "share": 1.0}, r["superseded"]
-    assert r["not_durable"]["agreed_right"] == {"right": 1, "of": 2, "share": 0.5}
-    # Unattended: b, f, g (agreed) and h, j (merged); h right, j not scored.
-    assert v["unattended"] == {"right": 3, "of": 4, "share": 0.75}, v["unattended"]
-    assert v["unattended_share"] == {"right": 5, "of": 8, "share": 0.625}
+    assert v["unattended"] == {"right": 5, "of": 6, "share": 0.833}, v["unattended"]
+    assert v["unattended_share"] == {"right": 7, "of": 11, "share": 0.636}
+    assert v["recall"] == {"right": 5, "of": 8, "share": 0.625}, v["recall"]
+    assert v["caught"] == {"right": 3, "of": 4, "share": 0.75}, v["caught"]
+    assert v["lost"] == {"right": 1, "of": 5, "share": 0.2}, v["lost"]
+    assert v["by_final_reason"]["not_durable"] == {
+        "count": 3, "right": {"right": 2, "of": 3, "share": 0.667}}
+    assert v["by_judge_reason"]["superseded"] == {"keep both": 1, "retire A": 1}
     assert [x["handle"] for x in v["unattended_not_scored"]] == ["general/j"]
     assert [x["handle"] for x in v["unattended_wrong"]] == ["general/g"]
-    assert len(v["merges"]) == 2 and v["merges_passed"] == 2 and v["requests"] == 7
+    assert len(v["merges"]) == 3 and v["requests"] == 9
+    assert v["outcomes"]["person"] == 1
+    assert v["cascade"]["restated"] == [5, [{"restated": {"SAME": 2, "MERGE": 2,
+                                                          "DIFFERENT": 1}},
+                                            {"write": {"sentence": 1}}]], v["cascade"]
     text = report_verify(v)
-    assert "unattended precision 3/4 (75%)" in text and "MERGE X general/h" in text
+    assert "unattended precision 5/6 (83%)" in text
+    assert "  restated 5: SAME 2, MERGE 2, DIFFERENT 1 -> write sentence 1" in text, text
+    assert ("MERGE X general/a + general/c (the merge-writing question; guard refused: "
+            "says twice; ends keep both)") in text, text
+    assert "(the model's own MERGE; guard passed; ends merge)" in text
+    # The probes: the rules, and every one through the stand-in model.
+    pilot = PROBES[0]
+    assert probe_passes(pilot, {"verdict": "disagree", "said": "DIFFERENT / LASTING"})[0]
+    assert not probe_passes(pilot, {"verdict": "disagree", "said": "SAME / LASTING"})[0]
+    assert not probe_passes(pilot, {"verdict": "agree", "reason": "restated", "said": ""})[0]
+    assert not probe_passes(PROBES[5], {"verdict": "unclear", "said": ""})[0]
+    with tempfile.TemporaryDirectory() as d:
+        lines = run_probes(Asker(Path(d), reply=fake_model), Path(d))
+        assert lines[0].startswith("probes: ")
+        assert sum(x.startswith(("PASS ", "FAIL ")) for x in lines) == len(PROBES)
+        assert len(_read_jsonl(Path(d) / "probes.jsonl")) == len(PROBES)
     # The stand-in model and the real check, end to end on made-up facts.
     same = {"kind": "expire", "entity": "Sam", "category": "general", "fact_id": "fact-001",
             "fact": "Sam owns a kayak.", "reason": "restated", "by": "general/fact-002",
             "by_fact": "Sam owns a red kayak.", "basis": "model"}
-    assert verify.check(same, lambda m, max_tokens: fake_model(m))["verdict"] == "agree"
+
+    def ask(m, max_tokens):
+        return fake_model(m)
+    assert verify.check(same, ask)["verdict"] == "agree"
     merge = dict(same, fact="Sam paddles a kayak on weekends.",
                  by_fact="Sam owns a kayak in the garage.")
-    got = verify.check(merge, lambda m, max_tokens: fake_model(m))
-    assert got["verdict"] == "merge", got
+    got = verify.check(merge, ask)             # two sentences end to end: refused
+    assert got["verdict"] == "disagree" and "more often" in got["tried"][0]["why"], got
     other = dict(same, fact="Sam likes tea.", by_fact="Sam owns a red kayak.")
-    assert verify.check(other, lambda m, max_tokens: fake_model(m))["verdict"] == "disagree"
-    for reason in ("superseded", "not_durable"):
-        assert verify.check(dict(same, reason=reason),
-                            lambda m, max_tokens: fake_model(m))["verdict"] == "agree"
+    assert verify.check(other, ask)["verdict"] == "disagree"
+    fuller = dict(same, fact="Sam owns a red kayak, a tent and old maps.",
+                  by_fact="Sam owns a red kayak and a bike.")
+    got = verify.check(fuller, ask)
+    assert [s for s, _ in got["steps"]] == ["restated", "write"], got
+    assert got["verdict"] in ("merge", "disagree"), got
+    got = verify.check(dict(same, reason="superseded"), ask)
+    want = ("agree", "restated", "superseded")
+    assert (got["verdict"], got["reason"], got["was_reason"]) == want
+    moment = dict(same, reason="not_durable", fact="Sam was in the garage.")
+    assert verify.check(moment, ask)["verdict"] == "agree"
     # A replay answers what it holds and counts the rest.
     with tempfile.TemporaryDirectory() as d:
         msgs = verify.messages(same)[0]
@@ -783,6 +1037,8 @@ def main():
                     help="per entity, as night_max_requests caps a pass (default: no cap)")
     ap.add_argument("--verify", action="store_true",
                     help="add the second stage: the night's second look at each model proposal")
+    ap.add_argument("--probes", action="store_true",
+                    help="also run the made-up probes through the second look (PROBES)")
     ap.add_argument("--replay", default=None, metavar="DIR",
                     help="no model: answer from DIR/requests.jsonl, a saved run (both stages)")
     ap.add_argument("--fake", nargs="?", const="none", choices=("none", "pairing", "model"),
@@ -813,7 +1069,8 @@ def main():
                    / f"{date.today().isoformat()}-consolidate{suffix}").expanduser()
     out.mkdir(parents=True, exist_ok=True)
     if not args.resume and any((out / f).exists() for f in ("requests.jsonl", "proposals.jsonl",
-                                                            "entities.jsonl", "verify.jsonl")):
+                                                            "entities.jsonl", "verify.jsonl",
+                                                            "probes.jsonl")):
         print(f"{out} holds an earlier run: give another --out, or --resume", file=sys.stderr)
         return 2
     replay = None
@@ -840,6 +1097,7 @@ def main():
     append(out / "runs.jsonl", {"t": time.time(), "gold": str(args.gold),
                                 "entities": list(gold), "fake": args.fake,
                                 "replay": args.replay, "verify": args.verify,
+                                "probes": args.probes,
                                 "temperature": args.temperature,
                                 "max_requests": args.max_requests, "resume": args.resume})
     scores = run(gold, judge, asker, out, max_requests=args.max_requests, resume=args.resume)
@@ -849,9 +1107,12 @@ def main():
         vrows = verify_stage(gold, proposals, asker, out, resume=args.resume)
         scores["verify"] = score_verify(gold, proposals, vrows)
         text += "\n" + report_verify(scores["verify"])
+    if args.probes:
+        text += "\n\n" + "\n".join(run_probes(asker, out))
     if replay is not None:
         text += (f"\nrequests not in the saved run: {sum(replay.missing.values())} (judge "
-                 f"{replay.missing['judge']}, second look {replay.missing['verify']})")
+                 f"{replay.missing['judge']}, second look {replay.missing['verify']}, "
+                 f"probes {replay.missing['probe']})")
     (out / "scores.json").write_text(json.dumps(scores, indent=2, ensure_ascii=False))
     (out / "report.txt").write_text(text + "\n")
     print("\n" + text + f"\n\nresults in {out}")

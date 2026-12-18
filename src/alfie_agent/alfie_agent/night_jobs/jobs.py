@@ -20,8 +20,9 @@ Time caps: the model jobs get the long ones. A cap only bites at a job's next
 model request (``night.Ctx.ask``); what a job wrote before it stands.
 ``night_max_requests`` (20) keeps ``consolidate`` well inside its 900 s: a
 request of about 1,500 prompt tokens takes a few seconds on the Orin.
-``verify``'s requests are short (two facts, a one-line answer), so its
-``night_verify_max_requests`` (150) fits the same cap.
+``verify``'s requests are short (one or two facts, a one-word answer or one
+sentence; one to three requests an item), so its ``night_verify_max_requests``
+(300) mostly fits the same cap; what does not waits for the next pass.
 """
 from alfie_agent import night
 from alfie_agent.night_jobs import apply as apply_job

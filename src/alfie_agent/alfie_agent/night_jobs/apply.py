@@ -158,7 +158,9 @@ def _restated_ok(entity, gone, keep, old, new, basis):
     goes, to a fact holding all of its content words (``claims.subsumed``).
     Anything else (the model's answer, a person's file): the fact whose
     content words strictly contain the other's stays whatever the dates,
-    otherwise the newer one (``claims.stands_for``)."""
+    otherwise the newer one (``claims.stands_for``). The second look's
+    agreement does not lift this: it said SAME for a fact that holds every
+    word of its survivor and more."""
     a, b = gone.get("fact"), keep.get("fact")
     newer = _keep_newer(entity, gone, keep, old, new)
     if basis == "same_claim":

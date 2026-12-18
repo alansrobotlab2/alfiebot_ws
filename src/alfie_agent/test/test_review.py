@@ -725,6 +725,24 @@ def test_show_the_second_looks_answer(armed_night, capsys):
     assert "not yet: the second look asks the model" in capsys.readouterr().out
 
 
+def test_show_a_reason_the_second_look_changed(world, capsys):
+    # The second look agreed to retire the fact, but for another reason than
+    # the judge's: here after its second question, about the fact alone.
+    _write(world["vault"], "Zoe", "general", ZOE)
+    rows = proposals.append(world["state"], "2026-12-18", [_retire("fact-004", "not_durable")])
+    ids = [r["id"] for r in rows]
+    proposals.update(world["state"], ids[0], verify=_look(
+        "agree", reason="not_durable", was_reason="restated", was_by="general/fact-002",
+        solo_answer="PASSING"))
+    assert world["run"]("list", "--all", "--wide") == 0
+    assert "[second look: agrees, as not_durable]" in capsys.readouterr().out
+    assert world["run"]("show", ids[0]) == 0
+    out = capsys.readouterr().out
+    assert "Second look: agrees, as not_durable" in out
+    assert 'then, asked whether the fact alone is a passing moment: "PASSING"' in out
+    assert "the judge had said: restated for general/fact-002" in out
+
+
 def test_show_a_pending_merge_the_guard_refuses(world, capsys):
     _write(world["vault"], "Zoe", "general", ZOE)
     proposals.append(world["state"], "2026-12-18",

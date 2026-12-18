@@ -44,8 +44,9 @@ NIGHT_PARAMS = {
     "night_resume_idle_s": 300.0,
     "night_consolidate_mode": "plan",
     "night_max_requests": 20,
-    # The second look (night_jobs/verify.py): requests a pass, one per item.
-    "night_verify_max_requests": 150,
+    # The second look (night_jobs/verify.py): requests a pass; an item takes
+    # one to three (a pair question, the solo question, a merge sentence).
+    "night_verify_max_requests": 300,
     # Unattended changes (apply): per entity a pass, per local date, and the
     # share of an entity's active facts (at the pass's start) one pass may retire.
     "night_auto_per_entity": 20,

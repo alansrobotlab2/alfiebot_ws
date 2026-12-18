@@ -166,7 +166,7 @@ def test_the_settings_and_the_default_state_dir_are_one():
 
 def test_the_unattended_settings_are_declared_with_their_defaults():
     p = store.NIGHT_PARAMS
-    assert p["night_verify_max_requests"] == 150
+    assert p["night_verify_max_requests"] == 300
     assert (p["night_auto_per_entity"], p["night_auto_per_night"]) == (20, 60)
     assert p["night_auto_max_share"] == 0.5
     assert (p["night_regret_days"], p["night_regret_min"], p["night_regret_share"]) == (14, 3, 0.1)
