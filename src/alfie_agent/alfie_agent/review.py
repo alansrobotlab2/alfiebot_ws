@@ -1306,7 +1306,9 @@ def cmd_status(args, out):
         for row in runs:
             if row.get("night") == night:
                 last[row.get("job")] = row
-        for job, row in last.items():
+        # In the order they last ran: a job new since the night's first pass
+        # (verify, after an update) would otherwise come last.
+        for job, row in sorted(last.items(), key=lambda kv: str(kv[1].get("t") or "")):
             summary = _one_line(row.get("summary") or row.get("error") or "")
             head = f"  {str(job):<13} {str(row.get('status')):<11} "
             out.line(head + _clip(summary, out.width - len(head)))
