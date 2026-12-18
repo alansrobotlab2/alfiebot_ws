@@ -2,9 +2,10 @@
 import json
 from datetime import datetime, timedelta, timezone
 
+import pytest
 import yaml
 
-from alfie_agent import night
+from alfie_agent import night, night_store
 from alfie_agent.night_jobs import measure
 from alfie_agent.tools import facts
 
@@ -169,12 +170,13 @@ def test_a_day_without_turns_has_no_prefetch_shares(tmp_path):
     assert row["prefetch"] is None
 
 
-def test_missing_fact_tree_fails_and_writes_nothing(tmp_path):
+def test_missing_fact_tree_is_skipped_and_writes_nothing(tmp_path):
+    """Nothing to measure yet is not a failure (three would turn the job off)."""
     vault = tmp_path / "vault"
     vault.mkdir()
     res = measure.run(_ctx(tmp_path, vault))
-    assert res.status == night.FAILED
-    assert "missing" in res.summary
+    assert res.status == night.SKIPPED
+    assert "nothing to measure yet" in res.summary and "missing" in res.summary
     assert not (tmp_path / "state" / "measure.jsonl").exists()
 
 
@@ -182,7 +184,25 @@ def test_empty_fact_tree_is_not_a_row_of_zeros(tmp_path):
     vault = tmp_path / "vault"
     (vault / "memory" / "facts" / "Alan").mkdir(parents=True)
     res = measure.run(_ctx(tmp_path, vault))
+    assert res.status == night.SKIPPED
+    assert "holds no fact files" in res.summary
+    assert not (tmp_path / "state" / "measure.jsonl").exists()
+
+
+def test_fact_tree_that_cannot_be_listed_fails(tmp_path, monkeypatch):
+    """A corrupt store is not an empty one."""
+    vault = _vault(tmp_path)
+    tree = vault / "memory" / "facts"
+    real = type(tree).iterdir
+
+    def iterdir(self):
+        if self == tree:
+            raise PermissionError("denied")
+        return real(self)
+    monkeypatch.setattr(type(tree), "iterdir", iterdir)
+    res = measure.run(_ctx(tmp_path, vault))
     assert res.status == night.FAILED
+    assert "cannot be read" in res.summary
     assert not (tmp_path / "state" / "measure.jsonl").exists()
 
 
@@ -247,18 +267,19 @@ def test_near_duplicate_rule():
     assert measure.metric_words("The cat is on the mat.") == {"cat", "mat"}
 
 
-def test_write_rows_keeps_the_old_file_until_the_rename(tmp_path, monkeypatch):
-    path = tmp_path / "series.jsonl"
+def test_a_failed_rewrite_keeps_the_old_series(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    state.mkdir()
+    path = state / "measure.jsonl"
     path.write_text('{"night": "a"}\n{"night": "b"}\n')
 
     def boom(*a, **k):
         raise OSError("disk full")
-    monkeypatch.setattr(measure.os, "replace", boom)
-    try:
-        measure.write_rows(path, [{"night": "c"}])
-    except OSError:
-        pass
+    monkeypatch.setattr(night_store.os, "replace", boom)
+    with pytest.raises(OSError):
+        measure.run(_ctx(tmp_path, _vault(tmp_path)))
     assert path.read_text() == '{"night": "a"}\n{"night": "b"}\n'
+    assert [p.name for p in state.iterdir()] == ["measure.jsonl"]
 
 
 def test_an_emptied_moved_marker_counts_the_folder_again(tmp_path):

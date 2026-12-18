@@ -14,23 +14,24 @@ while Alfie is talking.
 
 The fact tree is the job's vault's (``ctx.vault``), read with the fact
 store's own parser (``facts.read_tree``), not through the vault the tools
-are configured on. A missing or unreadable fact tree fails the job instead
-of writing a row of zeros; a row of zeros would read as "consolidation
-retired everything".
+are configured on. A vault with nothing to measure yet (no fact tree, or no
+fact file in it) skips the job: no row, and no failure that would turn the job
+off. A fact tree that cannot be read fails it. Neither writes a row of zeros,
+which would read as "consolidation retired everything".
 Conversation fields are null, not zero, when there is no conversation log.
 """
 import itertools
 import json
-import os
 import re
 from datetime import timedelta
 
 import yaml
 
-from alfie_agent import memory, night
+from alfie_agent import memory, night, night_store
+from alfie_agent.night_jobs import proposals
 from alfie_agent.tools import facts
 
-MEASURE_FILE = "measure.jsonl"
+MEASURE_FILE = night_store.MEASURE_FILE
 ENTITIES_FILE = "memory/entities.yaml"
 MEMORY_MD = "alfie/MEMORY.md"
 EPISODES_DIR = "memory/episodes"
@@ -209,54 +210,22 @@ def _positive(value):
 
 
 def proposals_pending(state_dir):
-    """Pending proposal items, and the proposal files that did not parse."""
-    d = state_dir / "proposals"
-    pending, bad = 0, []
-    for path in sorted(d.glob("*.json")) if d.is_dir() else []:
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            items = data.get("items") or []
-            pending += sum(1 for it in items
-                           if isinstance(it, dict) and it.get("status") == "pending")
-        except (OSError, UnicodeDecodeError, ValueError, AttributeError, TypeError):
-            bad.append(path.name)
-    return pending, bad
+    """Pending proposal items, and the proposal files that did not parse
+    (read by ``proposals``, which also skips a damaged file)."""
+    pending = sum(1 for _, it in proposals.all_items(state_dir, status="pending"))
+    return pending, [f"{name}.json" for name in proposals.corrupt(state_dir)]
 
 
 # --- the series file ---
 
 def read_rows(path):
     """The rows of a JSONL series; raises ValueError naming the first line
-    that does not parse (the file is then left alone)."""
-    if not path.exists():
-        return []
-    rows = []
-    with open(path, encoding="utf-8") as f:
-        for n, line in enumerate(f, 1):
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except ValueError as e:
-                raise ValueError(f"{path.name} line {n} does not parse") from e
-            if not isinstance(row, dict):
-                raise ValueError(f"{path.name} line {n} is not an object")
-            rows.append(row)
+    that does not parse (the file is then left alone: a series with a hole in
+    it is not grown or rewritten)."""
+    rows, bad = night_store.read_jsonl(path)
+    if bad:
+        raise ValueError(f"{path.name} line {bad[0]} does not parse as a row")
     return rows
-
-
-def write_rows(path, rows):
-    """Replace a JSONL file by writing a sibling and renaming it over: a cut
-    write leaves the old file whole (lloyd: a bare cp shrank an 11-row series
-    to 1)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        for row in rows:
-            f.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
 
 
 def upsert_row(path, row):
@@ -267,7 +236,7 @@ def upsert_row(path, row):
             break
     else:
         rows.append(row)
-    write_rows(path, rows)
+    night_store.rewrite_jsonl(path, rows)
 
 
 # --- the job ---
@@ -295,6 +264,9 @@ def measure(ctx):
 
 def run(ctx):
     path = ctx.state_dir / MEASURE_FILE
+    empty = night_store.no_facts_yet(ctx.vault / facts.FACTS_DIR)
+    if empty:
+        return night.Result(status=night.SKIPPED, summary=f"nothing to measure yet: {empty}")
     try:
         row, bad_files, bad_proposals = measure(ctx)
     except facts.TreeUnreadable as e:

@@ -138,22 +138,74 @@ def test_half_made_copy_is_started_again(tmp_path):
     assert not tmp.exists()
 
 
-def test_missing_fact_tree_is_refused(tmp_path):
+def test_missing_fact_tree_is_skipped_not_failed(tmp_path):
+    """A vault nobody has told anything yet: three failures would turn the
+    job off, and no snapshot would ever be taken after the first fact."""
     vault = tmp_path / "vault"
     vault.mkdir()
+    res = housekeeping.run(_ctx(tmp_path, vault))
+    assert res.status == night.SKIPPED
+    assert "nothing to snapshot yet" in res.summary and "missing" in res.summary
+    assert not (tmp_path / "state" / "snapshots" / "2026-12-18").exists()
+
+
+def test_fact_tree_without_a_fact_file_is_skipped(tmp_path):
+    vault = tmp_path / "vault"
+    (vault / "memory" / "facts" / "Alan").mkdir(parents=True)
+    res = housekeeping.run(_ctx(tmp_path, vault))
+    assert res.status == night.SKIPPED
+    assert "holds no fact files" in res.summary
+
+
+def test_fact_tree_without_facts_is_skipped(tmp_path):
+    vault = tmp_path / "vault"
+    _fact_file(vault, "Alan", [])
+    res = housekeeping.run(_ctx(tmp_path, vault))
+    assert res.status == night.SKIPPED
+    assert "no facts" in res.summary
+    assert not (tmp_path / "state" / "snapshots" / "2026-12-18").exists()
+
+
+def test_unreadable_fact_tree_still_fails(tmp_path):
+    """A corrupt store is not an empty one: every fact file unparsable."""
+    vault = tmp_path / "vault"
+    d = vault / "memory" / "facts" / "Alan"
+    d.mkdir(parents=True)
+    (d / "Alan-general.md").write_text("---\nfacts: [unclosed\n---\n")
     res = housekeeping.run(_ctx(tmp_path, vault))
     assert res.status == night.FAILED
     assert "refused" in res.summary
     assert not (tmp_path / "state" / "snapshots" / "2026-12-18").exists()
 
 
-def test_fact_tree_without_facts_is_refused(tmp_path):
-    vault = tmp_path / "vault"
-    _fact_file(vault, "Alan", [])
+def test_fact_tree_that_cannot_be_listed_still_fails(tmp_path, monkeypatch):
+    vault = _vault(tmp_path)
+    tree = vault / "memory" / "facts"
+    real = type(tree).iterdir
+
+    def iterdir(self):
+        if self == tree:
+            raise PermissionError("denied")
+        return real(self)
+    monkeypatch.setattr(type(tree), "iterdir", iterdir)
     res = housekeeping.run(_ctx(tmp_path, vault))
     assert res.status == night.FAILED
-    assert "no facts" in res.summary
-    assert not (tmp_path / "state" / "snapshots" / "2026-12-18").exists()
+    assert "cannot be read" in res.summary
+
+
+def test_an_empty_vault_does_not_turn_the_job_off(tmp_path):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    jobs = [night.Job("housekeeping", housekeeping.run)]
+    cfg = {"qmd_url": _closed_port_url()}
+    for day in range(4):
+        now = NOW + timedelta(days=day)
+        r = night.Runner(tmp_path / "state", jobs, vault=vault, clock=lambda now=now: now,
+                         config=cfg)
+        [row] = r.run_pass(force=True)
+        assert row["status"] == night.SKIPPED
+    entry = r.status()["jobs"]["housekeeping"]
+    assert entry["failures"] == 0 and not entry["disabled"]
 
 
 def _old_snapshot(state, name, facts):
@@ -282,15 +334,28 @@ def test_trim_runs_drops_old_rows_only(tmp_path):
     assert kept == rows[2:]
 
 
-def test_trim_runs_leaves_an_unparseable_file_alone(tmp_path):
+def test_trim_runs_drops_unparseable_lines_and_trims_the_rest(tmp_path):
+    """One torn line used to stop the trimming for good."""
     state = tmp_path / "state"
     old = (NOW - timedelta(days=200)).isoformat()
-    path = _runs(state, [{"t": old}], raw_tail='{"t": "2026-')
-    text = path.read_text()
+    recent = (NOW - timedelta(days=1)).isoformat()
+    path = _runs(state, [{"t": old}, {"t": recent, "job": "measure"}],
+                 raw_tail='[1, 2]\n{"t": "2026-')
     res = housekeeping.run(_ctx(tmp_path, _vault(tmp_path)))
-    assert path.read_text() == text
-    assert "does not parse" in res.summary
-    assert str(path) not in res.outputs
+    assert [json.loads(line) for line in path.read_text().splitlines()] == [
+        {"t": recent, "job": "measure"}]
+    assert "trimmed 1" in res.summary
+    assert "dropped 2 run line(s) that did not parse" in res.summary
+    assert str(path) in res.outputs
+
+
+def test_trim_runs_drops_a_torn_line_even_when_no_row_is_old(tmp_path):
+    state = tmp_path / "state"
+    recent = (NOW - timedelta(days=1)).isoformat()
+    path = _runs(state, [{"t": recent}], raw_tail='{"t": "2026-')
+    dropped, torn, problem = housekeeping.trim_runs(state, NOW, 90)
+    assert (dropped, torn, problem) == (0, 1, "")
+    assert path.read_text() == json.dumps({"t": recent}) + "\n"
 
 
 def test_trim_runs_does_not_rewrite_when_nothing_goes(tmp_path):

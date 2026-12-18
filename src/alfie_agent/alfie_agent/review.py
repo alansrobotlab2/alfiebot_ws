@@ -5,7 +5,8 @@ The night jobs write their proposals to ``<state_dir>/proposals/<name>.json``
 (``night_jobs/proposals.py``): retire this fact, move those, add an alias,
 drop a MEMORY.md line. This command shows them, sets their status (approve,
 reject, ask for an undo), builds the one-time cleanup of the legacy fact
-folders (``migrate``) and says how the last night pass went (``status``)::
+folders (``migrate``), says how the last night pass went (``status``) and
+turns a job the runner turned off back on (``enable``)::
 
     memory_review list [--all] [--kind K] [--entity E] [--file F]
     memory_review show <id>
@@ -14,12 +15,17 @@ folders (``migrate``) and says how the last night pass went (``status``)::
     memory_review undo <id>... | --file F [--yes]
     memory_review migrate [--dry-run] [--user-to NAME]
     memory_review status
+    memory_review enable <job>
 
 It never edits the vault. The agent process is the only writer of fact files
 (its summary thread files facts while its night thread retires them, under one
 lock); a second writer would race both. Approved items are carried out by the
 agent's ``apply`` job on its next pass. The vault is only read, to show
-whether a proposal has gone stale and to build ``migrate``.
+whether a proposal has gone stale (through apply's own read-only checks) and
+to build ``migrate``. Which vault: ``--vault``, else the one the runner
+records in ``state.json``, else ``~/obsidian``. In the state dir it writes
+proposal files and ``enable-<job>`` requests, which the runner carries out
+(``state.json`` is the agent's alone).
 
 No ROS imports: it runs from a plain shell as well as through ``ros2 run``.
 Exit codes: 0 done, 1 nothing matched (or a file is corrupt), 2 usage error.
@@ -33,11 +39,11 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-from alfie_agent import entities
-from alfie_agent.night_jobs import proposals
+from alfie_agent import entities, night_store
+from alfie_agent.night_jobs import apply, proposals
 from alfie_agent.tools import facts, vault
 
-DEFAULT_STATE_DIR = "~/.alfie_agent/night"
+DEFAULT_STATE_DIR = night_store.DEFAULT_STATE_DIR
 DEFAULT_VAULT = "~/obsidian"
 RUN_NOW = "ros2 service call /alfie/night/run std_srvs/srv/Trigger"
 MEMORY_MD = "alfie/MEMORY.md"
@@ -559,6 +565,23 @@ def _show_memory_md(out, item):
     return ["the entry changed or is gone"]
 
 
+def _apply_refuses(item):
+    """Why the apply job would refuse ``item`` now, or '': apply's own
+    prepare step for the item's kind, which only reads (it plans the change
+    and what would undo it; ``perform`` is the step that writes)."""
+    kind = item.get("kind")
+    if kind not in apply.KINDS:
+        return f"unknown kind {kind!r}"
+    prepare = apply.KINDS[kind][0]
+    try:
+        prepare(item, datetime.now().astimezone())
+    except apply.Refused as e:
+        return str(e)
+    except Exception as e:  # noqa: BLE001 - a check that breaks is a doubt, as in apply
+        return f"{type(e).__name__}: {e}"
+    return ""
+
+
 def cmd_show(args, out):
     state_dir = Path(args.state_dir).expanduser()
     vault.configure(args.vault)
@@ -619,9 +642,12 @@ def cmd_show(args, out):
     status = item.get("status")
     if status in ("pending", "approved"):
         out.line("")
-        if stale:
-            out.line(out.warn("Gone stale: " + "; ".join(stale) + ". "
-                              "The apply job checks again and refuses what no longer holds."))
+        refused = _apply_refuses(item)
+        if refused:
+            out.line(out.warn(f"Gone stale: the apply job would refuse it now: {refused}."))
+        elif stale:
+            out.line("Changed since, but the apply job would still carry it out: "
+                     + "; ".join(stale) + ".")
         else:
             out.line("Still as proposed.")
     if status == "pending":
@@ -645,7 +671,7 @@ def cmd_list(args, out):
     shown = every if args.all else _filter(every, status="pending")
     width = None if args.wide else out.width
     if not docs and not bad:
-        out.line(f"No proposals yet ({state_dir / 'proposals'} is empty).")
+        out.line(f"No proposals yet ({proposals.directory(state_dir)} is empty).")
         return NOTHING
     if not shown:
         out.line("Nothing waiting for review." if not args.all
@@ -953,38 +979,24 @@ def _read_json(path):
 
 
 def _runs_tail(path, keep=400):
-    """The last ``keep`` rows of ``runs.jsonl`` and how many lines did not parse."""
-    if not path.exists():
-        return [], 0
+    """The rows in the last ``keep`` lines of ``runs.jsonl`` and how many of
+    those lines did not parse."""
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()[-keep:]
-    except OSError:
+        rows, bad = night_store.read_jsonl(path, tail=keep)
+    except (OSError, UnicodeDecodeError):
         return [], 0
-    rows, bad = [], 0
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            bad += 1
-            continue
-        if isinstance(row, dict):
-            rows.append(row)
-        else:
-            bad += 1
-    return rows, bad
+    return rows, len(bad)
 
 
 def cmd_status(args, out):
     state_dir = Path(args.state_dir).expanduser()
     code = OK
-    state, err = _read_json(state_dir / "state.json")
+    state, err = _read_json(state_dir / night_store.STATE_FILE)
     if err or (state is not None and not isinstance(state, dict)):
         out.error(out.warn(f"state.json cannot be read ({err or 'not an object'}); "
                            "the agent moves it aside at its next pass."))
         state, code = None, NOTHING
-    runs, bad_runs = _runs_tail(state_dir / "runs.jsonl")
+    runs, bad_runs = _runs_tail(state_dir / night_store.RUNS_FILE)
     p = (state or {}).get("pass") or {}
     jobs = (state or {}).get("jobs") or {}
     night = p.get("night") or (runs[-1].get("night") if runs else None)
@@ -1016,11 +1028,14 @@ def cmd_status(args, out):
                     entry.get("disabled"):
                 out.line(f"  {job}: {_plural(int(entry['failures']), 'failure')} in a row")
     disabled = [j for j, e in jobs.items() if isinstance(e, dict) and e.get("disabled")]
-    if disabled:
-        out.line(out.warn(f"Disabled: {', '.join(disabled)}. Each failed three nights in a row "
-                          "and is skipped until its 'failures' is set to 0 in "
-                          f"{state_dir / 'state.json'}."))
-    overnight, _ = _read_json(state_dir / "overnight.json")
+    asked = [j for j, _ in night_store.enable_requests(state_dir)]
+    off = [j for j in disabled if j not in asked]
+    if off:
+        out.line(out.warn(f"Disabled: {', '.join(off)}. Each failed three passes in a row and "
+                          "is turned off; turn one back on with: memory_review enable <job>"))
+    if asked:
+        out.line(f"Turned back on at the next pass (memory_review enable): {', '.join(asked)}.")
+    overnight, _ = _read_json(state_dir / night_store.OVERNIGHT_FILE)
     if isinstance(overnight, dict) and overnight.get("line"):
         out.line(f"Overnight line ({overnight.get('night')}): {overnight['line']}")
     if bad_runs:
@@ -1042,6 +1057,41 @@ def cmd_status(args, out):
     return code
 
 
+# --- enable -------------------------------------------------------------------
+
+def _job_names():
+    from alfie_agent.night_jobs import jobs
+    return [name for name, *_ in jobs.ORDER]
+
+
+def cmd_enable(args, out):
+    """Ask the runner to turn a job back on: a request file it carries out at
+    the start of its next pass (its failures back to 0). ``state.json`` is
+    the agent's; this command does not write it."""
+    state_dir = Path(args.state_dir).expanduser()
+    names = _job_names()
+    if args.job not in names:
+        out.error(f"No night job {args.job!r}; one of: {', '.join(names)}.")
+        return USAGE
+    state, _ = _read_json(state_dir / night_store.STATE_FILE)
+    entry = ((state or {}).get("jobs") or {}).get(args.job) if isinstance(state, dict) else None
+    if isinstance(entry, dict) and not entry.get("disabled") \
+            and not int(entry.get("failures") or 0):
+        out.line(f"{args.job} is not turned off; nothing to do.")
+        return NOTHING
+    if not state_dir.is_dir():
+        out.error(f"No night state in {state_dir}; is --state-dir right?")
+        return NOTHING
+    try:
+        night_store.request_enable(state_dir, args.job)
+    except OSError as e:
+        out.error(f"The request could not be written: {e}")
+        return NOTHING
+    out.line(f"{args.job} is turned back on at the start of the next night pass "
+             f"(its failures set to 0), or now with: {RUN_NOW}")
+    return OK
+
+
 # --- command line -------------------------------------------------------------
 
 def _parser():
@@ -1049,7 +1099,8 @@ def _parser():
     common.add_argument("--state-dir", default=argparse.SUPPRESS,
                         help=f"night state folder (default {DEFAULT_STATE_DIR})")
     common.add_argument("--vault", default=argparse.SUPPRESS,
-                        help=f"vault root, only read (default {DEFAULT_VAULT})")
+                        help="vault root, only read (default: the one the agent records "
+                             f"in state.json, else {DEFAULT_VAULT})")
     p = argparse.ArgumentParser(
         prog="memory_review", parents=[common],
         description="See and decide what Alfie's night jobs propose for his memory. "
@@ -1090,7 +1141,20 @@ def _parser():
                    help="also propose moving the whole User folder to NAME")
 
     sub.add_parser("status", parents=[common], help="how the last night pass went")
+
+    s = sub.add_parser("enable", parents=[common],
+                       help="turn a night job that failed three passes in a row back on")
+    s.add_argument("job")
     return p
+
+
+def _recorded_vault(state_dir):
+    """The vault the runner works on, as it records it in ``state.json``
+    (``vault``); ``DEFAULT_VAULT`` when it records none."""
+    state, _ = _read_json(Path(state_dir).expanduser() / night_store.STATE_FILE)
+    if isinstance(state, dict) and isinstance(state.get("vault"), str) and state["vault"]:
+        return state["vault"]
+    return DEFAULT_VAULT
 
 
 def main(argv=None):
@@ -1100,7 +1164,7 @@ def main(argv=None):
     except SystemExit as e:
         return e.code if isinstance(e.code, int) else USAGE
     args.state_dir = getattr(args, "state_dir", DEFAULT_STATE_DIR)
-    args.vault = getattr(args, "vault", DEFAULT_VAULT)
+    args.vault = getattr(args, "vault", None) or _recorded_vault(args.state_dir)
     out = _Out()
     try:
         code = _dispatch(args, out)
@@ -1134,7 +1198,7 @@ def _dispatch(args, out):
         status = "approved" if args.cmd == "approve" else "rejected"
         return _change(args, out, expect="pending", status=status, verb=args.cmd)
     return {"list": cmd_list, "show": cmd_show, "migrate": cmd_migrate,
-            "status": cmd_status}[args.cmd](args, out)
+            "status": cmd_status, "enable": cmd_enable}[args.cmd](args, out)
 
 
 if __name__ == "__main__":

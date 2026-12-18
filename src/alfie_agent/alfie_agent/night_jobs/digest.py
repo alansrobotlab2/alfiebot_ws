@@ -69,8 +69,9 @@ DIGEST_PROMPT = (
 )
 
 # Each request's prompt (system + user text) in characters, counting 4 per
-# token: 1,450 tokens, leaving room for the chat template under ~1,500.
-MAX_PROMPT_CHARS = 5800
+# token: 1,450 tokens, below the night's ceiling with room for the chat
+# template. 5,800: the packing the real-model runs were measured with.
+MAX_PROMPT_CHARS = night.MAX_PROMPT_CHARS - 200
 # The reply: a 600-character body is ~150 tokens.
 _MAX_REPLY_TOKENS = 256
 # One episode's summary in a request. Summaries run 1-3 sentences, 464
@@ -172,12 +173,29 @@ def _messages(label, items, merging, part=None, parts=None):
 
 def prompt_chars(messages):
     """A request's prompt size in characters (4 to a token)."""
-    return sum(len(m["content"]) for m in messages)
+    return night.prompt_chars(messages)
+
+
+def fit_items(items, label, merging):
+    """``(items, cut)``: each item cut, at a sentence end where it can be, so
+    that a request holding it alone fits ``MAX_PROMPT_CHARS`` (``cut``: how
+    many were). Episode summaries (500 characters) and day entries (600) fit
+    many times over; this keeps an odd one from ever making a request the
+    night refuses."""
+    room = MAX_PROMPT_CHARS - prompt_chars(_messages(label, [""], merging, 99, 99))
+    out, cut = [], 0
+    for it in items:
+        if len(it) > room:
+            cut += 1
+            it = (memory.cut_at_sentence(it, room) or it)[:max(0, room)]
+        out.append(it)
+    return out, cut
 
 
 def pack(items, label, merging):
     """``items`` in order, split into groups whose request fits
-    ``MAX_PROMPT_CHARS`` (sized with the longest part label)."""
+    ``MAX_PROMPT_CHARS`` (sized with the longest part label). An item too
+    long to fit alone must be cut first (``fit_items``)."""
     groups, cur = [], []
     for it in items:
         if cur and prompt_chars(_messages(label, cur + [it], merging, 99, 99)) > MAX_PROMPT_CHARS:
@@ -256,11 +274,15 @@ def digest_day(ctx, label, items, cache, stats=None):
 
     A day too big for one request is digested in parts, then the parts'
     entries together (as often as it takes); a part with nothing to keep
-    drops out. ``stats`` (a dict) gets ``requests`` and ``max_prompt_chars``.
+    drops out. ``stats`` (a dict) gets ``requests``, ``max_prompt_chars`` and
+    ``cut`` (items cut to fit one request).
     """
     stats = stats if stats is not None else {}
     level, merging = list(items), False
     for _ in range(_MAX_LEVELS):
+        level, cut = fit_items(level, label, merging)
+        if cut:
+            stats["cut"] = stats.get("cut", 0) + cut
         groups = pack(level, label, merging)
         outs = []
         for i, group in enumerate(groups):
@@ -399,6 +421,8 @@ def run(ctx):
                 done[key] = "given up"
                 what += " (given up)"
             held.append(what)
+        if stats.get("cut"):
+            notes.append(f"{key}: {stats['cut']} too long for one request, cut to fit")
         asked.append(key)
         state.pop("cache", None)
 
@@ -412,5 +436,7 @@ def run(ctx):
                             report=f"wrote {_plural(total, 'day digest')}",
                             partial=bool(left))
     if held:
-        return night.Result(status=night.FAILED, summary=summary, partial=bool(left))
-    return night.Result(status=night.SKIPPED, summary=summary, partial=bool(left))
+        return night.Result(status=night.FAILED, summary=summary)
+    # Ran to its end with nothing to write (no day needed a digest, or each
+    # had nothing to keep): ok, no outputs, no report.
+    return night.Result(status=night.OK, summary=summary, partial=bool(left))

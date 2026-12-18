@@ -19,6 +19,7 @@ PKG = Path(alfie_agent.__file__).resolve().parent
 ALLOWED = {
     "alfie_agent",                  # "from alfie_agent import night, entities, ..."
     "alfie_agent.night",
+    "alfie_agent.night_store",      # pure: the state dir's names and file rules
     "alfie_agent.claims",           # pure: the rules about a pair of facts
     "alfie_agent.entities",
     "alfie_agent.memory",
@@ -28,7 +29,7 @@ ALLOWED = {
     "alfie_agent.tools.memory_tools",
 }
 # from alfie_agent import X / from alfie_agent.tools import X
-ALLOWED_NAMES = {"night", "claims", "entities", "memory", "night_jobs"}
+ALLOWED_NAMES = {"night", "night_store", "claims", "entities", "memory", "night_jobs"}
 ALLOWED_TOOLS = {"facts", "vault", "memory_tools"}
 FORBIDDEN_ROOTS = {"rclpy", "alfie_msgs", "std_msgs", "std_srvs", "geometry_msgs",
                    "sensor_msgs"}
@@ -46,7 +47,8 @@ def _imports(path):
 
 
 def _night_modules():
-    return [PKG / "night.py"] + sorted((PKG / "night_jobs").glob("*.py"))
+    return ([PKG / "night.py", PKG / "night_store.py"]
+            + sorted((PKG / "night_jobs").glob("*.py")))
 
 
 def _problem(module, name):
@@ -66,8 +68,8 @@ def _problem(module, name):
 
 def test_the_night_modules_exist():
     names = {p.name for p in _night_modules()}
-    assert {"night.py", "apply.py", "consolidate.py", "digest.py", "housekeeping.py",
-            "measure.py", "jobs.py", "proposals.py"} <= names
+    assert {"night.py", "night_store.py", "apply.py", "consolidate.py", "digest.py",
+            "housekeeping.py", "measure.py", "jobs.py", "proposals.py"} <= names
 
 
 def test_night_code_imports_only_the_memory_modules():
@@ -100,3 +102,18 @@ def test_claims_imports_nothing_from_the_package():
                 if isinstance(n, ast.ImportFrom) and n.level > 0]
     assert not got and not relative
     assert {m for _, m, _ in _imports(path)} <= {"re"}
+
+
+def test_night_store_imports_nothing_from_the_package():
+    """night_store.py is the state dir's names and file rules: night.py uses
+    it and must stay ignorant of its jobs, so it may import only the
+    standard library."""
+    path = PKG / "night_store.py"
+    got = [(line, module, name) for line, module, name in _imports(path)
+           if module.split(".")[0] == "alfie_agent"]
+    tree = ast.parse(path.read_text(), str(path))
+    relative = [n.lineno for n in ast.walk(tree)
+                if isinstance(n, ast.ImportFrom) and n.level > 0]
+    assert not got and not relative
+    assert {m for _, m, _ in _imports(path)} <= {"json", "os", "re", "stat", "tempfile",
+                                                 "pathlib"}

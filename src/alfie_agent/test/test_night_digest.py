@@ -106,7 +106,7 @@ def test_a_day_of_only_untrusted_notes_asks_nothing(tmp_path):
     model = FakeModel()
     ctx = _ctx(tmp_path, model, datetime(2026, 12, 17, 3, 0, tzinfo=LA))
     res = digest.run(ctx)
-    assert model.sent == [] and res.status == night.SKIPPED and res.outputs == []
+    assert model.sent == [] and res.status == night.OK and res.outputs == []
     assert ctx.state["done"]["2026-12-16"] == "none trusted"
 
 
@@ -149,7 +149,7 @@ def test_a_day_with_nothing_to_keep_gets_no_note_and_is_not_asked_again(tmp_path
     model = FakeModel(" NOTHING\n")
     ctx = _ctx(tmp_path, model, datetime(2026, 12, 17, 3, 0, tzinfo=LA))
     res = digest.run(ctx)
-    assert res.status == night.SKIPPED and res.outputs == [] and res.report == ""
+    assert res.status == night.OK and res.outputs == [] and res.report == ""
     assert not (tmp_path / "memory" / "digests").exists()
     assert ctx.state["done"]["2026-12-16"] == "nothing"
     res = digest.run(ctx)
@@ -169,7 +169,7 @@ def test_a_body_that_reads_like_an_instruction_is_not_written(tmp_path):
     res = digest.run(ctx)
     assert len(model.sent) == 2 and "given up" in res.summary
     assert ctx.state["done"]["2026-12-16"] == "given up"
-    assert digest.run(ctx).status == night.SKIPPED and len(model.sent) == 2
+    assert digest.run(ctx).status == night.OK and len(model.sent) == 2
 
 
 def test_an_unreadable_reply_is_not_written(tmp_path):
@@ -192,7 +192,7 @@ def test_a_complete_digest_is_not_redone_and_a_foreign_file_is_left_alone(tmp_pa
     (folder / "2026-12-16.md").write_text("my own notes about the day\n")
     model = FakeModel()
     res = digest.run(_ctx(tmp_path, model, datetime(2026, 12, 17, 3, 0, tzinfo=LA)))
-    assert model.sent == [] and res.status == night.SKIPPED
+    assert model.sent == [] and res.status == night.OK
     assert "left alone" in res.summary
     assert (folder / "2026-12-16.md").read_text() == "my own notes about the day\n"
 
@@ -226,7 +226,7 @@ def test_only_the_last_seven_days_are_looked_at(tmp_path):
     _note(tmp_path, _utc(1, 20), "Alan asked Alfie about something long ago.")
     model = FakeModel()
     res = digest.run(_ctx(tmp_path, model, datetime(2026, 12, 17, 3, 0, tzinfo=LA)))
-    assert model.sent == [] and res.status == night.SKIPPED
+    assert model.sent == [] and res.status == night.OK
 
 
 # --- a busy day, and being cut off -----------------------------------------------
@@ -484,3 +484,22 @@ def test_a_written_digest_is_what_the_next_conversation_starts_from(tmp_path):
     digest.run(_ctx(tmp_path, FakeModel(), datetime(2026, 12, 17, 2, 0, tzinfo=LA)))
     out = memory.digest_preamble(now=datetime(2026, 12, 17, 9, 0, tzinfo=LA))
     assert f"- Wednesday 16 December: {BODY}" in out
+
+
+# --- the night's request ceiling -------------------------------------------------
+
+def test_the_packing_limit_comes_from_the_night_ceiling():
+    assert digest.MAX_PROMPT_CHARS == 5800 <= night.MAX_PROMPT_CHARS
+
+
+def test_an_item_too_long_for_one_request_is_cut_not_sent_whole(tmp_path):
+    """Summaries are cut at 500 characters before they get here; an odd one
+    that is not must never make a request the night refuses."""
+    model = FakeModel("Alan told Alfie a very long story about his day.")
+    ctx = _ctx(tmp_path, model, datetime(2026, 12, 17, 3, 0, tzinfo=LA))
+    stats = {}
+    items = ["Alan talked about trains. " * 400, "Danny asked about dinosaurs."]
+    verdict, _ = digest.digest_day(ctx, "Wednesday 16 December 2026", items, {}, stats)
+    assert verdict == "ok" and stats["cut"] == 1
+    assert all(digest.prompt_chars(m) <= digest.MAX_PROMPT_CHARS for m in model.sent)
+    assert "Danny asked about dinosaurs." in _sent_notes(model)

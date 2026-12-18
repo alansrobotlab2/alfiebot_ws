@@ -12,16 +12,16 @@ Nothing here speaks or moves the robot: a job gets a ``Ctx`` and nothing else
 
 This first part is what a job sees (``Job``, ``Result``, ``Ctx`` and the three
 exceptions); the ``Runner`` that decides when a pass is due and keeps the run
-records follows it. Its files live in the state dir, outside the vault:
-``state.json`` (the pass and each job's stamps and cursor), ``runs.jsonl`` (one
-row per job run), ``overnight.json`` (the counts line for the morning) and
-``lock``. ``state.json`` also names the vault the runner works on
-(``vault``), for the review command.
+records follows it. Its files live in the state dir, outside the vault
+(their names and how they are written: ``night_store``): ``state.json`` (the
+pass and each job's stamps and cursor), ``runs.jsonl`` (one row per job run),
+``overnight.json`` (the counts line for the morning) and ``lock``.
+``state.json`` also names the vault the runner works on (``vault``), for the
+review command.
 """
 import fcntl
 import json
 import os
-import tempfile
 import threading
 import time
 import traceback
@@ -29,7 +29,20 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from alfie_agent import night_store
+
+# What a job returns. ``SKIPPED`` means it did not run: something it needs was
+# not there (no snapshot, no fact yet, no model). A job that ran to its end is
+# ``OK`` even when it wrote nothing (no outputs then): its report still counts.
 OK, SKIPPED, FAILED = "ok", "skipped", "failed"
+
+# The most one model request may hold: characters over all its messages,
+# about 1,500 prompt tokens at 4 to a token. The server reads a prompt to its
+# end whoever is waiting (3.75 s for 3,000 words), so this is the longest a
+# person who starts talking waits behind the night. ``Ctx.ask`` refuses a
+# larger request; the jobs pack theirs below it (consolidate 5,600, digest
+# 5,800: the packing the real-model runs were measured with).
+MAX_PROMPT_CHARS = 6000
 
 
 class Paused(Exception):
@@ -57,6 +70,7 @@ class Result:
     ``report``: a few words of counts for the overnight line ("retired 12
     facts"), never a person's name or what anyone said.
     ``partial``: there is more of the same to do on the next pass.
+    ``report`` and ``partial`` are read only from an ``ok`` result.
     """
 
     status: str = OK
@@ -114,10 +128,15 @@ class Ctx:
 
         Raises ``Paused`` when a spoken turn took the slot, ``Unavailable``
         when the model cannot be reached or says nothing (an empty reply is
-        not an answer), ``OutOfTime`` when the job's cap has run out. Keep
-        each request under about 1,500 prompt tokens: the server reads a
-        prompt to its end whoever is waiting (3.75 s for 3,000 words).
+        not an answer), ``OutOfTime`` when the job's cap has run out, and
+        ``ValueError`` (nothing sent) when the messages hold more than
+        ``MAX_PROMPT_CHARS`` characters: a job must cut or leave out what
+        does not fit, never send it.
         """
+        size = prompt_chars(messages)
+        if size > MAX_PROMPT_CHARS:
+            raise ValueError(f"a request of {size} characters, over the night's "
+                             f"{MAX_PROMPT_CHARS}; not sent")
         if self.deadline is not None and time.monotonic() > self.deadline:
             raise OutOfTime()
         if self._ask is None:
@@ -126,6 +145,13 @@ class Ctx:
         if text is None or not str(text).strip():
             raise Unavailable("empty reply")
         return str(text)
+
+
+def prompt_chars(messages):
+    """A request's size as ``MAX_PROMPT_CHARS`` counts it: the characters of
+    every message's content (a message that is not a dict counts whole)."""
+    return sum(len(str((m.get("content") if isinstance(m, dict) else m) or ""))
+               for m in messages)
 
 
 # ---------------------------------------------------------------------------
@@ -139,26 +165,6 @@ LOCK_RETRY_S = 60.0     # after finding the lock held, tick leaves it this long
 
 def _iso(t):
     return t.isoformat(timespec="seconds")
-
-
-def _write_atomic(path, text):
-    """Write ``text`` to ``path`` through a temp file and a rename, so a power
-    cut mid-write leaves the old file or the new one, never half of one (the
-    robot lost power without a shutdown on 2026-12-17)."""
-    path = Path(path)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
-    try:
-        with os.fdopen(fd, "w") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
 
 
 def _new_pass(night, now):
@@ -233,10 +239,10 @@ class Runner:
         self.stopped_at = float("-inf")     # time.monotonic() of the last stop()
         self._thread = None                 # the thread of the last pass start_pass began
         self._lock_retry_at = None          # tick waits after finding the lock held
-        self.state_path = self.state_dir / "state.json"
-        self.runs_path = self.state_dir / "runs.jsonl"
-        self.overnight_path = self.state_dir / "overnight.json"
-        self.lock_path = self.state_dir / "lock"
+        self.state_path = self.state_dir / night_store.STATE_FILE
+        self.runs_path = self.state_dir / night_store.RUNS_FILE
+        self.overnight_path = self.state_dir / night_store.OVERNIGHT_FILE
+        self.lock_path = self.state_dir / night_store.LOCK_FILE
         self._state = {"pass": {}, "jobs": {}}
         try:
             self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -421,6 +427,7 @@ class Runner:
         try:
             # Another process may have run a pass since this one last read it.
             self._state = self._load_state()
+            self._honour_enable_requests()
             now = self._clock()
             today = now.date().isoformat()
             p = self._state["pass"]
@@ -485,6 +492,32 @@ class Runner:
             return rows
         finally:
             self._drop_lock(lock)
+
+    def _honour_enable_requests(self):
+        """``memory_review enable <job>`` left a request: the job's failures
+        go back to 0 and it runs again from this pass. A person no longer
+        edits ``state.json``, a file this process writes. A request for a
+        job this runner does not have is dropped with a line in the log."""
+        names = {j.name for j in self.jobs}
+        changed = False
+        for name, path in night_store.enable_requests(self.state_dir):
+            if name in names:
+                entry = self._entry(name)
+                was = entry["failures"]
+                entry["failures"] = 0
+                entry["disabled"] = False
+                changed = True
+                self.log(f"night: {name} turned back on by memory_review enable "
+                         f"(it had {was} failure(s) in a row)")
+            else:
+                self.log(f"night: WARNING an enable request for {name!r}, which is not "
+                         "a night job here; ignored")
+            try:
+                path.unlink()
+            except OSError as e:
+                self.log(f"night: WARNING enable request {path} not removed: {e}")
+        if changed:
+            self._save_state()
 
     def _pause(self, p, job_name, wait_s, why):
         p["paused_at"] = job_name
@@ -620,7 +653,8 @@ class Runner:
             if entry["failures"] >= self.max_failures and not entry.get("disabled"):
                 entry["disabled"] = True
                 msg = f"{name} turned off after {entry['failures']} failures"
-                self.log(f"night: WARNING {msg}; reset its failures in {self.state_path}")
+                self.log(f"night: WARNING {msg}; turn it back on with: memory_review enable "
+                         f"{name}")
                 p.setdefault("notes", []).append(msg)
                 rows.append(self._row(p["night"], name, DISABLED, 0.0, msg, [], ""))
         return rows
@@ -650,17 +684,15 @@ class Runner:
     # -- files ------------------------------------------------------------
 
     def _row(self, night, job, status, secs, summary, outputs, error):
-        """Append one row to ``runs.jsonl`` and return it. The file is read,
-        extended and renamed into place: a power cut cannot leave half a row,
-        and rows another job trimmed (housekeeping) stay trimmed."""
+        """Append one row to ``runs.jsonl`` and return it (appended and
+        fsynced, ``night_store.append_jsonl``). A line torn by a power cut is
+        counted by ``memory_review status`` and dropped by housekeeping's
+        trim; the next row starts on a line of its own."""
         row = {"t": _iso(self._clock()), "night": night, "job": job, "status": status,
                "s": round(float(secs), 2), "summary": str(summary or "")[:500],
                "outputs": list(outputs or []), "error": str(error or "")[:500]}
         try:
-            old = self.runs_path.read_text() if self.runs_path.exists() else ""
-            if old and not old.endswith("\n"):
-                old += "\n"
-            _write_atomic(self.runs_path, old + json.dumps(row) + "\n")
+            night_store.append_jsonl(self.runs_path, row)
         except Exception as e:
             self.log(f"night: WARNING run row not written ({e}): {row}")
         return row
@@ -672,7 +704,8 @@ class Runner:
         if len(line) > OVERNIGHT_MAX:
             line = line[:OVERNIGHT_MAX - 3].rstrip(" ;,") + "..."
         try:
-            _write_atomic(self.overnight_path, json.dumps({"night": p["night"], "line": line}))
+            night_store.write_atomic(self.overnight_path,
+                                     json.dumps({"night": p["night"], "line": line}))
         except Exception as e:
             self.log(f"night: overnight line not written: {e}")
 
@@ -726,7 +759,7 @@ class Runner:
             with self._mu:
                 self._state["vault"] = str(self.vault)
                 text = json.dumps(self._state, indent=1)
-            _write_atomic(self.state_path, text)
+            night_store.write_atomic(self.state_path, text)
         except Exception as e:
             self.log(f"night: WARNING state not saved: {e}")
 

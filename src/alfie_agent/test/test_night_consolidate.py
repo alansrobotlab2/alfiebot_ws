@@ -457,7 +457,7 @@ def test_a_paused_pass_resumes_without_asking_again(v):
         consolidate.run(make_ctx(v, FakeModel(answer), state))
     first = calls[0]
     res = consolidate.run(make_ctx(v, FakeModel(answer), state))
-    assert res.status in (night.OK, night.SKIPPED)
+    assert res.status == night.OK
     assert calls.count(first) == 1                 # the done request was not sent again
     assert state["pass"]["finished"] and state["pass"]["requests"] == 2
 
@@ -505,7 +505,8 @@ def test_the_budget_carries_the_rest_to_the_next_night(v):
     assert state["last_complete"]
     # Nothing new since: the next night sends nothing.
     res = consolidate.run(make_ctx(v, model, state, night_="2026-12-20"))
-    assert len(model.sent) == 2 and res.status == night.SKIPPED
+    assert len(model.sent) == 2 and res.status == night.OK
+    assert res.outputs == [] and res.report == ""
 
 
 def test_a_fact_already_proposed_is_not_judged_again(v):
@@ -536,11 +537,41 @@ def test_touched_entities_go_first(v):
     assert len(model.sent) == 1 and "Danny" in model.sent[0][-1]["content"]
 
 
-def test_nothing_to_do_is_skipped(v):
+def test_nothing_to_judge_is_ok_with_nothing_to_report(v):
+    """It ran to its end: ok (skipped means a precondition was missing)."""
     put("Amelia", "relationship", [row("rel-001", "Amelia is Alan's niece.", "12-01",
                                        "relationship")])
     res = consolidate.run(make_ctx(v, FakeModel()))
-    assert res.status == night.SKIPPED and not res.outputs
+    assert res.status == night.OK and not res.outputs and res.report == ""
+
+
+def test_a_resumed_run_that_adds_nothing_reports_the_whole_pass(v):
+    """A conversation cut the pass after Danny's items were written; the run
+    that finishes it proposes nothing more, and still reports them (it used
+    to return skipped, and the overnight line lost what was proposed)."""
+    put("Danny", "preference", DINO)
+    put("Alan", "relationship", [dict(r, fact=r["fact"].replace("Danny", "Lisa"))
+                                 for r in FRIENDS])
+    calls = []
+
+    def answer(messages):
+        calls.append(messages)
+        if len(calls) == 2:
+            raise night.Paused("a conversation opened")
+        if "Rontosaurus" in messages[-1]["content"]:
+            return answering(("the Rontosaurus.", "superseded", "Brontosaurus."))(messages)
+        return consolidate.NONE
+    state = {}
+    with pytest.raises(night.Paused):
+        consolidate.run(make_ctx(v, FakeModel(answer), state))
+    assert len(proposal_items(v)) == 2
+    res = consolidate.run(make_ctx(v, FakeModel(answer), state))
+    assert res.status == night.OK
+    assert res.outputs == []                    # this run wrote no file
+    assert res.report == "proposed 2 memory changes"
+    # The next night's pass starts its count again.
+    res = consolidate.run(make_ctx(v, FakeModel(answer), state, night_="2026-12-19"))
+    assert res.status == night.OK and res.report == ""
 
 
 # --- candidate names and MEMORY.md --------------------------------------------------------
@@ -820,3 +851,74 @@ def test_a_request_cut_off_by_a_pause_costs_nothing(v, fragment, charged):
         with pytest.raises(night.Paused):
             consolidate.run(make_ctx(v, pausing_on(fragment), state))
     assert state["pass"]["requests"] == charged
+
+
+# --- the night's request ceiling ---------------------------------------------------------
+
+def test_the_packing_limit_comes_from_the_night_ceiling():
+    assert consolidate.MAX_PROMPT_CHARS == 5600 <= night.MAX_PROMPT_CHARS
+
+
+def test_a_fact_too_long_for_one_request_is_left_out_not_sent(v):
+    """Alone it would be a request over the ceiling, refused (a failed job)
+    every night; it is left out and counted, and the rest is judged."""
+    long_fact = "Danny's favorite dinosaur story goes like this: " + "roar " * 1300
+    rows_ = DINO + [row("pref-009", long_fact, "12-06")]
+    model = FakeModel()
+    _, stats = consolidate.judge_entity("Danny", rows_, model)
+    assert stats["too_long"] == 1
+    assert model.sent and all("roar roar" not in m[-1]["content"] for m in model.sent)
+    put("Danny", "preference", rows_)
+    model = FakeModel()
+    res = consolidate.run(make_ctx(v, model))
+    assert res.status == night.OK
+    assert "1 fact too long for one request left out" in res.summary
+    assert all(night.prompt_chars(m) <= consolidate.MAX_PROMPT_CHARS for m in model.sent)
+
+
+def test_a_too_long_survivor_still_lets_its_restatements_go(v):
+    """The model-less pass needs no request: a fact restated by one too long
+    to send is still proposed."""
+    long_fact = "Danny's favorite dinosaur is the Rontosaurus, " + "and more " * 700
+    rows_ = [row("pref-001", "Danny's favorite dinosaur is the Rontosaurus.", "11-14"),
+             row("pref-002", long_fact.strip() + ".", "12-03")]
+    model = FakeModel()
+    items, stats = consolidate.judge_entity("Danny", rows_, model)
+    assert model.sent == []
+    assert [(i["fact_id"], i["by"]) for i in items] == [("pref-001", "preference/pref-002")]
+
+
+def test_the_name_question_is_cut_to_fit(v, monkeypatch):
+    put("Alan", "general", [row("fact-001", "Alan builds robots.", "12-01", "general")])
+    many = ["Alan"] + [f"Person{i:02d} " + "x" * 200 for i in range(30)]
+    monkeypatch.setattr(entities, "names_for_prompt", lambda limit=30: many)
+    entities.note_candidate("Allen")
+    model = FakeModel("SAME Alan")
+    res = consolidate.run(make_ctx(v, model))
+    [ask] = [m for m in model.sent if "Heard name:" in m[-1]["content"]]
+    assert night.prompt_chars(ask) <= consolidate.MAX_PROMPT_CHARS
+    assert "cut to fit" in res.summary and res.status == night.OK
+    assert any(i["kind"] == "alias" for i in proposal_items(v))
+
+
+def test_fit_name_messages_gives_up_on_a_name_that_cannot_fit():
+    messages, _, cut = consolidate.fit_name_messages("A" * 6000, ["Alan"], ["x"])
+    assert messages is None and cut
+    messages, shown, cut = consolidate.fit_name_messages("Allen", ["Alan", "Danny"], ["x"])
+    assert shown == ["Alan", "Danny"] and not cut
+
+
+def test_a_memory_md_too_long_for_one_request_is_noted_not_asked(v):
+    memory_tools.configure(1500)
+    path = v / memory_tools.MEMORY_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entries = [f"Entry {i} is a hand-written note that is rather long: " + "words " * 30
+               + "(2026-12-01)" for i in range(40)]
+    path.write_text(memory_tools.render(entries))
+    model = FakeModel()
+    state = {}
+    res = consolidate.run(make_ctx(v, model, state))
+    assert res.status == night.OK
+    assert not [m for m in model.sent if "Alfie's notes:" in m[-1]["content"]]
+    assert "MEMORY.md not asked about" in res.summary
+    assert "memory_hash" not in state         # asked once it is shorter

@@ -18,7 +18,10 @@ that changes facts. Per entity:
 2. The rest are grouped so likely repeats share a request (shared content
    words), at most ``MAX_FACTS`` facts and ``MAX_PROMPT_CHARS`` a request. A
    fact that shares no content word with any other fact of its entity is not
-   sent: it cannot be restated or superseded by anything on file.
+   sent: it cannot be restated or superseded by anything on file. Nor is a
+   fact too long to fit a request with the prompt: alone it would be a
+   request over the night's ceiling (``night.MAX_PROMPT_CHARS``), refused
+   every night; the summary counts it.
 3. The model names the facts it would not keep, one short line each
    (``F3 restated F7``); Python checks every line and decides. The model's
    answer is evidence, never a verdict: of a pair the model calls restated
@@ -33,7 +36,8 @@ than ``claims.AUTO_MAX_EXTRA`` its survivor lacks (``claims.unattended_why``).
 ``superseded`` always goes to a person.
 
 The model is Qwen on the robot, one request at a time and shared with live
-conversation, so a request stays under about 1,500 prompt tokens and its
+conversation, so a request stays under about 1,500 prompt tokens (the name
+and MEMORY.md questions too: what does not fit is cut, or not asked) and its
 answer is plain lines a regular expression checks (a 16-fact summary prompt
 asking for JSON needed salvage code). Lines that do not parse are counted and
 ignored.
@@ -57,8 +61,8 @@ import re
 from collections import Counter
 from datetime import datetime, timezone
 
-from alfie_agent import claims, entities, night
-from alfie_agent.night_jobs import apply, proposals
+from alfie_agent import claims, entities, night, night_store
+from alfie_agent.night_jobs import proposals
 from alfie_agent.tools import facts, memory_tools
 
 # The model's answer when every fact stays.
@@ -137,9 +141,10 @@ MEMORY_PROMPT = (
 
 VERDICTS = ("restated", "superseded", "not_durable")
 # Each request's prompt (system + user text) in characters, at 4 per token:
-# 1,400 tokens, leaving room for the chat template under ~1,500 (the server
-# reads a prompt to its end whoever is waiting).
-MAX_PROMPT_CHARS = 5600
+# 1,400 tokens, below the night's ceiling with room for the chat template (the
+# server reads a prompt to its end whoever is waiting). 5,600: the packing the
+# real-model runs of 2026-12-17 were measured with.
+MAX_PROMPT_CHARS = night.MAX_PROMPT_CHARS - 400
 MAX_FACTS = 30
 # 30 lines of "F12 restated F17" are ~210 tokens.
 _MAX_REPLY_TOKENS = 320
@@ -250,6 +255,7 @@ class _Entity:
         self.by_key = {f.key: f for f in self.facts}
         self.retired = set()        # keys proposed for retirement so far
         self.unsent = 0
+        self.too_long = 0           # facts left out: too long for one request
 
     # -- the plan --------------------------------------------------------------
 
@@ -294,6 +300,12 @@ class _Entity:
 
         partnered = [f for f in pool if any(score(f, g) for g in pool if g is not f)]
         self.unsent = n - len(partnered)
+        # A fact whose line alone overfills a request is never sent: it would
+        # be a request over the ceiling, refused every night.
+        room = self._room()
+        fits = [f for f in partnered if self._line_chars(f) <= room]
+        self.too_long = len(partnered) - len(fits)
+        partnered = fits
 
         def new(f):
             return since is None or (f.arrived is not None and f.arrived > since)
@@ -588,7 +600,8 @@ def parse_reply(raw):
 
 def _stats(n):
     return {"requests": 0, "facts": n, "sent": 0, "unsent": 0, "same_claim": 0,
-            "unparsed_lines": 0, "refused": [], "max_prompt_chars": 0, "units_left": 0}
+            "unparsed_lines": 0, "refused": [], "max_prompt_chars": 0, "units_left": 0,
+            "too_long": 0}
 
 
 def judge_entity(entity, facts_rows, ask, *, max_requests=None, since=None):
@@ -601,12 +614,14 @@ def judge_entity(entity, facts_rows, ask, *, max_requests=None, since=None):
     with no partner, never sent), ``same_claim`` (items the model-less pass
     made), ``unparsed_lines``, ``refused`` (why each answer line was not
     used), ``max_prompt_chars``, ``units_left`` (requests not sent because
-    of ``max_requests``).
+    of ``max_requests``), ``too_long`` (facts too long for one request, not
+    sent).
     """
     ent = _Entity(entity, facts_rows)
     stats = _stats(len(ent.facts))
     units = ent.units(since)
     stats["unsent"] = ent.unsent
+    stats["too_long"] = ent.too_long
     items = []
     for i, unit in enumerate(units):
         if unit.send and max_requests is not None and stats["requests"] >= max_requests:
@@ -652,6 +667,26 @@ def name_messages(name, known, filed):
                else "Nothing is filed under it.")
             + "\n\nWhat is the heard name?")
     return [{"role": "system", "content": NAME_PROMPT}, {"role": "user", "content": user}]
+
+
+def fit_name_messages(name, known, filed):
+    """``(messages, known, cut)``: the name question within
+    ``MAX_PROMPT_CHARS``, dropping what was filed under the name and then the
+    last known names until it fits (``cut``: whether anything was dropped);
+    ``(None, known, True)`` when even the bare question does not fit."""
+    known, filed = list(known), list(filed)
+    cut = False
+    while True:
+        messages = name_messages(name, known, filed)
+        if night.prompt_chars(messages) <= MAX_PROMPT_CHARS:
+            return messages, known, cut
+        cut = True
+        if filed:
+            filed.pop()
+        elif len(known) > 1:
+            known.pop()
+        else:
+            return None, known, cut
 
 
 # --- MEMORY.md -------------------------------------------------------------------
@@ -734,7 +769,9 @@ def _undone_since(ctx, since):
     a restored fact keeps its old created_at, so it would never count as new."""
     after = _when(since) if since else None
     out = set()
-    for row in apply.read_journal(ctx.state_dir):
+    # apply's journal; a line that does not parse is skipped, as apply does.
+    journal, _ = night_store.read_jsonl(ctx.state_dir / night_store.APPLIED_FILE)
+    for row in journal:
         if row.get("op") != "undo" or not row.get("entity"):
             continue
         t = _when(row.get("t"))
@@ -777,7 +814,10 @@ class _Pass:
                  "proposed": 0, "refused": 0, "unparsed": 0, "same_claim": 0}
             state["pass"] = p
         self.p = p
-        self.budget = int(ctx.config.get("night_max_requests", 20))
+        # Every night_* key is in the runner's config; a Ctx built by hand
+        # (tests) gets the parameter's own default.
+        self.budget = int(ctx.config.get("night_max_requests",
+                                         night_store.NIGHT_PARAMS["night_max_requests"]))
         self.wrote = False
         self.notes = []
 
@@ -824,6 +864,9 @@ def _do_facts(ctx, run, held):
             progress[entity].extend(unit.keys())
         p["refused"] += len(stats["refused"])
         p["unparsed"] += stats["unparsed_lines"]
+        if ent.too_long:
+            p["too_long"] = p.get("too_long", 0) + ent.too_long
+            ctx.log(f"{entity}: {ent.too_long} fact(s) too long for one request left out")
         if stats["refused"]:
             ctx.log(f"{entity}: refused {len(stats['refused'])} answer lines: "
                     + "; ".join(stats["refused"][:10]))
@@ -863,9 +906,17 @@ def _do_names(ctx, run, held):
         active = facts.rows(name, include_retired=False)
         filed = [memory_tools.clean_entry(r.get("fact"))[:_NAME_FACT_CHARS]
                  for r in active[:_NAME_FACTS]]
-        raw = ctx.ask(name_messages(name, others, filed), max_tokens=_NAME_REPLY_TOKENS)
+        messages, shown, cut = fit_name_messages(name, others, filed)
+        if messages is None:
+            asked[name] = "too long to ask"
+            run.notes.append(f"a candidate name too long to ask about ({len(name)} chars)")
+            continue
+        if cut:
+            run.notes.append(f"the question about a candidate name was cut to fit "
+                             f"({len(others) - len(shown)} known names left out)")
+        raw = ctx.ask(messages, max_tokens=_NAME_REPLY_TOKENS)
         p["requests"] += 1                  # once answered, as in _do_facts
-        verdict, what = parse_name_reply(raw, others, name)
+        verdict, what = parse_name_reply(raw, shown, name)
         if verdict == "bad":
             # Asked again on a later pass; a name that gets no usable answer
             # twice is given up, so it cannot take a request every night.
@@ -905,9 +956,18 @@ def _do_memory(ctx, run, held):
     if ctx.state.get("memory_hash") == digest:
         p["memory_done"] = True
         return True
+    messages = memory_messages(entries)
+    size = night.prompt_chars(messages)
+    if size > MAX_PROMPT_CHARS:
+        # A hand-edited MEMORY.md past its cap: one request cannot hold it.
+        # Not asked, and asked again once it is shorter.
+        run.notes.append(f"MEMORY.md not asked about: {size} characters do not fit one request")
+        ctx.log(f"WARNING consolidate: MEMORY.md too long for one request ({size} chars)")
+        p["memory_done"] = True
+        return True
     if not run.room():
         return False
-    raw = ctx.ask(memory_messages(entries), max_tokens=_MEMORY_REPLY_TOKENS)
+    raw = ctx.ask(messages, max_tokens=_MEMORY_REPLY_TOKENS)
     p["requests"] += 1                      # once answered, as in _do_facts
     items, unparsed, refused = parse_memory_reply(raw, entries)
     p["unparsed"] += unparsed
@@ -956,13 +1016,19 @@ def run(ctx):
     summary = (f"{p['requests']} requests, proposed {p['proposed']} "
                f"({p['same_claim']} without the model), refused {p['refused']} answer lines, "
                f"{p['unparsed']} unparsed")
+    if p.get("too_long"):
+        summary += f"; {_plural(p['too_long'], 'fact')} too long for one request left out"
     if not finished:
         summary += f"; budget spent, {_plural(left, 'entity')} and the rest wait"
     if run_.notes:
         summary += "; " + "; ".join(run_.notes)
+    # Ran: ok, with or without a file. The report counts the whole pass
+    # (``p`` lives in ``ctx.state`` across a pause), so a resumed run that
+    # adds nothing still reports what was proposed before the pause; only a
+    # file this run wrote is an output (the runner refuses an older one).
     path = proposals.directory(ctx.state_dir) / f"{ctx.night}.json"
-    if run_.wrote:
-        return night.Result(status=night.OK, summary=summary, outputs=[str(path)],
-                            report=f"proposed {_plural(p['proposed'], 'memory change')}",
-                            partial=not finished)
-    return night.Result(status=night.SKIPPED, summary=summary, partial=not finished)
+    return night.Result(status=night.OK, summary=summary,
+                        outputs=[str(path)] if run_.wrote else [],
+                        report=(f"proposed {_plural(p['proposed'], 'memory change')}"
+                                if p["proposed"] else ""),
+                        partial=not finished)

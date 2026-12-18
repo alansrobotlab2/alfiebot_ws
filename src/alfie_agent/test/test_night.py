@@ -776,8 +776,8 @@ def test_a_job_turned_off_is_said_every_pass(tmp_path):
 # -- failures in a row -------------------------------------------------------------
 
 def test_failures_count_only_in_a_row(tmp_path):
-    """Three failures weeks apart, with clean skipped runs between them (apply
-    in plan mode, consolidate with nothing to propose), do not turn a job off."""
+    """Three failures weeks apart, with skipped runs between them (apply with
+    no snapshot yet, say), do not turn a job off: only a failure counts."""
     clock = Clock(2026, 12, 18, 2, 0)
     seq = ["fail", "skip", "skip", "fail", "skip", "skip", "skip", "fail"]
 
@@ -833,3 +833,66 @@ def test_a_second_pass_keeps_the_first_pass_reports(tmp_path):
     r.run_pass()
     assert r.overnight_line() == ""
     assert json.loads((tmp_path / "night" / "overnight.json").read_text())["line"] == ""
+
+
+# -- the request ceiling -----------------------------------------------------------------
+
+def test_ctx_ask_refuses_a_request_over_the_ceiling_before_sending(tmp_path):
+    sent = []
+
+    def ask(messages, max_tokens=512):
+        sent.append(messages)
+        return "fine"
+    ctx = night.Ctx(vault=tmp_path, state_dir=tmp_path, night="2026-12-18", ask=ask)
+    room = night.MAX_PROMPT_CHARS - len("x")
+    assert ctx.ask([{"role": "system", "content": "x"},
+                    {"role": "user", "content": "y" * room}]) == "fine"
+    with pytest.raises(ValueError, match=f"{night.MAX_PROMPT_CHARS + 1} characters"):
+        ctx.ask([{"role": "system", "content": "xx"}, {"role": "user", "content": "y" * room}])
+    assert len(sent) == 1
+
+
+def test_a_job_sending_too_much_fails_and_nothing_is_sent(tmp_path):
+    sent = []
+
+    def ask(messages, max_tokens=512):
+        sent.append(messages)
+        return "fine"
+
+    def greedy(ctx):
+        ctx.ask([{"role": "user", "content": "z" * (night.MAX_PROMPT_CHARS + 1)}])
+        return Result()
+    r = make(tmp_path, [Job("greedy", greedy, needs_llm=True)], ask=ask)
+    [row] = r.run_pass()
+    assert row["status"] == "failed" and "not sent" in row["error"] and sent == []
+
+
+# -- turning a job back on (memory_review enable) -----------------------------------
+
+def test_an_enable_request_turns_the_job_back_on_at_the_next_pass(tmp_path):
+    from alfie_agent import night_store
+    (tmp_path / "night").mkdir()
+    (tmp_path / "night" / "state.json").write_text(json.dumps(
+        {"pass": {}, "jobs": {"digest": {"failures": 3, "disabled": True}}}))
+    calls = []
+    r = make(tmp_path, [job("a", calls), job("digest", calls)])
+    assert r.status()["disabled"] == ["digest"]
+    night_store.request_enable(tmp_path / "night", "digest")
+    got = r.run_pass(force=True)
+    assert [x["job"] for x in got] == ["a", "digest"] and calls == ["a", "digest"]
+    entry = state(tmp_path)["jobs"]["digest"]
+    assert entry["failures"] == 0 and entry["disabled"] is False
+    assert not (tmp_path / "night" / "enable-digest").exists()
+    assert any("digest turned back on" in m and "3 failure" in m for m in r.logs)
+    assert r.overnight_line() == ""
+
+
+def test_an_enable_request_for_an_unknown_job_is_ignored(tmp_path):
+    from alfie_agent import night_store
+    calls = []
+    r = make(tmp_path, [job("a", calls)])
+    night_store.request_enable(tmp_path / "night", "nonesuch")
+    r.run_pass(force=True)
+    assert "nonesuch" not in state(tmp_path)["jobs"]
+    assert not (tmp_path / "night" / "enable-nonesuch").exists()
+    assert any("'nonesuch', which is not a night job here" in m for m in r.logs)

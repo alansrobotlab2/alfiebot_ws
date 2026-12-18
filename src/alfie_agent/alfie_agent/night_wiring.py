@@ -23,22 +23,10 @@ from pathlib import Path
 
 from alfie_agent import night
 from alfie_agent.llm_client import BACKGROUND
-
 # The night_* parameters, with their defaults: agent_node declares each one
-# and the jobs get all of them in ``Ctx.config``.
-NIGHT_PARAMS = {
-    "night_enabled": True,
-    "night_state_dir": "~/.alfie_agent/night",
-    "night_window_start_hour": 1,
-    "night_window_end_hour": 5,
-    "night_idle_s": 1200.0,
-    "night_catchup_idle_s": 1800.0,
-    "night_resume_idle_s": 300.0,
-    "night_consolidate_mode": "plan",
-    "night_max_requests": 20,
-    "night_snapshots_keep": 14,
-    "night_runs_keep_days": 90,
-}
+# and the jobs get all of them in ``Ctx.config``. They live in night_store,
+# where a job that is also built by hand (tests) reads its fallback.
+from alfie_agent.night_store import NIGHT_PARAMS  # noqa: F401 - agent_node reads it here
 
 # What keeps a pass from starting or going on, in the order it is reported:
 # (snapshot key, the value that means busy, the reason, whether it is also

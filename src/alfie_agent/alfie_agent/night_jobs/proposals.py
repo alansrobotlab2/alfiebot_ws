@@ -13,10 +13,11 @@ proposed and approved.
 """
 import fcntl
 import json
-import os
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+
+from alfie_agent import night_store
 
 STATUSES = ("pending", "approved", "rejected", "applied", "refused",
             "undo_requested", "undone")
@@ -28,7 +29,7 @@ class Corrupt(Exception):
 
 
 def directory(state_dir):
-    return Path(state_dir) / "proposals"
+    return Path(state_dir) / night_store.PROPOSALS_DIR
 
 
 def _path(state_dir, name):
@@ -39,7 +40,7 @@ def _path(state_dir, name):
 def _locked(state_dir):
     d = directory(state_dir)
     d.mkdir(parents=True, exist_ok=True)
-    with open(d / ".lock", "w") as fh:
+    with open(d / night_store.PROPOSALS_LOCK, "w") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         try:
             yield
@@ -60,13 +61,7 @@ def _read(path):
 
 
 def _write(path, doc):
-    tmp = path.with_name(f".{path.name}.tmp")
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(doc, fh, indent=1, ensure_ascii=False)
-        fh.write("\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    night_store.write_atomic(path, json.dumps(doc, indent=1, ensure_ascii=False) + "\n")
 
 
 def _now():

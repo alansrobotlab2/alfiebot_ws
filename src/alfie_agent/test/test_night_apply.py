@@ -152,12 +152,26 @@ def test_approved_items_are_not_capped(v):
     assert len(proposals.all_items(v / "state", status="applied")) == 8
 
 
-def test_nothing_to_do_is_skipped(v):
+def test_plan_mode_with_nothing_approved_reports_what_waits(v):
+    """It ran to its end and touched no file: ok, no outputs, and the count of
+    what waits goes to the overnight line every day until it is reviewed."""
     put("Danny", "preference", DINO)
     propose(v, expire())
     res = apply.run(ctx(v))
-    assert res.status == night.SKIPPED and not journal(v)
+    assert res.status == night.OK and res.outputs == [] and not journal(v)
+    assert res.report == "1 item waits for review"
     assert "1 item waits for review" in res.summary
+
+
+def test_the_waiting_count_reaches_the_overnight_line(v):
+    put("Danny", "preference", DINO)
+    propose(v, expire(), expire("pref-002", DINO[1][1], "not_durable", None, None))
+    ctx(v)              # the snapshot
+    r = night.Runner(v / "state", [night.Job("apply", apply.run)], vault=v,
+                     clock=lambda: NOW, config={"night_consolidate_mode": "plan"})
+    [row] = r.run_pass(force=True)
+    assert row["status"] == night.OK and row["outputs"] == []
+    assert r.overnight_line(NOW) == "2 items wait for review"
 
 
 # --- staleness: every doubt refuses ------------------------------------------------------

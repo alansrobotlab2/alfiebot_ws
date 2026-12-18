@@ -50,18 +50,15 @@ item back to ``applied`` with a note, so ``memory_review undo`` can ask again.
 The tools' vault (``vault.root()``) must be ``ctx.vault``, the tree
 housekeeping snapshotted; otherwise nothing is applied.
 """
-import json
-import os
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-from alfie_agent import claims, entities, night
+from alfie_agent import claims, entities, night, night_store
 from alfie_agent.night_jobs import proposals
 from alfie_agent.tools import facts, memory_tools, vault
 
-APPLIED_FILE = "applied.jsonl"
-SNAPSHOTS = "snapshots"
+APPLIED_FILE = night_store.APPLIED_FILE
 CAP_PER_ENTITY = 5
 CAP_PER_DAY = 25
 # Reasons an armed pass may apply without a person.
@@ -84,34 +81,14 @@ def journal_path(state_dir):
 def read_journal(state_dir):
     """The journal's rows in order. A line that does not parse is skipped:
     an undo that needs it then finds nothing and is refused."""
-    path = journal_path(state_dir)
-    if not path.exists():
-        return []
-    out = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(row, dict):
-            out.append(row)
-    return out
+    rows, _ = night_store.read_jsonl(journal_path(state_dir))
+    return rows
 
 
 def _append_journal(state_dir, row):
-    """One row, on disk before the step it records is taken."""
-    path = journal_path(state_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lead = ""
-    if path.exists() and path.stat().st_size:
-        with open(path, "rb") as fh:
-            fh.seek(-1, os.SEEK_END)
-            if fh.read(1) != b"\n":
-                lead = "\n"          # a torn last line must not swallow this one
-    with open(path, "a", encoding="utf-8") as fh:
-        fh.write(lead + json.dumps(row, ensure_ascii=False) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
+    """One row, on disk before the step it records is taken (appended and
+    fsynced; a torn last line cannot swallow it)."""
+    night_store.append_jsonl(journal_path(state_dir), row)
 
 
 def _live_rows(journal, item_id):
@@ -211,20 +188,6 @@ def unattended_ok(item):
 
 def _stamp_reason(item):
     return f"{item.get('reason')} ({item.get('id')})"
-
-
-def snapshot_for(state_dir, night_):
-    """This night's snapshot folder holding fact files (``<night>`` or a later
-    ``<night>.<HHMM>``), or None."""
-    root = Path(state_dir) / SNAPSHOTS
-    if not root.is_dir():
-        return None
-    for d in sorted(root.iterdir(), reverse=True):
-        if not d.is_dir() or not (d.name == night_ or d.name.startswith(night_ + ".")):
-            continue
-        if any((d / "facts").rglob("*.md")):
-            return d
-    return None
 
 
 # --- expire ----------------------------------------------------------------------
@@ -745,14 +708,19 @@ def _other_vault(ctx):
 
 def run(ctx):
     """Carry out the proposals that may run (``night.Result``)."""
-    armed = str(ctx.config.get("night_consolidate_mode", "plan")).strip().lower() == "armed"
+    # The runner's config carries every night_* key; a Ctx built by hand
+    # (tests) may not, and then gets the parameter's own default.
+    mode = ctx.config.get("night_consolidate_mode",
+                          night_store.NIGHT_PARAMS["night_consolidate_mode"])
+    armed = str(mode).strip().lower() == "armed"
     sd = ctx.state_dir
     wrong = _other_vault(ctx)
     if wrong:
         ctx.log(f"WARNING {wrong}")
         return night.Result(status=night.FAILED, summary=wrong)
-    if snapshot_for(sd, ctx.night) is None:
-        msg = (f"no snapshot of the memory for {ctx.night} in {Path(sd) / SNAPSHOTS}; "
+    if night_store.night_snapshot(sd, ctx.night) is None:
+        msg = (f"no snapshot of the memory for {ctx.night} in "
+               f"{Path(sd) / night_store.SNAPSHOTS_DIR}; "
                "nothing applied, every item left as it was")
         ctx.log(f"WARNING {msg}")
         return night.Result(status=night.SKIPPED, summary=msg)
@@ -824,10 +792,11 @@ def run(ctx):
         summary += "; plan mode, automatic items not applied"
     if run_.notes:
         summary += "; " + "; ".join(run_.notes)
+    # Ran to its end: ok, whether or not it touched a file. In plan mode it
+    # usually touches none, and "N items wait for review" must still reach
+    # the overnight line (the runner keeps the report of an ok run only).
     outputs = [str(proposals.directory(sd) / f"{n}.json") for n in sorted(run_.files)]
     if run_.wrote_journal:
         outputs.append(str(journal_path(sd)))
-    if not run_.files:
-        return night.Result(status=night.SKIPPED, summary=summary)
     return night.Result(status=night.OK, summary=summary, outputs=outputs, report=report,
                         partial=bool(capped))

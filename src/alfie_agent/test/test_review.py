@@ -440,7 +440,7 @@ def test_status_of_the_last_pass(world, capsys):
     assert "housekeeping  ok" in out and "snapshot 2026-12-18" in out
     assert "digest        failed" in out and "boom" in out
     assert "old night" not in out
-    assert "Disabled: consolidate" in out
+    assert "Disabled: consolidate" in out and "memory_review enable <job>" in out
     assert "digest: 1 failure in a row" in out
     assert "retired 2 facts" in out and "1 line did not parse" in out
     assert "Proposals: pending 2" in out
@@ -476,6 +476,7 @@ def test_vault_is_byte_for_byte_unchanged_after_every_command(world, capsys):
     run("undo", "2026-12-18-001")
     run("undo", "--file", _today(), "--yes")
     run("status")
+    run("enable", "consolidate")
     assert _snapshot(world["vault"]) == before
     assert not (world["vault"] / "memory" / "audit").exists()
 
@@ -520,3 +521,78 @@ def test_show_says_when_apply_cannot_tell_the_file(world, capsys):
     assert "cannot be read as the apply job reads it: preference facts are in " \
            "Danny-prefs.md, not Danny-preference.md" in out
     assert "Gone stale" in out
+
+
+def test_show_gives_the_apply_jobs_own_reason(world, capsys):
+    """A check of its own said "Still as proposed." for an item apply refuses:
+    superseded by a fact that is not newer."""
+    rows = [{"kind": "expire", "auto": False, "entity": "Danny", "category": "preference",
+             "fact_id": "pref-001", "fact": "Danny likes dinosaurs.", "reason": "superseded",
+             "by": "preference/pref-002", "by_fact": "Danny likes trains."}]
+    proposals.append(world["state"], "2026-12-18", rows)
+    assert world["run"]("show", "001") == 0
+    out = capsys.readouterr().out
+    assert "active, text unchanged" in out
+    assert "Gone stale: the apply job would refuse it now: preference/pref-002 is not newer" in out
+    assert "Still as proposed." not in out
+
+
+def test_show_says_a_partly_stale_move_still_applies(world, capsys):
+    world["run"]("migrate", "--user-to", "Alan")
+    capsys.readouterr()
+    item = next(i for i in _items(world["state"]) if i.get("src") == "User")
+    _write(world["vault"], "User", "general", [
+        _fact("fact-001", "The user built Alfie."),
+        _fact("fact-002", "The user has a sister.", expired_at=NOW, expired_reason="x"),
+        _fact("fact-003", "The user drinks tea.")])
+    assert world["run"]("show", item["id"]) == 0
+    out = capsys.readouterr().out
+    assert "Changed since, but the apply job would still carry it out" in out
+
+
+def test_without_vault_review_uses_the_one_the_agent_records(world, capsys):
+    state = world["state"]
+    (state / "state.json").write_text(json.dumps(
+        {"pass": {}, "jobs": {}, "vault": str(world["vault"])}))
+    _night_file(state, 1)
+    assert review.main(["--state-dir", str(state), "show", "001"]) == 0
+    out = capsys.readouterr().out
+    assert "pref-001: active, text unchanged" in out
+    assert "not in the vault any more" not in out
+    assert review._recorded_vault(state / "nowhere") == review.DEFAULT_VAULT
+
+
+# --- enable --------------------------------------------------------------------
+
+def test_enable_leaves_a_request_the_runner_carries_out(world, capsys):
+    from alfie_agent import night
+    state = world["state"]
+    (state / "state.json").write_text(json.dumps(
+        {"pass": {}, "jobs": {"consolidate": {"failures": 3, "disabled": True}}}))
+    before = (state / "state.json").read_text()
+    assert world["run"]("enable", "consolidate") == 0
+    assert "turned back on at the start of the next night pass" in capsys.readouterr().out
+    assert (state / "state.json").read_text() == before        # the agent's file
+    assert (state / "enable-consolidate").exists()
+    assert world["run"]("status") == 0
+    out = capsys.readouterr().out
+    assert "Turned back on at the next pass (memory_review enable): consolidate." in out
+    assert "Disabled:" not in out
+    ran = []
+    runner = night.Runner(state, [night.Job("consolidate", lambda ctx: ran.append(1)
+                                            or night.Result())], vault=world["vault"])
+    runner.run_pass(force=True)
+    assert ran == [1] and not (state / "enable-consolidate").exists()
+    assert runner.status()["jobs"]["consolidate"]["failures"] == 0
+
+
+def test_enable_refuses_an_unknown_job_and_a_job_that_is_on(world, capsys):
+    state = world["state"]
+    assert world["run"]("enable", "nonesuch") == 2
+    assert "one of: housekeeping, measure, consolidate, apply, digest" in \
+        capsys.readouterr().err
+    (state / "state.json").write_text(json.dumps(
+        {"pass": {}, "jobs": {"digest": {"failures": 0, "disabled": False}}}))
+    assert world["run"]("enable", "digest") == 1
+    assert "not turned off" in capsys.readouterr().out
+    assert [p.name for p in state.iterdir()] == ["state.json"]
