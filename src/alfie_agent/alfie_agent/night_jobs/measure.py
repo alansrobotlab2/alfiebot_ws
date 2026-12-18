@@ -88,6 +88,16 @@ def is_retired(fact):
     return bool(fact.get("expired_at") or fact.get("invalid_at"))
 
 
+def _moved_out(folder):
+    """The folder's facts were moved elsewhere: a ``.moved`` marker that names
+    where (as ``facts.entities`` reads it). An emptied marker is what a restore
+    or a move back in leaves, and the folder counts again."""
+    try:
+        return (folder / MOVED_MARK).stat().st_size > 0
+    except OSError:
+        return False
+
+
 def read_fact_tree(facts_root):
     """Every fact folder: ``{name: {"facts": [...], "moved": bool}}`` plus the
     list of files that could not be parsed.
@@ -101,7 +111,7 @@ def read_fact_tree(facts_root):
     try:
         dirs = sorted(p for p in facts_root.iterdir() if p.is_dir())
         for d in dirs:
-            entry = {"facts": [], "moved": (d / MOVED_MARK).exists()}
+            entry = {"facts": [], "moved": _moved_out(d)}
             for path in sorted(d.glob("*.md")):
                 files += 1
                 facts = read_fact_file(path)

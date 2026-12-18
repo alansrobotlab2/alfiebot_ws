@@ -258,3 +258,21 @@ def test_write_rows_keeps_the_old_file_until_the_rename(tmp_path, monkeypatch):
     except OSError:
         pass
     assert path.read_text() == '{"night": "a"}\n{"night": "b"}\n'
+
+
+def test_an_emptied_moved_marker_counts_the_folder_again(tmp_path):
+    # facts.entities() hides a folder only while .moved names where its facts
+    # went; a restore empties the marker and the folder is listed again.
+    root = tmp_path / "memory" / "facts"
+    for name in ("Alan", "Bob"):
+        d = root / name
+        d.mkdir(parents=True)
+        (d / f"{name}-general.md").write_text(
+            "---\nentity: " + name + "\ncategory: general\nfacts:\n"
+            "- id: fact-001\n  fact: " + name + " likes tea.\n  expired_at: null\n---\n")
+    (root / "Bob" / ".moved").write_text("Alan\n")
+    folders, _ = measure.read_fact_tree(root)
+    assert folders["Bob"]["moved"] is True
+    (root / "Bob" / ".moved").write_text("")
+    folders, _ = measure.read_fact_tree(root)
+    assert folders["Bob"]["moved"] is False
