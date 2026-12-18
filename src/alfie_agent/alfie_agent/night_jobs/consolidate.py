@@ -13,7 +13,7 @@ This job only proposes (``night_jobs/proposals.py``); ``apply.py`` is the one
 that changes facts. Per entity:
 
 1. A model-less first pass: an older fact whose content words are all in a
-   newer one that makes the same claim (``facts.same_claim``) is proposed as
+   newer one that makes the same claim (``claims.subsumed``) is proposed as
    restated in favour of it, without asking.
 2. The rest are grouped so likely repeats share a request (shared content
    words), at most ``MAX_FACTS`` facts and ``MAX_PROMPT_CHARS`` a request. A
@@ -22,16 +22,15 @@ that changes facts. Per entity:
 3. The model names the facts it would not keep, one short line each
    (``F3 restated F7``); Python checks every line and decides. The model's
    answer is evidence, never a verdict: of a pair the model calls restated
-   the one that says more stays (``stands_for``), ``superseded`` needs a
-   newer fact, chains
-   resolve to one survivor, and ``not_durable`` is always for a person to
-   approve.
+   the one that says more stays (``claims.stands_for``), ``superseded``
+   needs a newer fact, chains resolve to one survivor, and ``not_durable`` is
+   always for a person to approve.
 
 Only ``restated`` items may be marked ``auto`` (applied with nobody involved
 when armed): from the first pass, or from the model when the two facts share
-``AUTO_MIN_SHARED`` content words and the retired one holds no more than
-``AUTO_MAX_EXTRA`` its survivor lacks (``unattended_why``). ``superseded``
-always goes to a person.
+``claims.AUTO_MIN_SHARED`` content words and the retired one holds no more
+than ``claims.AUTO_MAX_EXTRA`` its survivor lacks (``claims.unattended_why``).
+``superseded`` always goes to a person.
 
 The model is Qwen on the robot, one request at a time and shared with live
 conversation, so a request stays under about 1,500 prompt tokens and its
@@ -58,8 +57,8 @@ import re
 from collections import Counter
 from datetime import datetime, timezone
 
-from alfie_agent import entities, night
-from alfie_agent.night_jobs import proposals
+from alfie_agent import claims, entities, night
+from alfie_agent.night_jobs import apply, proposals
 from alfie_agent.tools import facts, memory_tools
 
 # The model's answer when every fact stays.
@@ -170,13 +169,6 @@ _MEMORY_RE = re.compile(
     r"(remove|replace)\b\s*[:\-\u2013\u2014]?\s*(.*)$", re.I)
 _QUOTES = "\"'`\u201c\u201d\u2018\u2019 "
 
-# Words that link nothing when two facts share them: pronouns and glue the
-# same-claim rule keeps, and the possessive "s" its tokenizer splits off.
-_GLUE = frozenset(
-    "s i me my he him his she her hers they them their theirs we our you your "
-    "who what which there here also very about just currently now not no "
-    "user users someone".split())
-
 
 def _iso(t):
     return t.isoformat(timespec="seconds")
@@ -219,148 +211,17 @@ class _Fact:
         # by time, ties in file order.
         self.age = (self.when is not None,
                     self.when or datetime.min.replace(tzinfo=timezone.utc), index)
-        self.claim = claim_words(self.text)
-        self.words = frozenset(_stem(w) for w in self.claim
-                               if w not in _GLUE and w not in drop and not w.isdigit())
+        self.claim = claims.claim_words(self.text)
+        self.words = frozenset(claims.stem(w) for w in self.claim
+                               if w not in claims.GLUE and w not in drop and not w.isdigit())
 
     def date(self):
         return self.when.date().isoformat() if self.when else "date unknown"
 
 
-def _stem(word):
-    """Plural to singular, crudely, so "cameras" meets "camera"."""
-    if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
-        return word[:-1]
-    return word
-
-
-def claim_words(text):
-    """A fact's content words, normalised as ``facts.same_claim`` compares them."""
-    return facts._words(text) - facts._RESTATE_IGNORED
-
-
-def stands_for(gone, keep):
-    """True when ``keep`` may stay in place of ``gone``, a fact the model
-    called its restatement.
-
-    The one that says more stays: when one fact's content words are a strict
-    superset of the other's it survives whatever the dates; otherwise the
-    newer one does. "Newer wins" alone lost information in the hand-labelled
-    gold set (171 real facts): a newer copy is often the thinner one (an
-    older fact has "voice and face" where the newer has only "face").
-    ``gone`` and ``keep`` are ``_Fact``s. The model-less pass does not use
-    this (``_subsumed``).
-    """
-    if gone.claim < keep.claim:
-        return True
-    return not keep.claim < gone.claim and keep.age > gone.age
-
-
-# A model's restated answer is applied unattended only when the two facts
-# share at least this many content words (``shared_words``). One wrong line
-# from the model otherwise retired "Alan is allergic to penicillin." as
-# restated by "Alan plays jazz piano." with nobody involved. Measured on the
-# gold set (2026-12-17): 42 of its 46 restated pairs share 2 or more, against
-# 14 % of the other pairs that share a request and 4 % of all other
-# same-entity pairs. Below it the item is still proposed, for a person.
-AUTO_MIN_SHARED = 2
-# ... and only when the retired fact holds at most this many content words
-# its survivor lacks (``extra_words``): "restated" by the model also covered
-# "Danny likes space, planets, and black holes." for "Danny likes space and
-# robots.", and "knows a person named Lisa and plays cards with her" for
-# "knows people named Danny and Lisa". On the first real run's saved replies
-# (2026-12-17) every such loss added 3 or more words; of the pairs adding 2
-# or fewer, 9 of 10 were right (the miss kept the other copy of one pair).
-AUTO_MAX_EXTRA = 2
-# A superseded answer never runs unattended: that something stopped being
-# true is for a person to judge, and sharing words is no evidence for it (only
-# 6 of the gold set's 67 superseded pairs share two; the first real run's one
-# wrong automatic item was "left hand is stuck in an open position" retired for
-# a list of gestures that shared two words by accident).
-
-
-def content_words(entity, text):
-    """The content words of ``text``: ``same_claim``'s words less the entity's
-    own name, pronouns and glue words, plurals folded."""
-    drop = {_stem(w) for w in facts._words(entity)}
-    return {_stem(w) for w in claim_words(text) if w not in _GLUE} - drop
-
-
-def shared_words(entity, a, b):
-    """The content words texts ``a`` and ``b`` share."""
-    return content_words(entity, a) & content_words(entity, b)
-
-
-def extra_words(entity, gone, keep):
-    """The content words of ``gone`` that ``keep`` lacks: what would be lost
-    if ``gone`` were retired for ``keep``."""
-    return content_words(entity, gone) - content_words(entity, keep)
-
-
-def claim_differs(a, b):
-    """'' unless texts ``a`` and ``b`` differ where ``facts.same_claim`` says a
-    claim changes: a number, a negation or update word, or a hedge on one side
-    only ("allergic" / "not allergic", "6 years" / "7 years", "Alan" /
-    "probably Alan"). The model calling such a pair restated is not enough to
-    retire one with nobody involved. Uses ``same_claim``'s own word lists."""
-    raw_a, raw_b = facts._words(a), facts._words(b)
-    both = raw_a ^ raw_b
-    digits = sorted(w for w in both if facts._DIGIT.match(w))
-    if digits:
-        return f"the numbers differ ({', '.join(digits)})"
-    words = sorted(both & facts._MUST_AGREE)
-    if words:
-        return f"only one says {', '.join(words)}"
-    if bool(raw_a & facts._HEDGES) != bool(raw_b & facts._HEDGES):
-        hedge = sorted((raw_a | raw_b) & facts._HEDGES)
-        return f"only one is hedged ({', '.join(hedge)})"
-    return ""
-
-
-def unattended_why(entity, reason, gone, keep):
-    """'' when the model's ``reason`` for retiring text ``gone`` for text
-    ``keep`` may run with nobody involved, else a note saying why not.
-
-    Shared by ``consolidate`` (which sets ``auto``) and ``apply`` (which
-    checks again from the item's texts, whatever its ``auto`` says)."""
-    if reason != "restated":
-        return f"{reason}: a person decides"
-    differs = claim_differs(gone, keep)
-    if differs:
-        return f"{differs}; a person decides"
-    shared = shared_words(entity, gone, keep)
-    if len(shared) < AUTO_MIN_SHARED:
-        return (f"shares {len(shared)} content word{'' if len(shared) == 1 else 's'}"
-                " with its survivor; a person decides")
-    return too_much_extra(entity, gone, keep)
-
-
-def too_much_extra(entity, gone, keep):
-    """'' when retiring text ``gone`` for text ``keep`` loses at most
-    ``AUTO_MAX_EXTRA`` content words, else a note naming them (as written)."""
-    extra = extra_words(entity, gone, keep)
-    if len(extra) <= AUTO_MAX_EXTRA:
-        return ""
-    written = {}
-    for w in sorted(claim_words(gone)):
-        written.setdefault(_stem(w), w)
-    shown = sorted(written.get(w, w) for w in extra)
-    return (f"holds {len(extra)} words its survivor lacks ({', '.join(shown)});"
-            " a person decides")
-
-
 def _subsumed(gone, keep):
-    """True when the model-less pass may retire ``gone`` for ``keep``: the
-    older goes, and only to a newer fact that holds all of its content words.
-
-    ``same_claim`` also accepts a pair where the kept fact drops one content
-    word of the other; retired unattended, that word would be gone. And one
-    extra word on an older fact ("currently", "general") is no sign that it
-    says more: retiring the newer copy for it was wrong 3 times in 10 on the
-    gold set, against 5 right of 5 for older-goes.
-    """
-    return (bool(gone.claim) and gone.claim <= keep.claim and keep.age > gone.age
-            and facts.same_claim(gone.text, keep.text))
+    """The model-less pass's rule (``claims.subsumed``) for two ``_Fact``s."""
+    return claims.subsumed(gone.text, keep.text, keep.age > gone.age)
 
 
 class _Unit:
@@ -381,7 +242,7 @@ class _Entity:
 
     def __init__(self, entity, rows):
         self.entity = entity
-        drop = {_stem(w) for w in facts._words(entity)}
+        drop = {claims.stem(w) for w in claims.words(entity)}
         every = [_Fact(row, i, drop) for i, row in enumerate(rows or [])]
         times = Counter(f.key for f in every)
         # An id given twice in one category file cannot be addressed: leave both alone.
@@ -527,7 +388,7 @@ class _Entity:
         group's survivor is the fullest fact (no other member's content
         words strictly contain its own), ties to the newest, and every other
         member is retired in favour of it, unless the survivor neither says
-        more nor is newer than that member (``stands_for``): then the member
+        more nor is newer than that member (``claims.stands_for``): then the member
         stays. ``superseded`` edges then chain to one survivor; a cycle is
         broken by keeping its newest fact. A fact whose survivor is itself
         proposed not durable goes the same way, for a person to decide.
@@ -563,7 +424,7 @@ class _Entity:
                 if f.key in superseded:
                     refused.append(f"{f.key}: second verdict (restated in a group)")
                     del superseded[f.key]
-                if not stands_for(f, keep):
+                if not claims.stands_for(f.claim, keep.claim, keep.age > f.age):
                     refused.append(f"{f.key}: no fuller or newer fact to stand for it")
                     continue
                 # The first pass's own pair keeps its basis (apply re-checks
@@ -620,7 +481,7 @@ class _Entity:
     def _item(self, f, reason, by, basis, note=""):
         auto = reason != "not_durable"
         if auto and (basis != "same_claim" or reason != "restated"):
-            why = unattended_why(self.entity, reason, f.text, by.text)
+            why = claims.unattended_why(self.entity, reason, f.text, by.text)
             if why:
                 auto = False
                 note = note or why.replace("its survivor", by.key)
@@ -819,7 +680,7 @@ def parse_memory_reply(raw, entries):
             continue
         new = None
         if action == "replace":
-            new = memory_tools._clean_entry(rest.strip(_QUOTES))
+            new = memory_tools.clean_entry(rest.strip(_QUOTES))
             if not new:
                 refused.append(f"{h}: replace without text")
                 continue
@@ -829,7 +690,7 @@ def parse_memory_reply(raw, entries):
             if memory_tools.check_injection(new):
                 refused.append(f"{h}: replacement reads like an instruction")
                 continue
-            if new == memory_tools._DATED_RE.sub("", entries[i]):
+            if new == memory_tools.strip_date(entries[i]):
                 continue
         done.add(i)
         items.append({"kind": "memory_md", "auto": False, "action": action,
@@ -871,7 +732,6 @@ def _open_items(ctx):
 def _undone_since(ctx, since):
     """Entities that had a change undone after ``since`` (all when falsy):
     a restored fact keeps its old created_at, so it would never count as new."""
-    from alfie_agent.night_jobs import apply      # apply imports this module
     after = _when(since) if since else None
     out = set()
     for row in apply.read_journal(ctx.state_dir):
@@ -1001,7 +861,7 @@ def _do_names(ctx, run, held):
         if not run.room():
             return False
         active = facts.rows(name, include_retired=False)
-        filed = [memory_tools._clean_entry(r.get("fact"))[:_NAME_FACT_CHARS]
+        filed = [memory_tools.clean_entry(r.get("fact"))[:_NAME_FACT_CHARS]
                  for r in active[:_NAME_FACTS]]
         raw = ctx.ask(name_messages(name, others, filed), max_tokens=_NAME_REPLY_TOKENS)
         p["requests"] += 1                  # once answered, as in _do_facts
@@ -1025,7 +885,7 @@ def _do_names(ctx, run, held):
                 # the alias in the file (apply runs it after), and is asked
                 # once with it: ``names_asked`` keeps both from coming back.
                 items.append({"kind": "move_facts", "auto": False,
-                              "src": facts._folder(name) or name, "dst": what,
+                              "src": facts.folder(name) or name, "dst": what,
                               "fact_ids": None, "reason": "alias"})
             run.append(items)
     p["names_done"] = True

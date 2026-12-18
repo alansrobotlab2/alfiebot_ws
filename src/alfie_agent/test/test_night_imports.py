@@ -19,6 +19,7 @@ PKG = Path(alfie_agent.__file__).resolve().parent
 ALLOWED = {
     "alfie_agent",                  # "from alfie_agent import night, entities, ..."
     "alfie_agent.night",
+    "alfie_agent.claims",           # pure: the rules about a pair of facts
     "alfie_agent.entities",
     "alfie_agent.memory",
     "alfie_agent.night_jobs",
@@ -27,7 +28,7 @@ ALLOWED = {
     "alfie_agent.tools.memory_tools",
 }
 # from alfie_agent import X / from alfie_agent.tools import X
-ALLOWED_NAMES = {"night", "entities", "memory", "night_jobs"}
+ALLOWED_NAMES = {"night", "claims", "entities", "memory", "night_jobs"}
 ALLOWED_TOOLS = {"facts", "vault", "memory_tools"}
 FORBIDDEN_ROOTS = {"rclpy", "alfie_msgs", "std_msgs", "std_srvs", "geometry_msgs",
                    "sensor_msgs"}
@@ -86,3 +87,16 @@ def test_the_check_catches_a_tool_and_a_ros_import():
     assert _problem("rclpy.node", "Node") == "a ROS import"
     assert _problem("alfie_agent.tools.facts", "rows") is None
     assert _problem("json", None) is None
+
+
+def test_claims_imports_nothing_from_the_package():
+    """claims.py is pure (text in, booleans and words out): the write gate, the
+    night jobs and the eval share it, so it may not pull in the vault."""
+    path = PKG / "claims.py"
+    got = [(line, module, name) for line, module, name in _imports(path)
+           if module.split(".")[0] == "alfie_agent"]
+    tree = ast.parse(path.read_text(), str(path))
+    relative = [n.lineno for n in ast.walk(tree)
+                if isinstance(n, ast.ImportFrom) and n.level > 0]
+    assert not got and not relative
+    assert {m for _, m, _ in _imports(path)} <= {"re"}

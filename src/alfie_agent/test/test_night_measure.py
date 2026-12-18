@@ -6,6 +6,7 @@ import yaml
 
 from alfie_agent import night
 from alfie_agent.night_jobs import measure
+from alfie_agent.tools import facts
 
 PST = timezone(timedelta(hours=-8))
 NOW = datetime(2026, 12, 18, 3, 0, tzinfo=PST)       # day measured: 2026-12-17
@@ -243,7 +244,7 @@ def test_near_duplicate_rule():
          "Lisa is likely located in or associated with the media room.",
          "Lisa plays the piano."]) == 1
     assert measure.near_duplicate_pairs(["", "the a an"]) == 0
-    assert measure.content_words("The cat is on the mat.") == {"cat", "mat"}
+    assert measure.metric_words("The cat is on the mat.") == {"cat", "mat"}
 
 
 def test_write_rows_keeps_the_old_file_until_the_rename(tmp_path, monkeypatch):
@@ -271,8 +272,8 @@ def test_an_emptied_moved_marker_counts_the_folder_again(tmp_path):
             "---\nentity: " + name + "\ncategory: general\nfacts:\n"
             "- id: fact-001\n  fact: " + name + " likes tea.\n  expired_at: null\n---\n")
     (root / "Bob" / ".moved").write_text("Alan\n")
-    folders, _ = measure.read_fact_tree(root)
+    folders, _ = facts.read_tree(root)
     assert folders["Bob"]["moved"] is True
     (root / "Bob" / ".moved").write_text("")
-    folders, _ = measure.read_fact_tree(root)
+    folders, _ = facts.read_tree(root)
     assert folders["Bob"]["moved"] is False

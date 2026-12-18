@@ -67,7 +67,8 @@ def _empty():
 
 
 def _path():
-    return vault._VAULT / ENTITIES_PATH if vault._VAULT is not None else None
+    base = vault.root()
+    return base / ENTITIES_PATH if base is not None else None
 
 
 def _aliases(raw, name):
@@ -178,11 +179,11 @@ def _roster_names():
 
 
 def _folders():
-    root = facts._facts_root()
-    if root is None or not root.is_dir():
+    base = facts.root()
+    if base is None or not base.is_dir():
         return []
     try:
-        return [p.name for p in root.iterdir() if p.is_dir()]
+        return [p.name for p in base.iterdir() if p.is_dir()]
     except OSError:
         return []
 
@@ -239,7 +240,7 @@ def resolve(name, speakers=(), table=None):
     if table is None:
         table = load()
     known = sorted({str(s).strip() for s in speakers or () if str(s).strip()})
-    if low in facts._USER:
+    if low in facts.USER_NAMES:
         return (known[0] if len(known) == 1 else "User"), "user"
     roster = _roster_names()
     if low.startswith("user") and low[4:].strip():
@@ -331,6 +332,35 @@ def remove_alias(alias, canonical):
         return True
 
 
+def restore(undo):
+    """Put the table back as it was before an alias was added (night apply's
+    undo; ``undo`` as its alias plan records it).
+
+    ``undo``: ``canonical``, ``added`` (the aliases the change added, taken
+    off again), ``declared`` (``canonical`` was declared by the change: it
+    goes once it has no alias left) and ``candidates`` (the candidate records
+    the change removed, put back unless the name is a candidate again). All
+    under the table's lock, so a candidate noted meanwhile is kept; a step
+    already undone is skipped, so a repeat does nothing. Raises ``Corrupt``,
+    ``OSError`` or ``ValueError`` when the table cannot be read or written.
+    """
+    with _LOCK:
+        for alias in undo.get("added", []):
+            remove_alias(alias, undo["canonical"])
+        table = load()
+        info = table["entities"].get(undo["canonical"])
+        changed = False
+        if undo.get("declared") and info is not None and not info["aliases"]:
+            del table["entities"][undo["canonical"]]
+            changed = True
+        for name, rec in (undo.get("candidates") or {}).items():
+            if name not in table["candidates"]:
+                table["candidates"][name] = rec
+                changed = True
+        if changed:
+            save(table)
+
+
 def note_candidate(name, now=None):
     """Remember a name that matched nothing, for the night job to ask about.
 
@@ -371,7 +401,7 @@ def names_for_prompt(limit=30):
 
     def take(name):
         key = name.casefold()
-        if (not name or key in seen or key in aliases or key in facts._USER
+        if (not name or key in seen or key in aliases or key in facts.USER_NAMES
                 or key in facts.PLACEHOLDERS):
             return
         seen.add(key)

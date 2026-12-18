@@ -33,7 +33,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from alfie_agent import night
 from alfie_agent.night_jobs import measure
-from alfie_agent.tools.facts import FACTS_DIR
+from alfie_agent.tools.facts import FACTS_DIR, TreeUnreadable, read_tree
 
 SNAPSHOTS = "snapshots"
 MANIFEST = "snapshot.json"
@@ -126,8 +126,8 @@ def snapshot(ctx):
         name = ctx.night
     dest = root / name
     try:
-        folders, bad = measure.read_fact_tree(ctx.vault / FACTS_DIR)
-    except measure.Unreadable as e:
+        folders, bad = read_tree(ctx.vault / FACTS_DIR)
+    except TreeUnreadable as e:
         raise Refused(str(e)) from e
     facts = sum(len(v["facts"]) for v in folders.values())
     if facts == 0:
@@ -163,8 +163,8 @@ def _has_facts(folder):
     except (OSError, ValueError, TypeError, AttributeError):
         pass
     try:
-        folders, _ = measure.read_fact_tree(folder / "facts")
-    except measure.Unreadable:
+        folders, _ = read_tree(folder / "facts")
+    except TreeUnreadable:
         return False
     return any(v["facts"] for v in folders.values())
 

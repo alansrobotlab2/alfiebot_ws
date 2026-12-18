@@ -15,8 +15,9 @@ it was proposed with, and in favour of a fact that is active and unchanged;
 a ``superseded`` fact only in favour of a newer one, a ``restated`` one by the
 rule that made it (``basis``): from the model-less pass only in favour of a
 newer fact holding all its words, otherwise in favour of one that says more,
-or as much and is not older. Nothing is deleted: a fact is expired
-(``facts.expire_fact``), a move copies before it retires.
+or as much and is newer (``claims``: at the same moment, later in the file).
+Nothing is deleted: a fact is expired (``facts.expire_fact``), a move copies
+before it retires.
 
 Nothing changes without this night's snapshot (``housekeeping``): the runner
 goes on past a failed housekeeping job, so the check is made here.
@@ -25,9 +26,9 @@ Unattended changes are limited: lloyd's unattended apply once merged 151
 distinct entities in one night. In ``armed`` mode only ``expire`` items for
 ``restated`` run without a person (``superseded`` says something stopped being
 true: a person judges that), only when the two facts share
-``consolidate.AUTO_MIN_SHARED`` content words (one wrong model line must not
+``claims.AUTO_MIN_SHARED`` content words (one wrong model line must not
 retire an unrelated fact) and the retired one holds at most
-``consolidate.AUTO_MAX_EXTRA`` words its survivor lacks (nothing of note is
+``claims.AUTO_MAX_EXTRA`` words its survivor lacks (nothing of note is
 lost), and at most ``CAP_PER_ENTITY`` per entity
 and ``CAP_PER_DAY`` per local date, counted from the journal so repeated hand
 runs on one day share the caps. What a person approved is not capped.
@@ -46,7 +47,7 @@ an ``undo`` row each; the undo steps tolerate a change already reversed, so
 an undo cut short is simply done again. One that stops on a refusal puts the
 item back to ``applied`` with a note, so ``memory_review undo`` can ask again.
 
-The tools' vault (``vault._VAULT``) must be ``ctx.vault``, the tree
+The tools' vault (``vault.root()``) must be ``ctx.vault``, the tree
 housekeeping snapshotted; otherwise nothing is applied.
 """
 import json
@@ -55,8 +56,8 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-from alfie_agent import entities, night
-from alfie_agent.night_jobs import consolidate, proposals
+from alfie_agent import claims, entities, night
+from alfie_agent.night_jobs import proposals
 from alfie_agent.tools import facts, memory_tools, vault
 
 APPLIED_FILE = "applied.jsonl"
@@ -135,38 +136,12 @@ def _norm(text):
 
 
 def _fact(entity, category, fact_id):
-    """The fact (retired or not) from the file ``expire_fact`` would edit, or None.
-
-    ``facts.rows`` reads every file of the folder and takes the category from
-    each file's frontmatter, while ``expire_fact`` edits
-    ``<folder>-<category>.md``; after a hand rename they differ. Refused when
-    that file is not the one holding the category, or two files hold it.
-    """
-    folder = facts._folder(entity)
-    root = facts._facts_root()
-    if folder is None or root is None:
-        return None
-    category = facts.normalize_category(category)
-    target = vault._VAULT / facts._rel(folder, category)
-    holders = []
-    for path in sorted((root / folder).glob("*.md")):
-        try:
-            data = facts.parse_fact_file(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError) as e:
-            raise Refused(f"{path.name} cannot be read: {e}") from e
-        if facts.normalize_category(data.get("category")) == category:
-            holders.append((path, data))
-    if len(holders) > 1:
-        raise Refused(f"{len(holders)} files in {folder} hold {category} facts")
-    if not holders:
-        return None
-    path, data = holders[0]
-    if path != target:
-        raise Refused(f"{category} facts are in {path.name}, not {target.name}")
-    for f in data.get("facts") or []:
-        if isinstance(f, dict) and str(f.get("id")) == str(fact_id):
-            return {**f, "category": category}
-    return None
+    """The fact (retired or not) from the file ``expire_fact`` would edit, or
+    None (``facts.get``); Refused when that file cannot be told for sure."""
+    try:
+        return facts.get(entity, category, fact_id)
+    except facts.Unaddressable as e:
+        raise Refused(str(e)) from e
 
 
 def _when(value):
@@ -177,23 +152,34 @@ def _when(value):
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def _claim(text):
-    """Content words as ``facts.same_claim`` compares them."""
-    return facts._words(text) - facts._RESTATE_IGNORED
+def _keep_newer(entity, gone, keep, old, new):
+    """Whether ``keep`` comes after ``gone`` in the age order consolidate
+    judged them in (``claims``): created later, or at the same moment and
+    later in file order. ``old`` and ``new`` are their ``created_at``."""
+    if new != old:
+        return new > old
+    order = [f"{f['category']}/{f.get('id')}" for f in facts.rows(entity)]
+    g = f"{gone['category']}/{gone.get('id')}"
+    k = f"{keep['category']}/{keep.get('id')}"
+    return g in order and k in order and order.index(k) > order.index(g)
 
 
-def _stands_for(gone, keep, gone_at, keep_at, basis):
-    """The restated rule of whatever made the item. ``same_claim`` (the
-    model-less pass): the older goes, to a fact holding all of its content
-    words. Anything else (the model's answer, a person's file): the fact
-    whose content words strictly contain the other's stays whatever the
-    dates, otherwise the newer (or same-time) one (consolidate.stands_for)."""
-    a, b = _claim(gone.get("fact")), _claim(keep.get("fact"))
+def _restated_ok(entity, gone, keep, old, new, basis):
+    """'' when ``keep`` may stand for ``gone`` by the rule of whatever made
+    the item, else why not. ``same_claim`` (the model-less pass): the older
+    goes, to a fact holding all of its content words (``claims.subsumed``).
+    Anything else (the model's answer, a person's file): the fact whose
+    content words strictly contain the other's stays whatever the dates,
+    otherwise the newer one (``claims.stands_for``)."""
+    a, b = gone.get("fact"), keep.get("fact")
+    newer = _keep_newer(entity, gone, keep, old, new)
     if basis == "same_claim":
-        return a <= b and keep_at >= gone_at
-    if a < b:
-        return True
-    return not b < a and keep_at >= gone_at
+        if not claims.same_claim(a, b):
+            return "no longer the same claim"
+        ok = claims.subsumed(a, b, newer)
+    else:
+        ok = claims.stands_for(claims.claim_words(a), claims.claim_words(b), newer)
+    return "" if ok else "says less, or no more and is not newer"
 
 
 def unattended_ok(item):
@@ -201,9 +187,9 @@ def unattended_ok(item):
 
     Whatever its ``auto`` says, and from the item's two texts: only expire
     items for restated, only when the two facts are plainly about the same
-    thing (the model-less pass's own rule, or ``consolidate.unattended_why``
+    thing (the model-less pass's own rule, or ``claims.unattended_why``
     for anything else) and the retired one says nothing its survivor lacks
-    beyond ``consolidate.AUTO_MAX_EXTRA`` words.
+    beyond ``claims.AUTO_MAX_EXTRA`` words.
     """
     if item.get("kind") != "expire":
         return "not a kind that runs unattended"
@@ -216,11 +202,11 @@ def unattended_ok(item):
         return "the survivor's text is not in the item"
     entity = item.get("entity") or ""
     if item.get("basis") == "same_claim":
-        if not facts.same_claim(gone, keep):
+        if not claims.same_claim(gone, keep):
             return "no longer the same claim"
         # Nothing is lost by construction; checked all the same.
-        return consolidate.too_much_extra(entity, gone, keep)
-    return consolidate.unattended_why(entity, item.get("reason"), gone, keep)
+        return claims.too_much_extra(entity, gone, keep)
+    return claims.unattended_why(entity, item.get("reason"), gone, keep)
 
 
 def _stamp_reason(item):
@@ -278,9 +264,10 @@ def _prepare_expire(item, now):
             raise Refused("a fact of the pair has no date")
         if reason == "superseded" and not new > old:
             raise Refused(f"{by} is not newer")
-        if reason == "restated" and not _stands_for(fact, other, old, new,
-                                                    item.get("basis")):
-            raise Refused(f"{by} says less, or no more and is older")
+        why = (_restated_ok(entity, fact, other, old, new, item.get("basis"))
+               if reason == "restated" else "")
+        if why:
+            raise Refused(f"{by} {why}")
         by = f"{facts.normalize_category(by_cat)}/{by_id}"
     else:
         by = None
@@ -397,10 +384,10 @@ def _probe_move(plan):
     ids = plan.get("ids")
     if ids is None:
         # Only what was on file when the move began, not facts filed since.
-        began = facts._when(plan["stamp"])
+        began = _when(plan["stamp"])
         ids = [f"{f['category']}/{f.get('id')}"
                for f in facts.rows(plan["src"], include_retired=False)
-               if (t := facts._when(f.get("created_at"))) is not None and t <= began]
+               if (t := _when(f.get("created_at"))) is not None and t <= began]
     res = facts.move_facts(plan["src"], plan["dst"], ids, now=plan["stamp"])
     originals, copies = _moved(plan)
     undo = _move_undo(plan, originals, copies)
@@ -477,29 +464,9 @@ def _probe_alias(plan):
     return None
 
 
-def _remove_alias(alias, canonical):
-    """Take ``alias`` off ``canonical`` under the entity table's lock (False,
-    harmlessly, when it is already gone)."""
-    return entities.remove_alias(alias, canonical)
-
-
 def _undo_alias(undo):
     try:
-        with entities._LOCK:
-            for alias in undo.get("added", []):
-                _remove_alias(alias, undo["canonical"])
-            table = entities.load()
-            info = table["entities"].get(undo["canonical"])
-            changed = False
-            if undo.get("declared") and info is not None and not info["aliases"]:
-                del table["entities"][undo["canonical"]]
-                changed = True
-            for name, rec in (undo.get("candidates") or {}).items():
-                if name not in table["candidates"]:
-                    table["candidates"][name] = rec
-                    changed = True
-            if changed:
-                entities.save(table)
+        entities.restore(undo)
     except (entities.Corrupt, OSError, ValueError) as e:
         raise Refused(f"the entity table could not be changed back: {e}") from e
 
@@ -511,19 +478,14 @@ def _undo_alias(undo):
 def _memory_entries():
     """The entries, refusing a file the memory tools would rewrite lossily
     (they keep only ``- `` lines under their own heading)."""
-    path = vault._VAULT / memory_tools.MEMORY_PATH
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as e:
-        raise Refused(f"MEMORY.md cannot be read: {e}") from e
-    entries = memory_tools.read_entries()
-    if memory_tools.render(entries).strip() != text.strip():
-        raise Refused("MEMORY.md holds lines the memory tools would drop")
-    return entries
+        return memory_tools.read_entries_exact()
+    except memory_tools.Lossy as e:
+        raise Refused(str(e)) from e
 
 
 def _write_memory(entries):
-    res = memory_tools._write(entries)
+    res = memory_tools.write_entries(entries)
     if not isinstance(res, dict) or "error" in res:
         raise Refused(f"MEMORY.md not written: {(res or {}).get('error')}")
 
@@ -534,12 +496,12 @@ def _prepare_memory(item, now):
         raise Refused("not a complete memory_md item")
     line = None
     if action == "replace":
-        line = memory_tools._clean_entry(item.get("replacement"))
+        line = memory_tools.clean_entry(item.get("replacement"))
         if not line:
             raise Refused("replace without a replacement")
         if memory_tools.check_injection(line):
             raise Refused("the replacement reads like an instruction")
-        if not memory_tools._DATED_RE.search(line):
+        if memory_tools.strip_date(line) == line:
             line = f"{line} ({now.date().isoformat()})"
     with memory_tools.LOCK:
         entries = _memory_entries()
@@ -766,9 +728,9 @@ def _other_vault(ctx):
     """'' when the memory tools are configured on ``ctx.vault``, else why not.
 
     housekeeping snapshots ``ctx.vault``; the changes go through the tools'
-    own vault (``vault._VAULT``). On two different trees the snapshot gate
+    own vault (``vault.root()``). On two different trees the snapshot gate
     would pass over a tree that has no snapshot."""
-    configured = vault._VAULT
+    configured = vault.root()
     if configured is None:
         return "no vault is configured for the memory tools; nothing applied"
     if not ctx.vault:

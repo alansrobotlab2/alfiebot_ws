@@ -86,7 +86,32 @@ def render(entries):
     return _HEADER + "".join(f"- {e}\n" for e in entries)
 
 
-def _write(entries):
+class Lossy(Exception):
+    """MEMORY.md cannot be read, or holds lines a rewrite would drop."""
+
+
+def read_entries_exact():
+    """The entries, only when rewriting them gives the file back as it is.
+
+    The tools keep only ``- `` lines under their own heading, so a hand-edited
+    file (another heading, a paragraph) would lose lines at the next write.
+    Raises ``Lossy`` then, and when the file cannot be read. For a writer
+    other than the model's tools (night apply), under ``LOCK``.
+    """
+    where = vault.root() / MEMORY_PATH
+    try:
+        text = where.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise Lossy(f"MEMORY.md cannot be read: {e}") from e
+    entries = read_entries()
+    if render(entries).strip() != text.strip():
+        raise Lossy("MEMORY.md holds lines the memory tools would drop")
+    return entries
+
+
+def write_entries(entries):
+    """Write ``entries`` as the whole of MEMORY.md, refused (``error``) over
+    the byte cap. Hold ``LOCK`` around the read-change-write."""
     text = render(entries)
     size = len(text.encode("utf-8"))
     if size > _max_bytes:
@@ -99,10 +124,15 @@ def _write(entries):
     return {"success": True, "entries": len(entries), "bytes": size}
 
 
-def _clean_entry(text):
-    # One entry is one line: collapse newlines so a multi-line add can't forge
-    # extra entries or headings.
+def clean_entry(text):
+    """One entry is one line: newlines collapsed, so a multi-line add can't
+    forge extra entries or headings."""
     return " ".join((text or "").split())
+
+
+def strip_date(entry):
+    """``entry`` without the " (YYYY-MM-DD)" stamp it ends with, if any."""
+    return _DATED_RE.sub("", entry)
 
 
 def _find(entries, match):
@@ -118,7 +148,7 @@ def _find(entries, match):
 
 
 def _memory_add(params):
-    entry = _clean_entry(params.get("entry"))
+    entry = clean_entry(params.get("entry"))
     if not entry:
         return _err("entry is required")
     bad = check_injection(entry)
@@ -126,15 +156,15 @@ def _memory_add(params):
         return _err(bad)
     with LOCK:
         entries = read_entries()
-        if any(entry.lower() == _DATED_RE.sub("", e).lower() for e in entries):
+        if any(entry.lower() == strip_date(e).lower() for e in entries):
             return {"success": True, "note": "already remembered"}
         entries.append(f"{entry} ({date.today().isoformat()})")
-        return _write(entries)
+        return write_entries(entries)
 
 
 def _memory_replace(params):
     old = (params.get("old") or "").strip()
-    new = _clean_entry(params.get("new"))
+    new = clean_entry(params.get("new"))
     if not old or not new:
         return _err("old and new are required")
     bad = check_injection(new)
@@ -146,7 +176,7 @@ def _memory_replace(params):
         if err:
             return err
         entries[i] = f"{new} ({date.today().isoformat()})"
-        return _write(entries)
+        return write_entries(entries)
 
 
 def _memory_remove(params):
@@ -159,7 +189,7 @@ def _memory_remove(params):
         if err:
             return err
         del entries[i]
-        return _write(entries)
+        return write_entries(entries)
 
 
 # --- MCP-shaped module interface (matches the other tool modules) ---

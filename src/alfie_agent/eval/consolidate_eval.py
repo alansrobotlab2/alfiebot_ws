@@ -48,7 +48,7 @@ so a cut-off run keeps what it had; ``--resume`` carries on from it.
 ``judge_entity`` with a model that keeps everything, so only its model-less
 same_claim pass proposes, and the request count and prompt sizes are the ones
 the real run will have; ``--fake pairing`` uses a stand-in judge here (pairs
-by ``facts.same_claim``, newest kept) and needs no consolidate module at all.
+by ``claims.same_claim``, newest kept) and needs no consolidate module at all.
 ``--self-check`` checks the scoring on a made-up set with known answers.
 
     PYTHONPATH=src/alfie_agent python3 src/alfie_agent/eval/consolidate_eval.py [--fake]
@@ -121,17 +121,17 @@ def pairing_judge(entity, rows, ask, *, max_requests=None):
     """Stand-in for ``consolidate.judge_entity`` with no model.
 
     The older of two facts goes when the newer makes the same claim by
-    ``facts.same_claim`` (the write gate's own rule, so: what the gate would
+    ``claims.same_claim`` (the write gate's own rule, so: what the gate would
     have refused had it existed), chains resolved to the newest survivor.
     """
-    from alfie_agent.tools import facts
+    from alfie_agent import claims
 
     ordered = sorted(rows, key=lambda r: str(r.get("created_at") or ""))
     by = {}
     for j, new in enumerate(ordered):
         for old in ordered[:j]:
             key = f"{old['category']}/{old['id']}"
-            if key not in by and facts.same_claim(new["fact"], old["fact"]):
+            if key not in by and claims.same_claim(new["fact"], old["fact"]):
                 by[key] = f"{new['category']}/{new['id']}"
     text = {f"{r['category']}/{r['id']}": r["fact"] for r in rows}
     items = []

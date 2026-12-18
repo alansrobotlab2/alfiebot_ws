@@ -12,8 +12,11 @@ off a cliff.
 Read-only apart from its own file, no network, nothing from ROS: it may run
 while Alfie is talking.
 
-A missing or unreadable fact tree fails the job instead of writing a row of
-zeros; a row of zeros would read as "consolidation retired everything".
+The fact tree is the job's vault's (``ctx.vault``), read with the fact
+store's own parser (``facts.read_tree``), not through the vault the tools
+are configured on. A missing or unreadable fact tree fails the job instead
+of writing a row of zeros; a row of zeros would read as "consolidation
+retired everything".
 Conversation fields are null, not zero, when there is no conversation log.
 """
 import itertools
@@ -25,14 +28,13 @@ from datetime import timedelta
 import yaml
 
 from alfie_agent import memory, night
-from alfie_agent.tools.facts import FACTS_DIR, PLACEHOLDERS
+from alfie_agent.tools import facts
 
 MEASURE_FILE = "measure.jsonl"
 ENTITIES_FILE = "memory/entities.yaml"
 MEMORY_MD = "alfie/MEMORY.md"
 EPISODES_DIR = "memory/episodes"
 DIGESTS_DIR = "memory/digests"
-MOVED_MARK = ".moved"
 
 # Tools that keep or look up memory, counted per day to see whether the model
 # uses them at all (2026-12-16: one memory_add and one memory_remove in 46 turns).
@@ -51,90 +53,19 @@ _STOP = frozenset(
     "a an the and or of to in on at for with by from as is are was were be been "
     "has have had its it this that into onto".split())
 _WORD = re.compile(r"[a-z0-9]+")
-_FRONT_RE = re.compile(r"^---\n(.*?)\n---\n", re.DOTALL)
 
 
-class Unreadable(Exception):
-    """The fact store cannot be measured (missing, unlistable, no fact files)."""
+# --- the facts ---
 
-
-# --- the fact tree (own reader: it must not depend on the agent's vault setup) ---
-
-def read_fact_file(path):
-    """The ``facts`` list of one fact file, or None when it cannot be parsed."""
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
-    m = _FRONT_RE.match(text)
-    if not m:
-        return None
-    try:
-        data = yaml.safe_load(m.group(1))
-    except yaml.YAMLError:
-        return None
-    if not isinstance(data, dict):
-        return None
-    facts = data.get("facts")
-    if facts is None:
-        return []
-    if not isinstance(facts, list):
-        return None
-    return [f for f in facts if isinstance(f, dict)]
-
-
-def is_retired(fact):
-    return bool(fact.get("expired_at") or fact.get("invalid_at"))
-
-
-def _moved_out(folder):
-    """The folder's facts were moved elsewhere: a ``.moved`` marker that names
-    where (as ``facts.entities`` reads it). An emptied marker is what a restore
-    or a move back in leaves, and the folder counts again."""
-    try:
-        return (folder / MOVED_MARK).stat().st_size > 0
-    except OSError:
-        return False
-
-
-def read_fact_tree(facts_root):
-    """Every fact folder: ``{name: {"facts": [...], "moved": bool}}`` plus the
-    list of files that could not be parsed.
-
-    Raises ``Unreadable`` when the tree is missing, cannot be listed, or holds
-    no fact file at all: an absent store is not an empty one.
-    """
-    if not facts_root.is_dir():
-        raise Unreadable(f"{facts_root} is missing")
-    folders, bad, files = {}, [], 0
-    try:
-        dirs = sorted(p for p in facts_root.iterdir() if p.is_dir())
-        for d in dirs:
-            entry = {"facts": [], "moved": _moved_out(d)}
-            for path in sorted(d.glob("*.md")):
-                files += 1
-                facts = read_fact_file(path)
-                if facts is None:
-                    bad.append(str(path.relative_to(facts_root)))
-                    continue
-                entry["facts"].extend(facts)
-            folders[d.name] = entry
-    except OSError as e:
-        raise Unreadable(f"{facts_root} cannot be read: {e}") from e
-    if files == 0:
-        raise Unreadable(f"{facts_root} holds no fact files")
-    if files == len(bad):
-        raise Unreadable(f"none of the {files} fact files in {facts_root} parse")
-    return folders, bad
-
-
-def content_words(text):
+def metric_words(text):
+    """The words the near-duplicate count compares: its own frozen stop list
+    (``_STOP``), not ``claims.claim_words``, which may be tuned."""
     return frozenset(w for w in _WORD.findall(str(text or "").lower()) if w not in _STOP)
 
 
 def near_duplicate_pairs(texts):
     """Pairs of ``texts`` whose content-word sets have Jaccard >= 0.6."""
-    sets = [content_words(t) for t in texts]
+    sets = [metric_words(t) for t in texts]
     n = 0
     for a, b in itertools.combinations(sets, 2):
         if a and b and len(a & b) / len(a | b) >= NEAR_DUP_JACCARD:
@@ -143,15 +74,16 @@ def near_duplicate_pairs(texts):
 
 
 def fact_counts(folders):
+    """The fact fields of the row, from ``facts.read_tree``'s folders."""
     current = retired = entities = placeholders = pairs = 0
     for name, entry in folders.items():
-        live = [f for f in entry["facts"] if not is_retired(f)]
+        live = [f for f in entry["facts"] if not facts.retired(f)]
         current += len(live)
         retired += len(entry["facts"]) - len(live)
         pairs += near_duplicate_pairs([f.get("fact", "") for f in live])
         if not live:
             continue
-        if name.lower() in PLACEHOLDERS:
+        if name.lower() in facts.PLACEHOLDERS:
             placeholders += 1
         elif not entry["moved"]:
             entities += 1
@@ -341,10 +273,11 @@ def upsert_row(path, row):
 # --- the job ---
 
 def measure(ctx):
-    """The row for this night. Raises ``Unreadable`` (fact tree) as is."""
+    """The row for this night. Raises ``facts.TreeUnreadable`` as is."""
     now = ctx.now()
     day = now.date() - timedelta(days=1)
-    folders, bad_files = read_fact_tree(ctx.vault / FACTS_DIR)
+    # The vault the job was given, read with the store's own parser.
+    folders, bad_files = facts.read_tree(ctx.vault / facts.FACTS_DIR)
     md_bytes, md_entries = memory_md(ctx.vault)
     ep_total, ep_day = episode_counts(ctx.vault, day, now.tzinfo)
     pending, bad_proposals = proposals_pending(ctx.state_dir)
@@ -364,7 +297,7 @@ def run(ctx):
     path = ctx.state_dir / MEASURE_FILE
     try:
         row, bad_files, bad_proposals = measure(ctx)
-    except Unreadable as e:
+    except facts.TreeUnreadable as e:
         return night.Result(status=night.FAILED, summary=f"not measured: {e}")
     try:
         upsert_row(path, row)

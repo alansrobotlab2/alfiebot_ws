@@ -243,3 +243,24 @@ def test_entities_get_the_cached_roster(v):
     cache.refresh()
     entities.configure(roster=cache.names)
     assert entities.resolve("danny") == ("Danny", "roster")
+
+
+def test_restore_undoes_an_alias_and_puts_candidates_back(v):
+    entities.note_candidate("Allen")
+    before = entities.load()["candidates"]["Allen"]
+    assert entities.add_alias("Allen", "Alan")
+    undo = {"canonical": "Alan", "added": ["Allen"], "declared": True,
+            "candidates": {"Allen": before}}
+    entities.restore(undo)
+    table = entities.load()
+    assert "Alan" not in table["entities"] and table["candidates"]["Allen"] == before
+    entities.restore(undo)                      # a repeat changes nothing
+    assert entities.load() == table
+
+
+def test_restore_keeps_a_declared_name_that_still_has_aliases(v):
+    assert entities.add_alias("UserAlan", "Alan")
+    assert entities.add_alias("Allen", "Alan")
+    entities.restore({"canonical": "Alan", "added": ["Allen"], "declared": True,
+                      "candidates": {}})
+    assert entities.load()["entities"]["Alan"]["aliases"] == ["UserAlan"]

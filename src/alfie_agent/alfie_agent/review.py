@@ -438,15 +438,19 @@ def _change(args, out, *, expect, status, verb):
 # --- the vault, read-only -----------------------------------------------------
 
 def _fact_now(entity, category, fact_id):
-    """The fact as it is in the vault now (retired ones included), or None."""
-    for f in facts.rows(entity, category):
-        if str(f.get("id")) == str(fact_id):
-            return f
-    return None
+    """``(fact or None, problem)``: the fact as apply will read it (retired
+    ones included, from the file it would change), or why that file cannot
+    be told."""
+    try:
+        return facts.get(entity, category, fact_id), ""
+    except facts.Unaddressable as e:
+        return None, str(e)
 
 
-def _fact_state(f, proposed_text=None):
+def _fact_state(f, proposed_text=None, problem=""):
     """``(words, stale)`` for one fact as it is now."""
+    if problem:
+        return f"cannot be read as the apply job reads it: {problem}", True
     if f is None:
         return "not in the vault any more", True
     if facts.retired(f):
@@ -461,8 +465,8 @@ def _fact_state(f, proposed_text=None):
 
 def _show_expire(out, item):
     stale = []
-    f = _fact_now(item.get("entity"), item.get("category"), item.get("fact_id"))
-    words, bad = _fact_state(f, item.get("fact"))
+    f, problem = _fact_now(item.get("entity"), item.get("category"), item.get("fact_id"))
+    words, bad = _fact_state(f, item.get("fact"), problem)
     out.line(f"  {item.get('category')}/{item.get('fact_id')}: {words}")
     if bad:
         stale.append("the fact is not as proposed")
@@ -470,8 +474,8 @@ def _show_expire(out, item):
         cat, _, fid = str(item["by"]).partition("/")
         if not fid:
             cat, fid = item.get("category"), cat
-        g = _fact_now(item.get("entity"), cat, fid)
-        words, bad = _fact_state(g, item.get("by_fact"))
+        g, problem = _fact_now(item.get("entity"), cat, fid)
+        words, bad = _fact_state(g, item.get("by_fact"), problem)
         out.line(f"  {cat}/{fid} (the one kept): {words}")
         if bad:
             stale.append("the fact it keeps instead is not as proposed")
@@ -481,7 +485,7 @@ def _show_expire(out, item):
 def _show_move(out, item):
     stale = []
     src, dst = item.get("src"), item.get("dst")
-    if not facts._folder(src):
+    if not facts.folder(src):
         out.line(f"  {src}: no such folder")
         return [f"{src} is gone"]
     if facts.moved_to(src):
@@ -490,7 +494,7 @@ def _show_move(out, item):
     held = facts.rows(src)
     n_active = sum(1 for f in held if not facts.retired(f))
     out.line(f"  {src}: {_plural(n_active, 'active fact')}, {len(held) - n_active} retired")
-    dst_folder = facts._folder(dst)
+    dst_folder = facts.folder(dst)
     if dst_folder:
         n = len(facts.rows(dst_folder, include_retired=False))
         out.line(f"  {dst}: exists, {_plural(n, 'active fact')}"
@@ -542,7 +546,7 @@ def _show_alias(out, item):
 
 
 def _show_memory_md(out, item):
-    path = vault._VAULT / MEMORY_MD
+    path = vault.root() / MEMORY_MD
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as e:
@@ -682,10 +686,10 @@ def cmd_list(args, out):
 # --- migrate ------------------------------------------------------------------
 
 def _folders():
-    root = facts._facts_root()
-    if root is None or not root.is_dir():
+    base = facts.root()
+    if base is None or not base.is_dir():
         return []
-    return sorted(p.name for p in root.iterdir() if p.is_dir())
+    return sorted(p.name for p in base.iterdir() if p.is_dir())
 
 
 def _active_ids(folder):
@@ -693,7 +697,7 @@ def _active_ids(folder):
 
 
 def _is_user(folder):
-    return folder.casefold() in facts._USER
+    return folder.casefold() in facts.USER_NAMES
 
 
 def _decided(rows):
@@ -743,7 +747,7 @@ def _plan(table):
             continue
         if _is_user(folder):
             notes["user"] = len(live[folder])
-            notes["user_path"] = str(facts._facts_root() / folder)
+            notes["user_path"] = str(facts.root() / folder)
             continue
         canon, how = entities.resolve(folder, table=table)
         if how == "user" and canon and not _is_user(canon) and canon != folder:
@@ -751,7 +755,7 @@ def _plan(table):
             notes["user_guess"].append(canon)
             continue
         declared = canon in (table.get("entities") or {})
-        if canon and canon != folder and (facts._folder(canon) or declared):
+        if canon and canon != folder and (facts.folder(canon) or declared):
             moves[folder] = (canon, how)
         elif folder.casefold().startswith("user") and folder[4:].strip():
             notes["unknown_user"].append(folder)
@@ -782,7 +786,10 @@ def _plan(table):
                 break
             seen.add(dst)
             dst = nxt
-        if dst == src:
+        if dst == src or facts.folder(dst) == src:
+            # Folder lookups ignore case: "Danny" with only a "danny" folder is
+            # that folder, and move_facts refuses it as not a destination. Its
+            # facts are found under either spelling; nothing to move.
             continue
         items.append({"kind": "move_facts", "auto": False, "src": src, "dst": dst,
                       "fact_ids": live[src], "reason": why})
@@ -799,7 +806,7 @@ def _user_item(table, name):
     canon, how = entities.resolve(clean, table=table)
     if not canon or _is_user(canon) or how in ("placeholder", "user"):
         return None, f"{name!r} cannot take the User facts."
-    if how == "candidate" and not facts._folder(canon):
+    if how == "candidate" and not facts.folder(canon):
         known = ", ".join(e for e in facts.entities() if not e.casefold().startswith("user"))
         return None, f"Nobody called {name!r} is known. Known: {known}."
     return {"kind": "move_facts", "auto": False, "src": user, "dst": canon,
@@ -847,7 +854,7 @@ def _print_user_note(out, notes, user_item):
 def cmd_migrate(args, out):
     state_dir = Path(args.state_dir).expanduser()
     vault.configure(args.vault)
-    root = facts._facts_root()
+    root = facts.root()
     if root is None or not root.is_dir():
         out.error(f"No fact folders under {root}; is --vault right?")
         return NOTHING

@@ -494,3 +494,29 @@ def test_runs_from_a_plain_shell_without_ros(tmp_path):
                          capture_output=True, text=True, timeout=60)
     assert res.returncode == 0, res.stderr
     assert "No night pass has run yet" in res.stdout
+
+
+def test_migrate_proposes_no_move_into_the_folder_itself(tmp_path, capsys):
+    """Facts in danny/, Danny declared, no Danny/ folder: the folder lookup finds
+    danny/ for "Danny", so a move danny -> Danny would be refused on every pass
+    (code review 2026-12-18)."""
+    vault = tmp_path / "vault"
+    _write(vault, "danny", "general", [_fact("fact-001", "Danny is seven.")])
+    (vault / "memory" / "entities.yaml").write_text(
+        "entities:\n  Danny:\n    kind: person\n", encoding="utf-8")
+    state = tmp_path / "state"
+    assert review.main(["--vault", str(vault), "--state-dir", str(state), "migrate"]) == 0
+    assert "Nothing to propose." in capsys.readouterr().out
+    assert proposals.names(state) == []
+    assert facts.move_facts("danny", "Danny")["error"] == "not a destination"
+
+
+def test_show_says_when_apply_cannot_tell_the_file(world, capsys):
+    _night_file(world["state"], 1)
+    folder = world["vault"] / "memory" / "facts" / "Danny"
+    (folder / "Danny-preference.md").rename(folder / "Danny-prefs.md")
+    assert world["run"]("show", "001") == 0
+    out = capsys.readouterr().out
+    assert "cannot be read as the apply job reads it: preference facts are in " \
+           "Danny-prefs.md, not Danny-preference.md" in out
+    assert "Gone stale" in out

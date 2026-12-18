@@ -86,3 +86,20 @@ def test_a_write_waits_for_the_shared_lock(mem):
     t.join(2)
     assert done.is_set()
     assert any("Danny likes Pluto." in e for e in memory_tools.read_entries())
+
+
+def test_read_entries_exact_refuses_what_a_rewrite_would_drop(mem):
+    assert memory_tools.call_tool("memory_add", {"entry": "Alan likes tea."})["success"]
+    assert memory_tools.read_entries_exact() == memory_tools.read_entries()
+    mem.write_text(mem.read_text() + "\n## Notes\nA paragraph by hand.\n")
+    with pytest.raises(memory_tools.Lossy, match="would drop"):
+        memory_tools.read_entries_exact()
+    mem.unlink()
+    with pytest.raises(memory_tools.Lossy, match="cannot be read"):
+        memory_tools.read_entries_exact()
+
+
+def test_clean_entry_and_strip_date():
+    assert memory_tools.clean_entry(" Alan\n likes\ttea. ") == "Alan likes tea."
+    assert memory_tools.strip_date("Alan likes tea. (2026-12-18)") == "Alan likes tea."
+    assert memory_tools.strip_date("Alan likes tea (a lot).") == "Alan likes tea (a lot)."

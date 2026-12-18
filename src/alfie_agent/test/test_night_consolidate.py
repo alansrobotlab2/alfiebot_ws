@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from alfie_agent import entities, night
+from alfie_agent import claims, entities, night
 from alfie_agent.night_jobs import consolidate, proposals
 from alfie_agent.tools import facts, memory_tools, vault
 
@@ -87,6 +87,18 @@ def test_the_first_pass_pairs_a_restatement_without_asking():
     sent = model.sent[0][-1]["content"]
     assert "a Rontosaurus" not in sent
     assert sent.index("(2026-12-03)") < sent.index("(2026-12-05)")
+
+
+@pytest.mark.parametrize("entity,a,b", [
+    ("Alan", "Alan is a pilot.", "Alan's brother is a pilot."),
+    ("Danny", "Danny is in second grade.", "Danny's friend Max is in second grade."),
+])
+def test_the_first_pass_leaves_a_subject_shift_alone(entity, a, b):
+    for older, newer in ((a, b), (b, a)):
+        rows = [row("fact-001", older, "12-01", "general"),
+                row("fact-002", newer, "12-05", "general")]
+        items, stats = consolidate.judge_entity(entity, rows, FakeModel())
+        assert items == [] and stats["same_claim"] == 0
 
 
 def test_the_first_pass_keeps_an_older_fact_that_says_more():
@@ -616,8 +628,8 @@ def test_an_unrelated_pair_from_the_model_goes_to_a_person():
 
 
 def test_a_pair_about_the_same_thing_stays_automatic():
-    assert consolidate.shared_words("Danny", "Danny's favorite dinosaur is a Rontosaurus.",
-                                    "Danny's favorite dinosaur is the Brontosaurus.") == {
+    assert claims.shared_words("Danny", "Danny's favorite dinosaur is a Rontosaurus.",
+                               "Danny's favorite dinosaur is the Brontosaurus.") == {
         "favorite", "dinosaur"}
     items, _ = consolidate.judge_entity(
         "Danny", DINO, FakeModel(answering(("the Rontosaurus.", "restated", "Brontosaurus."))))
@@ -653,35 +665,8 @@ def test_a_restated_fact_holding_two_words_more_stays_automatic():
     model = FakeModel(answering(("black holes", "restated", "and robots.")))
     items, _ = consolidate.judge_entity("Danny", rows, model)
     assert [(i["fact_id"], i["auto"]) for i in items] == [("fact-001", True)]
-    assert consolidate.extra_words("Danny", rows[0]["fact"], rows[1]["fact"]) == {
+    assert claims.extra_words("Danny", rows[0]["fact"], rows[1]["fact"]) == {
         "planet", "black"}
-
-
-@pytest.mark.parametrize("entity,reason,gone,keep,why", [
-    ("Danny", "superseded", "Danny's favorite dinosaur is the Rontosaurus.",
-     "Danny's favorite dinosaur is the Brontosaurus.", "superseded: a person decides"),
-    ("Alan", "restated", "Alan is allergic to penicillin.", "Alan plays jazz piano.",
-     "shares 0 content words with its survivor; a person decides"),
-    ("Danny", "restated", "Danny likes space, planets, and black holes.",
-     "Danny likes space and robots.",
-     "holds 3 words its survivor lacks (black, holes, planets); a person decides"),
-    ("Danny", "restated", "Danny likes space, planets and black holes.",
-     "Danny likes space and holes and robots.", ""),
-    # Where same_claim says the claim changes, the model's "restated" is not
-    # enough: a negation, a number, a hedge (the last two from the robot's
-    # real proposal file).
-    ("Alan", "restated", "Alan is allergic to tree nuts.", "Alan is not allergic to tree nuts.",
-     "only one says not; a person decides"),
-    ("Danny", "restated", "Danny is 6 years old.", "Danny is 7 years old.",
-     "the numbers differ (6, 7); a person decides"),
-    ("User", "restated", "The user's name is Alan.", "The user's name is probably Alan.",
-     "only one is hedged (probably); a person decides"),
-    ("Lisa", "restated", "Lisa is located in the media room.",
-     "Lisa is likely located in or associated with the media room.",
-     "only one is hedged (likely); a person decides"),
-])
-def test_unattended_why_from_the_texts(entity, reason, gone, keep, why):
-    assert consolidate.unattended_why(entity, reason, gone, keep) == why
 
 
 def test_a_moved_in_fact_counts_as_new():

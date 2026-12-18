@@ -27,8 +27,8 @@ Same frontmatter, category vocabulary and ``<prefix>-NNN`` id scheme, so the
 files stay readable by lloyd's tooling if they are ever synced across. Only the
 cheap half of lloyd's pipeline lives here: one name per entity
 (``alfie_agent.entities``), refusing a claim the entity already holds
-(``same_claim``) and the bitemporal fields. Deciding which of two facts is
-stale is the night job's (night_jobs/consolidate.py), as a proposal.
+(``claims.adds_nothing``) and the bitemporal fields. Deciding which of two
+facts is stale is the night job's (night_jobs/consolidate.py), as a proposal.
 
 A fact is addressed by (entity, category, id); ids repeat across category
 files. It is never deleted: retiring it stamps ``expired_at``,
@@ -42,14 +42,20 @@ import logging
 import re
 import threading
 from datetime import datetime, timezone
+from pathlib import Path
 
 import yaml
+
+from alfie_agent import claims
 
 from . import vault
 
 _log = logging.getLogger(__name__)
 
 FACTS_DIR = "memory/facts"
+# In a folder whose facts were all moved: where they went ("" once one is filed
+# or restored there again).
+MOVED_MARK = ".moved"
 
 # lloyd's CATEGORY_VOCAB and fact-id prefixes (app/fact_ids.py).
 CATEGORY_PREFIX = {
@@ -91,7 +97,8 @@ guest visitor human man woman
 """.split()) | {"the person", "the speaker", "a person", "unidentified person",
                 "unknown person", "another person", "the other person", "the man",
                 "the woman", "the guest", "the visitor"}
-_USER = ("user", "the user")
+# What the summarizer calls the speaker it could not name ("User" folders).
+USER_NAMES = ("user", "the user")
 
 
 def _entity_table():
@@ -151,118 +158,28 @@ def _next_id(facts, category):
     return f"{prefix}-{max(nums) + 1:03d}"
 
 
-def _norm_text(text):
-    return " ".join(re.findall(r"\w+", (text or "").lower()))
-
-
 def retired(fact):
     """True when a fact was expired or invalidated."""
     return bool(fact.get("expired_at") or fact.get("invalid_at"))
 
 
-# --- same claim (lloyd agent_mcp/fact_write_gate.py::same_claim) -------------
-
-# Function words a paraphrase may drop without dropping information, plus the
-# modals; lloyd's _CONTAIN_STOP | _RESTATE_IGNORED.
-_RESTATE_IGNORED = frozenset(
-    "a an the and or of to in on at for with by from as is are was were be been "
-    "has have had its it this that into onto "
-    "am do does did will would shall should can could may might must".split())
-# Words whose presence on one side only changes the claim. lloyd's negations,
-# plus what marks an update in the summarizer's English: "no longer", "again",
-# "now", "until", a count spelled out. Checked on the raw words.
-_MUST_AGREE = frozenset(
-    "not no none never neither nor nobody nothing nowhere without "
-    "now anymore again still longer yet formerly previously former used stopped "
-    "quit until since ago today tonight tomorrow yesterday recently "
-    "soon later next last "
-    "one two three four five six seven eight nine ten eleven twelve twenty "
-    "thirty forty fifty hundred thousand first second third".split())
-# A hedge on one side only: "The user's name is Alan" is not a restatement of
-# "The user's name is probably Alan" (three such pairs in the vault on
-# 2026-12-17); refusing it would keep the guess and drop the certainty.
-_HEDGES = frozenset(
-    "likely unlikely probably possibly maybe perhaps uncertain unsure unclear "
-    "believes believed thinks thought seems seemed apparently".split())
-# The tense of the copula and auxiliaries, which _RESTATE_IGNORED drops:
-# "Alfie's camera was broken" is not "Alfie's camera is broken". Compared only
-# when both sides have one ("should be replayed" / "is to be replayed" agree).
-_TENSE = {"is": "present", "are": "present", "am": "present", "has": "present",
-          "have": "present", "do": "present", "does": "present",
-          "was": "past", "were": "past", "had": "past", "did": "past",
-          "will": "future", "shall": "future"}
-# How many content words the new fact may add and still restate the old one
-# (lloyd RESTATE_EXTRA: at two added words his hand labels turned).
-RESTATE_EXTRA = 1
-_ALNUM = re.compile(r"[a-z0-9]+")
-_DIGIT = re.compile(r"^\d")
-
-
-def _words(text):
-    text = (text or "").lower().replace("\u2019", "'")
-    # "isn't" must keep its negation: lloyd's tokenizer made it "isn", "t".
-    text = re.sub(r"n't\b", " not", text)
-    return frozenset(_ALNUM.findall(text))
-
-
-def same_claim(a, b):
-    """True when fact ``a`` (new) makes a claim fact ``b`` (held) already makes.
-
-    lloyd's deterministic rule, no model: once articles, the copula and the
-    modals are dropped, ``a``'s content words are all in ``b``'s, or ``b``'s
-    are all in ``a``'s with at most ``RESTATE_EXTRA`` more; and the two agree
-    on every number, negation and update word, on hedging and on the copula's
-    tense. A swapped word is a different claim ("cameras are broken" /
-    "cameras are fixed", "Rontosaurus" / "Brontosaurus"): which of those is
-    current, or whether they are one misheard word, is the night job's
-    question. Bag of words: "a back that can be calibrated, a head sensor"
-    contains "a head that can be calibrated" (one such pair in the vault).
-    """
-    raw_a, raw_b = _words(a), _words(b)
-    con_a = raw_a - _RESTATE_IGNORED
-    con_b = raw_b - _RESTATE_IGNORED
-    if not con_a or not con_b:
-        return False
-    if {w for w in raw_a if _DIGIT.match(w)} != {w for w in raw_b if _DIGIT.match(w)}:
-        return False
-    if raw_a & _MUST_AGREE != raw_b & _MUST_AGREE:
-        return False
-    if bool(raw_a & _HEDGES) != bool(raw_b & _HEDGES):
-        return False
-    tense_a = {_TENSE[w] for w in raw_a if w in _TENSE}
-    tense_b = {_TENSE[w] for w in raw_b if w in _TENSE}
-    if tense_a and tense_b and tense_a != tense_b:
-        return False
-    return con_a <= con_b or (con_b <= con_a and len(con_a - con_b) <= RESTATE_EXTRA)
-
-
-def _adds_nothing(text, held_texts):
-    """True when a held fact already says everything ``text`` says.
-
-    Stricter than ``same_claim`` on purpose: a new fact one word fuller
-    ("Alan is severely allergic to nuts" beside "Alan is allergic to nuts") is
-    the same claim but that word is often the point, so it is filed and the
-    thinner one is left for the night job to retire.
-    """
-    key = _norm_text(text)
-    con = _words(text) - _RESTATE_IGNORED
-    return any(key == _norm_text(h)
-               or (same_claim(text, h) and con <= _words(h) - _RESTATE_IGNORED)
-               for h in held_texts)
-
-
 # --- files --------------------------------------------------------------------
 
-def parse_fact_file(text):
-    """Return the frontmatter dict of a fact file ({} if unparseable)."""
+def _front(text):
+    """The frontmatter of a fact file, or None when it has none or it is not a mapping."""
     m = _FRONT_RE.match(text or "")
     if not m:
-        return {}
+        return None
     try:
         data = yaml.load(m.group(1), Loader=_YAML_LOADER)
     except yaml.YAMLError:
-        return {}
-    return data if isinstance(data, dict) else {}
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def parse_fact_file(text):
+    """Return the frontmatter dict of a fact file ({} if unparseable)."""
+    return _front(text) or {}
 
 
 # libyaml's loader, same result: the 49 fact files of 2026-12-17 parse in 38 ms
@@ -325,18 +242,72 @@ class _Unreadable(Exception):
     """A fact file exists but cannot be parsed; it is not overwritten."""
 
 
-def _folder(entity):
+def folder(entity):
     """The fact folder ``entity`` names, in its on-disk case, or None."""
-    root = _facts_root()
+    base = root()
     name = normalize_entity(entity)
-    if root is None or not name or not root.is_dir():
+    if base is None or not name or not base.is_dir():
         return None
-    if (root / name).is_dir():
+    if (base / name).is_dir():
         return name
     want = name.casefold()
-    for p in sorted(root.iterdir()):
+    for p in sorted(base.iterdir()):
         if p.is_dir() and p.name.casefold() == want:
             return p.name
+    return None
+
+
+def path(entity, category):
+    """The file ``expire_fact`` and ``add_facts`` change for ``entity``'s
+    ``category`` facts: ``<folder>/<folder>-<category>.md`` in the folder's
+    on-disk case (the name as given when there is no folder yet); None
+    without a vault."""
+    base = root()
+    if base is None:
+        return None
+    name = folder(entity) or normalize_entity(entity)
+    return base / name / f"{name}-{normalize_category(category)}.md"
+
+
+class Unaddressable(Exception):
+    """The file a fact would be changed in cannot be told for sure (``get``)."""
+
+
+def get(entity, category, fact_id):
+    """One fact (retired or not) from the file ``expire_fact`` would edit,
+    with ``category`` added, or None when it is not there.
+
+    Reads take each file's category from its frontmatter (``all_facts``);
+    writes address the file by name (``path``). After a hand rename the two
+    disagree, and a check made on one would vouch for the other: raises
+    ``Unaddressable`` when the file holding the category's facts is not that
+    file, two files hold them, or one cannot be read. Read from disk, not the
+    per-turn cache.
+    """
+    name = folder(entity)
+    base = root()
+    if name is None or base is None:
+        return None
+    category = normalize_category(category)
+    target = path(name, category)
+    holders = []
+    for p in sorted((base / name).glob("*.md")):
+        try:
+            data = parse_fact_file(p.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError) as e:
+            raise Unaddressable(f"{p.name} cannot be read: {e}") from e
+        if normalize_category(data.get("category")) == category:
+            holders.append((p, data))
+    if len(holders) > 1:
+        raise Unaddressable(f"{len(holders)} files in {name} hold {category} facts")
+    if not holders:
+        return None
+    p, data = holders[0]
+    if p != target:
+        raise Unaddressable(f"{category} facts are in {p.name}, not {target.name}")
+    for f in data.get("facts") or []:
+        if isinstance(f, dict) and str(f.get("id")) == str(fact_id):
+            return {**f, "category": category}
     return None
 
 
@@ -347,11 +318,11 @@ def _load(entity, category):
     from an empty list would lose every fact in it.
     """
     rel = _rel(entity, category)
-    path = vault._VAULT / rel
-    if not path.exists():
+    where = vault.root() / rel
+    if not where.exists():
         return rel, []
     try:
-        text = path.read_text(encoding="utf-8")
+        text = where.read_text(encoding="utf-8")
     except OSError as e:
         raise _Unreadable(f"{rel}: {e}") from e
     data = parse_fact_file(text)
@@ -368,15 +339,15 @@ def _save(entity, category, facts, now):
 
 
 def _marker(entity):
-    root = _facts_root()
-    return root / entity / ".moved" if root is not None else None
+    base = root()
+    return base / entity / MOVED_MARK if base is not None else None
 
 
 def moved_to(entity):
     """Where an entity's facts were moved (its ``.moved`` marker), else ''."""
-    path = _marker(entity)
+    marker = _marker(entity)
     try:
-        return path.read_text(encoding="utf-8").strip() if path else ""
+        return marker.read_text(encoding="utf-8").strip() if marker else ""
     except OSError:
         return ""
 
@@ -388,7 +359,7 @@ def add_facts(entity, category, texts, *, source_doc=None, confidence=0.8):
     The name goes through the entity table first, so "alan" joins "Alan" and a
     placeholder files nothing. Refuses a text that adds nothing to a fact the
     entity already holds in any category, word for word or reworded
-    (``_adds_nothing``): on 2026-12-17 the vault held 36 near-duplicate pairs.
+    (``claims.adds_nothing``): on 2026-12-17 the vault held 36 near-duplicate pairs.
     A text that says more is filed. A name nothing matched is noted as a
     candidate for the night job. A table that cannot be read or written never
     costs the fact: it is filed under the name as given.
@@ -398,7 +369,7 @@ def add_facts(entity, category, texts, *, source_doc=None, confidence=0.8):
     if not name:
         return 0
     with _LOCK:
-        entity = _folder(name) or name
+        entity = folder(name) or name
         held = [f.get("fact") for f in all_facts(entity)]
         try:
             rel, facts = _load(entity, category)
@@ -409,7 +380,7 @@ def add_facts(entity, category, texts, *, source_doc=None, confidence=0.8):
         added = 0
         for text in texts:
             text = " ".join(str(text or "").split())
-            if not _norm_text(text) or _adds_nothing(text, held):
+            if not claims.normalized(text) or claims.adds_nothing(text, held):
                 continue
             held.append(text)
             fact = {"id": _next_id(facts, category), "fact": text,
@@ -425,7 +396,7 @@ def add_facts(entity, category, texts, *, source_doc=None, confidence=0.8):
         vault.write(rel, render_fact_file(entity, category, facts, now))
         if moved_to(entity):
             # A fact filed after a move must not be hidden with the old ones.
-            vault.write(f"{FACTS_DIR}/{entity}/.moved", "")
+            vault.write(f"{FACTS_DIR}/{entity}/{MOVED_MARK}", "")
     if how == "candidate":
         try:
             _entity_table().note_candidate(entity)
@@ -438,28 +409,28 @@ def add_facts(entity, category, texts, *, source_doc=None, confidence=0.8):
 
 def rows(entity, category=None, include_retired=True):
     """Return an entity's facts as dicts with ``category`` added, in file order."""
-    folder = _folder(entity)
-    if folder is None:
+    name = folder(entity)
+    if name is None:
         return []
-    return all_facts(folder, category, include_invalid=include_retired)
+    return all_facts(name, category, include_invalid=include_retired)
 
 
 def _change(entity, category, fact_id, fn, now=None):
     """Apply ``fn(fact) -> bool`` to one fact and save; False when nothing changed."""
-    folder = _folder(entity)
-    if folder is None:
+    name = folder(entity)
+    if name is None:
         return False
     category = normalize_category(category)
     with _LOCK:
         try:
-            _, facts = _load(folder, category)
+            _, facts = _load(name, category)
         except _Unreadable as e:
             _log.warning("not changing an unreadable fact file: %s", e)
             return False
         hit = next((f for f in facts if str(f.get("id")) == str(fact_id)), None)
         if hit is None or not fn(hit):
             return False
-        return _save(folder, category, facts, _stamp(now))
+        return _save(name, category, facts, _stamp(now))
 
 
 def expire_fact(entity, category, fact_id, *, reason, by=None, now=None):
@@ -493,9 +464,9 @@ def restore_fact(entity, category, fact_id):
         f.pop("superseded_by", None)
         return True
     ok = _change(entity, category, fact_id, fn)
-    folder = _folder(entity)
-    if ok and folder and moved_to(folder):
-        vault.write(f"{FACTS_DIR}/{folder}/.moved", "")
+    name = folder(entity)
+    if ok and name and moved_to(name):
+        vault.write(f"{FACTS_DIR}/{name}/{MOVED_MARK}", "")
     return ok
 
 
@@ -511,17 +482,17 @@ def move_facts(src, dst, fact_ids=None, *, now=None):
     itself moved out empty its marker, so they are not hidden.
     Returns ``{"moved", "skipped", "held"}`` (``error`` when refused).
     """
-    folder = _folder(src)
-    dst_name = _folder(dst) or normalize_entity(dst)
+    src_name = folder(src)
+    dst_name = folder(dst) or normalize_entity(dst)
     result = {"moved": 0, "skipped": 0, "held": 0}
-    if folder is None or not dst_name:
-        return {**result, "error": "no such entity" if folder is None else "no destination"}
-    if folder == dst_name or dst_name.lower() in PLACEHOLDERS:
+    if src_name is None or not dst_name:
+        return {**result, "error": "no such entity" if src_name is None else "no destination"}
+    if src_name == dst_name or dst_name.lower() in PLACEHOLDERS:
         return {**result, "error": "not a destination"}
     stamp = _stamp(now)
     want = None if fact_ids is None else {str(i) for i in fact_ids}
     with _LOCK:
-        active = all_facts(folder)
+        active = all_facts(src_name)
         picked = [f for f in active
                   if want is None or f"{f['category']}/{f.get('id')}" in want]
         if want is not None:
@@ -530,7 +501,7 @@ def move_facts(src, dst, fact_ids=None, *, now=None):
         copies, retire = {}, []
         for f in picked:
             cat = f["category"]
-            if _adds_nothing(f.get("fact"), held):
+            if claims.adds_nothing(f.get("fact"), held):
                 result["held"] += 1
                 retire.append(f)
                 continue
@@ -538,12 +509,12 @@ def move_facts(src, dst, fact_ids=None, *, now=None):
                 try:
                     copies[cat] = _load(dst_name, cat)[1]
                 except _Unreadable as e:
-                    _log.warning("move %s -> %s: %s", folder, dst_name, e)
+                    _log.warning("move %s -> %s: %s", src_name, dst_name, e)
                     result["skipped"] += 1
                     continue
             copy = {k: v for k, v in f.items() if k != "category"}
             copy["id"] = _next_id(copies[cat], cat)
-            copy["moved_from"] = f"{folder}/{cat}/{f.get('id')}"
+            copy["moved_from"] = f"{src_name}/{cat}/{f.get('id')}"
             copy["moved_at"] = stamp
             copies[cat].append(copy)
             held.append(f.get("fact"))
@@ -556,12 +527,12 @@ def move_facts(src, dst, fact_ids=None, *, now=None):
                         "error": f"could not write {_rel(dst_name, cat)}; copies "
                                  "already written stay, no original was retired"}
         if copies and moved_to(dst_name):
-            vault.write(f"{FACTS_DIR}/{dst_name}/.moved", "")
+            vault.write(f"{FACTS_DIR}/{dst_name}/{MOVED_MARK}", "")
         for f in retire:
-            expire_fact(folder, f["category"], f.get("id"),
+            expire_fact(src_name, f["category"], f.get("id"),
                         reason=f"moved to {dst_name}", now=stamp)
-        if not all_facts(folder):
-            vault.write(f"{FACTS_DIR}/{folder}/.moved", dst_name + "\n")
+        if not all_facts(src_name):
+            vault.write(f"{FACTS_DIR}/{src_name}/{MOVED_MARK}", dst_name + "\n")
     return result
 
 
@@ -592,10 +563,80 @@ def touched_since(iso):
     return out
 
 
+# --- a whole tree, wherever it is ----------------------------------------------
+
+class TreeUnreadable(Exception):
+    """A fact tree cannot be read whole (missing, unlistable, no fact files)."""
+
+
+def _file_facts(p):
+    """The ``facts`` list of one fact file, or None when it cannot be parsed."""
+    try:
+        text = p.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    data = _front(text)
+    if data is None:
+        return None
+    items = data.get("facts")
+    if items is None:
+        return []
+    if not isinstance(items, list):
+        return None
+    return [f for f in items if isinstance(f, dict)]
+
+
+def _moved_out(folder_path):
+    """The folder's facts were moved elsewhere: a ``.moved`` marker that names
+    where (as ``entities`` reads it). An emptied marker is what a restore or a
+    move back in leaves, and the folder counts again."""
+    try:
+        return (folder_path / MOVED_MARK).stat().st_size > 0
+    except OSError:
+        return False
+
+
+def read_tree(tree):
+    """Every fact folder under the fact tree ``tree`` (a path: the vault's
+    ``memory/facts``, or a snapshot's copy), whatever vault is configured:
+    ``({name: {"facts": [...], "moved": bool}}, [files that did not parse])``.
+    Retired facts included, in file order; names relative to ``tree``.
+
+    Raises ``TreeUnreadable`` when the tree is missing, cannot be listed, or
+    holds no fact file that parses: an absent store is not an empty one. The
+    night's count and snapshot read through this, not the per-turn cache.
+    """
+    tree = Path(tree)
+    if not tree.is_dir():
+        raise TreeUnreadable(f"{tree} is missing")
+    folders, bad, files = {}, [], 0
+    try:
+        dirs = sorted(p for p in tree.iterdir() if p.is_dir())
+        for d in dirs:
+            entry = {"facts": [], "moved": _moved_out(d)}
+            for p in sorted(d.glob("*.md")):
+                files += 1
+                got = _file_facts(p)
+                if got is None:
+                    bad.append(str(p.relative_to(tree)))
+                    continue
+                entry["facts"].extend(got)
+            folders[d.name] = entry
+    except OSError as e:
+        raise TreeUnreadable(f"{tree} cannot be read: {e}") from e
+    if files == 0:
+        raise TreeUnreadable(f"{tree} holds no fact files")
+    if files == len(bad):
+        raise TreeUnreadable(f"none of the {files} fact files in {tree} parse")
+    return folders, bad
+
+
 # --- reads (direct disk; fast path for prefetch) ------------------------------
 
-def _facts_root():
-    return vault._VAULT / FACTS_DIR if vault._VAULT is not None else None
+def root():
+    """The fact tree of the configured vault (``<vault>/memory/facts``), or None."""
+    base = vault.root()
+    return base / FACTS_DIR if base is not None else None
 
 
 def entities():
@@ -605,15 +646,15 @@ def entities():
     one, nor is a folder whose facts were moved (its ``.moved`` marker names
     where). One stat per folder; the prefetch runs this every turn.
     """
-    root = _facts_root()
-    if root is None or not root.is_dir():
+    base = root()
+    if base is None or not base.is_dir():
         return []
     out = []
-    for p in root.iterdir():
+    for p in base.iterdir():
         if not p.is_dir() or p.name.lower() in PLACEHOLDERS:
             continue
         try:
-            if (p / ".moved").stat().st_size:
+            if (p / MOVED_MARK).stat().st_size:
                 continue
         except OSError:
             pass
@@ -626,10 +667,10 @@ def all_facts(entity, category=None, include_invalid=False):
 
     ``include_invalid`` adds the retired ones (expired or invalid).
     """
-    root = _facts_root()
-    if root is None or not entity:
+    base = root()
+    if base is None or not entity:
         return []
-    edir = root / entity
+    edir = base / entity
     if not edir.is_dir():
         return []
     out = []

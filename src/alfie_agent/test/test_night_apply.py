@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from alfie_agent import entities, night
-from alfie_agent.night_jobs import apply, proposals
+from alfie_agent.night_jobs import apply, consolidate, proposals
 from alfie_agent.tools import facts, memory_tools, vault
 
 LA = ZoneInfo("America/Los_Angeles")
@@ -614,6 +614,61 @@ def test_unattended_ok_judges_from_the_texts(change, why):
     assert (why in got) if why else got == ""
 
 
+# --- a possessive is another subject (code review 2026-12-18) -------------------------------
+
+SUBJECT_SHIFTS = [("Alan", "Alan is a pilot.", "Alan's brother is a pilot."),
+                  ("Danny", "Danny is in second grade.",
+                   "Danny's friend Max is in second grade.")]
+
+
+@pytest.mark.parametrize("entity,a,b", SUBJECT_SHIFTS)
+def test_a_subject_shift_never_runs_unattended(entity, a, b):
+    # The model-less pass's items, either way round: no longer the same claim.
+    for gone, keep in ((a, b), (b, a)):
+        assert apply.unattended_ok(expire(text=gone, by_fact=keep, reason="restated",
+                                          entity=entity, basis="same_claim")) == (
+            "no longer the same claim")
+    # The model's: the fact about the person is never retired unattended for
+    # one about someone of theirs.
+    got = apply.unattended_ok(expire(text=a, by_fact=b, reason="restated", entity=entity))
+    assert "a person decides" in got
+
+
+# --- one tie rule: a same-time pair goes by file order in consolidate and in apply ------------
+
+def test_a_same_time_pair_consolidate_marks_automatic_is_applied(v):
+    put("Bob", "relationship", [("rel-001", "Bob and Alfie are friends.", "12-06"),
+                                ("rel-002", "Alfie and Bob are friends.", "12-06")])
+    rows = facts.rows("Bob", include_retired=False)
+    assert rows[0]["created_at"] == rows[1]["created_at"]
+    items, _ = consolidate.judge_entity("Bob", rows, lambda m, max_tokens=None: "NONE")
+    assert [(i["fact_id"], i["by"], i["basis"], i["auto"]) for i in items] == [
+        ("rel-001", "relationship/rel-002", "same_claim", True)]
+    item_id = propose(v, items[0])[0]
+    apply.run(ctx(v, "armed"))
+    assert item(v, item_id)["status"] == "applied"
+    assert facts.retired(fact("Bob", "relationship", "rel-001"))
+
+
+@pytest.mark.parametrize("basis", ["same_claim", "model"])
+def test_a_same_time_pair_keeps_the_later_line(v, basis):
+    put("Bob", "relationship", [("rel-001", "Bob and Alfie are friends.", "12-06"),
+                                ("rel-002", "Alfie and Bob are friends.", "12-06")])
+    earlier = propose(v, expire("rel-002", "Alfie and Bob are friends.", "restated",
+                                "relationship/rel-001", "Bob and Alfie are friends.",
+                                entity="Bob", category="relationship", basis=basis),
+                      status="approved")[0]
+    apply.run(ctx(v))
+    assert item(v, earlier)["status"] == "refused"
+    assert "no more and is not newer" in item(v, earlier)["note"]
+    later = propose(v, expire("rel-001", "Bob and Alfie are friends.", "restated",
+                              "relationship/rel-002", "Alfie and Bob are friends.",
+                              entity="Bob", category="relationship", basis=basis),
+                    status="approved")[0]
+    apply.run(ctx(v))
+    assert item(v, later)["status"] == "applied"
+
+
 # --- review fixes: a person's decision is never overwritten ----------------------------------
 
 def test_a_reject_cannot_land_in_the_middle_of_an_apply(v, monkeypatch):
@@ -825,7 +880,7 @@ def test_memory_md_is_written_under_the_shared_lock(v, monkeypatch):
     memory_md(v)
     item_id = propose(v, {"kind": "memory_md", "auto": False, "action": "remove",
                           "entry": ENTRIES[1], "replacement": None}, status="approved")[0]
-    real, held = memory_tools._write, []
+    real, held = memory_tools.write_entries, []
 
     def write(entries):
         other = {}
@@ -835,7 +890,7 @@ def test_memory_md_is_written_under_the_shared_lock(v, monkeypatch):
         t.join()
         held.append(not other["got"])
         return real(entries)
-    monkeypatch.setattr(memory_tools, "_write", write)
+    monkeypatch.setattr(memory_tools, "write_entries", write)
     apply.run(ctx(v))
     assert item(v, item_id)["status"] == "applied" and held == [True]
 

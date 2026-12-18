@@ -44,6 +44,11 @@ def configure(vault_root):
     _VAULT = Path(vault_root).expanduser()
 
 
+def root():
+    """The configured vault root (a Path), or None before ``configure``."""
+    return _VAULT
+
+
 def _err(msg):
     return {"error": msg}
 

@@ -118,37 +118,18 @@ def test_reworded_repeats_refused(v, ent):
     assert facts.add_facts("Alfie", "state", ["Alfie's cameras are fixed."]) == 1
 
 
-@pytest.mark.parametrize("a,b", [
-    ("Alan likes Diet Coke.", "Alan really likes Diet Coke."),
-    ("Alan likes Diet Coke a lot.", "Alan likes Diet Coke."),
-    ("Danny is building a robot.", "Danny is building a robot"),
-    ("The robot should be replayed.", "The robot is to be replayed."),
-    ("Alan likes tea.", "Alan likes tea and cake."),
-    ("Alfie is currently located in the office.", "Alfie is located in the office."),
+@pytest.mark.parametrize("entity,a,b", [
+    ("Alan", "Alan is a pilot.", "Alan's brother is a pilot."),
+    ("Danny", "Danny is in second grade.", "Danny's friend Max is in second grade."),
 ])
-def test_same_claim(a, b):
-    assert facts.same_claim(a, b)
-
-
-@pytest.mark.parametrize("a,b", [
-    ("Alfie's cameras are broken.", "Alfie's cameras are fixed."),
-    ("Danny's favorite dinosaur is a Rontosaurus.",
-     "Danny's favorite dinosaur is the Brontosaurus."),
-    ("The gripper is armed.", "The gripper is not armed."),
-    ("Alan isn't tired.", "Alan is tired."),
-    ("Alan is tired.", "Alan isn't tired."),
-    ("Danny no longer likes dinosaurs.", "Danny likes dinosaurs."),
-    ("Danny likes dinosaurs again.", "Danny likes dinosaurs."),
-    ("Alan was in Denver.", "Alan is in Denver."),
-    ("Danny has two dogs.", "Danny has dogs."),
-    ("Fountains go off at 9:30 PM.", "Fountains go off at 9 PM."),
-    ("Alan likes dark roast coffee beans.", "Alan likes coffee."),
-    ("is the", "is the"),
-    ("The user's name is Alan.", "The user's name is probably Alan."),
-    ("Lisa is located in the media room.", "Lisa is likely in the media room."),
-])
-def test_not_same_claim(a, b):
-    assert not facts.same_claim(a, b)
+def test_a_possessive_subject_is_filed(v, ent, entity, a, b):
+    """A shorter fact about the entity is not dropped for a longer one about
+    someone of theirs (code review 2026-12-18), in either order."""
+    assert facts.add_facts(entity, "general", [b]) == 1
+    assert facts.add_facts(entity, "general", [a]) == 1
+    assert facts.add_facts(entity + "2", "general", [a]) == 1
+    assert facts.add_facts(entity + "2", "general", [b]) == 1
+    assert facts.add_facts(entity, "general", [a, b]) == 0
 
 
 # --- lifecycle ------------------------------------------------------------------
@@ -282,3 +263,64 @@ def test_move_into_a_moved_folder_is_not_hidden(v, ent):
     assert facts.move_facts("Bobby", "Bob")["moved"] == 1
     assert "Bob" in facts.entities()
     assert facts.moved_to("Bob") == ""
+
+
+# --- the published reads: root, folder, path, get, read_tree ---------------------------
+
+def test_root_folder_and_path(v):
+    assert facts.root() == v / "memory/facts"
+    assert vault.root() == v
+    facts.add_facts("Alan", "preference", ["Alan likes tea."])
+    assert facts.folder("alan") == "Alan" and facts.folder("Bob") is None
+    assert facts.path("alan", "preferences") == v / "memory/facts/Alan/Alan-preference.md"
+    assert facts.path("Bob", "goal") == v / "memory/facts/Bob/Bob-goal.md"
+    assert facts.USER_NAMES == ("user", "the user")
+
+
+def test_get_reads_the_file_expire_fact_edits(v):
+    facts.add_facts("Danny", "preference", ["Danny likes the Brontosaurus."])
+    facts.expire_fact("Danny", "preference", "pref-001", reason="x")
+    got = facts.get("danny", "preferences", "pref-001")
+    assert got["fact"] == "Danny likes the Brontosaurus." and got["category"] == "preference"
+    assert got["expired_reason"] == "x"
+    assert facts.get("Danny", "preference", "pref-009") is None
+    assert facts.get("Danny", "goal", "goal-001") is None
+    assert facts.get("Nobody", "preference", "pref-001") is None
+
+
+def test_get_says_so_when_the_frontmatter_disagrees(v):
+    facts.add_facts("Danny", "preference", ["Danny likes the Brontosaurus."])
+    folder = v / "memory/facts/Danny"
+    (folder / "Danny-preference.md").rename(folder / "Danny-prefs.md")
+    # The read path still finds it, under the category its frontmatter names ...
+    assert [f["category"] for f in facts.rows("Danny")] == ["preference"]
+    # ... but a write would go to another file.
+    with pytest.raises(facts.Unaddressable, match="in Danny-prefs.md, not Danny-preference.md"):
+        facts.get("Danny", "preference", "pref-001")
+    (folder / "Danny-preference.md").write_text((folder / "Danny-prefs.md").read_text())
+    with pytest.raises(facts.Unaddressable, match="2 files in Danny hold preference facts"):
+        facts.get("Danny", "preference", "pref-001")
+
+
+def test_read_tree_reads_a_given_tree_whatever_is_configured(v, tmp_path_factory):
+    other = tmp_path_factory.mktemp("snapshot") / "facts"
+    (other / "Alan").mkdir(parents=True)
+    (other / "Bob").mkdir()
+    (other / "Alan" / "Alan-general.md").write_text(facts.render_fact_file(
+        "Alan", "general", [{"id": "fact-001", "fact": "Alan likes tea.", "expired_at": None},
+                            {"id": "fact-002", "fact": "Alan was in Denver.",
+                             "expired_at": "2026-12-01"}], "now"))
+    (other / "Alan" / "Alan-goal.md").write_text("---\nfacts: [\n---\n")
+    (other / "Alan" / "Alan-state.md").write_text("---\ncategory: state\n---\n")
+    (other / "Bob" / "Bob-general.md").write_text("---\nfacts: {a: 1}\n---\n")
+    (other / "Bob" / ".moved").write_text("Alan\n")
+    folders, bad = facts.read_tree(other)
+    assert [f["id"] for f in folders["Alan"]["facts"]] == ["fact-001", "fact-002"]
+    assert folders["Alan"]["moved"] is False and folders["Bob"] == {"facts": [], "moved": True}
+    assert bad == ["Alan/Alan-goal.md", "Bob/Bob-general.md"]
+    assert facts.root() == v / "memory/facts"          # the configured vault is untouched
+    with pytest.raises(facts.TreeUnreadable, match="is missing"):
+        facts.read_tree(other / "nothing")
+    (other / "Empty").mkdir()
+    with pytest.raises(facts.TreeUnreadable, match="holds no fact files"):
+        facts.read_tree(other / "Empty")
