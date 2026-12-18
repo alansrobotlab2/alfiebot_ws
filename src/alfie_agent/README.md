@@ -655,15 +655,19 @@ off, with a warning in the log, until its `failures` is set back to 0 in
 **Plan and armed.** `night_consolidate_mode: plan` (the default): the
 consolidation proposes, and `apply` carries out only what a person approved
 with `memory_review`. `armed`: `apply` also carries out the automatic
-proposals (a restated or superseded fact; of a restated pair the older goes),
-at most 5 per entity and 25 per local date (counted from `applied.jsonl`, so
-repeated `night/run` calls share them). A model's restated or superseded answer
-is automatic only when the two facts share at least two content words: one
-wrong line otherwise retired "Alan is allergic to penicillin." as restated by
-"Alan plays jazz piano.". On the gold set 42 of 46 restated pairs share two
-or more; the rest are proposed for a person. Dropping a fact as not worth keeping,
-aliases, moving facts to another name and `MEMORY.md` edits always wait for a
-person. Nothing is deleted: retiring a fact stamps `expired_at`,
+proposals, at most 5 per entity and 25 per local date (counted from
+`applied.jsonl`, so repeated `night/run` calls share them). Only a restated
+fact is ever automatic: one a newer fact repeats word for word in substance
+(the model-less pass), or one the model calls restated when the two facts
+share at least two content words and the retired one holds at most two the
+survivor lacks. Without the first, one wrong line retired "Alan is allergic
+to penicillin." as restated by "Alan plays jazz piano."; without the second,
+the first run on the real model (2026-12-17) would have dropped "plays cards with her" from what is known about Lisa. A superseded fact always
+waits for a person: that something stopped being true is a judgement, and
+the same run retired "Alfie's left hand is stuck in an open position." for a
+list of gestures. So do dropping a fact as not worth keeping,
+aliases, moving facts to another name and `MEMORY.md` edits.
+Nothing is deleted: retiring a fact stamps `expired_at`,
 `expired_reason` and `superseded_by`, and an undo clears them.
 
 `apply` is the one place a proposal changes memory, so it fails closed:

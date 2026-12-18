@@ -23,9 +23,12 @@ goes on past a failed housekeeping job, so the check is made here.
 
 Unattended changes are limited: lloyd's unattended apply once merged 151
 distinct entities in one night. In ``armed`` mode only ``expire`` items for
-``restated`` or ``superseded`` run without a person, only when the two facts
-share ``consolidate.AUTO_MIN_SHARED`` content words (one wrong model line
-must not retire an unrelated fact), and at most ``CAP_PER_ENTITY`` per entity
+``restated`` run without a person (``superseded`` says something stopped being
+true: a person judges that), only when the two facts share
+``consolidate.AUTO_MIN_SHARED`` content words (one wrong model line must not
+retire an unrelated fact) and the retired one holds at most
+``consolidate.AUTO_MAX_EXTRA`` words its survivor lacks (nothing of note is
+lost), and at most ``CAP_PER_ENTITY`` per entity
 and ``CAP_PER_DAY`` per local date, counted from the journal so repeated hand
 runs on one day share the caps. What a person approved is not capped.
 
@@ -57,7 +60,7 @@ SNAPSHOTS = "snapshots"
 CAP_PER_ENTITY = 5
 CAP_PER_DAY = 25
 # Reasons an armed pass may apply without a person.
-AUTO_REASONS = ("restated", "superseded")
+AUTO_REASONS = ("restated",)
 REASONS = ("restated", "superseded", "not_durable", "placeholder")
 # Reasons that name the fact that takes over.
 NEEDS_BY = ("restated", "superseded")
@@ -192,25 +195,28 @@ def _stands_for(gone, keep, gone_at, keep_at, basis):
 def unattended_ok(item):
     """'' when an item may be applied with nobody involved, else why not.
 
-    Whatever its ``auto`` says: only expire items for restated or superseded,
-    and only when the two facts are plainly about the same thing (the
-    model-less pass's own rule, or ``consolidate.AUTO_MIN_SHARED`` shared
-    content words for anything else).
+    Whatever its ``auto`` says, and from the item's two texts: only expire
+    items for restated, only when the two facts are plainly about the same
+    thing (the model-less pass's own rule, or ``consolidate.unattended_why``
+    for anything else) and the retired one says nothing its survivor lacks
+    beyond ``consolidate.AUTO_MAX_EXTRA`` words.
     """
-    if item.get("kind") != "expire" or item.get("reason") not in AUTO_REASONS:
+    if item.get("kind") != "expire":
         return "not a kind that runs unattended"
+    if item.get("reason") not in AUTO_REASONS:
+        return f"{item.get('reason')}: a person decides"
     if item.get("auto") is not True:
         return "not marked automatic"
     gone, keep = item.get("fact"), item.get("by_fact")
     if not gone or not keep:
         return "the survivor's text is not in the item"
+    entity = item.get("entity") or ""
     if item.get("basis") == "same_claim":
-        return "" if facts.same_claim(gone, keep) else "no longer the same claim"
-    shared = consolidate.shared_words(item.get("entity") or "", gone, keep)
-    if len(shared) < consolidate.AUTO_MIN_SHARED:
-        return (f"shares {len(shared)} content words with its survivor; "
-                "a person decides")
-    return ""
+        if not facts.same_claim(gone, keep):
+            return "no longer the same claim"
+        # Nothing is lost by construction; checked all the same.
+        return consolidate.too_much_extra(entity, gone, keep)
+    return consolidate.unattended_why(entity, item.get("reason"), gone, keep)
 
 
 def _stamp_reason(item):
@@ -706,8 +712,10 @@ class _Pass:
 
 
 def _auto_candidate(item):
-    return (item.get("auto") is True and item.get("kind") == "expire"
-            and item.get("reason") in AUTO_REASONS)
+    """A pending item an armed pass looks at: an expire marked ``auto``. One
+    ``unattended_ok`` refuses (an older file's superseded item, say) is turned
+    over to a person, its ``auto`` cleared, not left looking automatic."""
+    return item.get("auto") is True and item.get("kind") == "expire"
 
 
 def _plural(n, word, many=None):
@@ -748,6 +756,9 @@ def run(ctx):
         total, per = run_.unattended_today()
         for name, item in proposals.all_items(sd, status="pending"):
             if not _auto_candidate(item):
+                continue
+            if unattended_ok(item):             # turned over to a person, not capped
+                run_.apply(name, item["id"], "pending", unattended=True)
                 continue
             ent = str(item.get("entity", "")).casefold()
             if total >= CAP_PER_DAY or per[ent] >= CAP_PER_ENTITY:

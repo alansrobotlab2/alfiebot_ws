@@ -80,7 +80,8 @@ def test_the_first_pass_pairs_a_restatement_without_asking():
     assert got["preference/pref-002"]["reason"] == "superseded"
     assert got["preference/pref-002"]["by"] == "preference/pref-004"
     assert got["preference/pref-002"]["by_fact"] == DINO[3]["fact"]
-    assert all(i["auto"] for i in items)
+    assert got["preference/pref-001"]["auto"] is True
+    assert got["preference/pref-002"]["auto"] is False      # superseded: a person decides
     assert stats["same_claim"] == 1 and stats["requests"] == 1
     # The retired copy was never sent: the model saw three facts, oldest first.
     sent = model.sent[0][-1]["content"]
@@ -619,8 +620,56 @@ def test_a_pair_about_the_same_thing_stays_automatic():
                                     "Danny's favorite dinosaur is the Brontosaurus.") == {
         "favorite", "dinosaur"}
     items, _ = consolidate.judge_entity(
+        "Danny", DINO, FakeModel(answering(("the Rontosaurus.", "restated", "Brontosaurus."))))
+    assert [(i["fact_id"], i["reason"], i["auto"]) for i in items] == [
+        ("pref-001", "restated", True), ("pref-002", "restated", True)]
+
+
+# --- superseded is for a person; restated only when little is lost ---------------------------
+
+def test_a_superseded_item_is_never_automatic():
+    items, _ = consolidate.judge_entity(
         "Danny", DINO, FakeModel(answering(("the Rontosaurus.", "superseded", "Brontosaurus."))))
-    assert all(i["auto"] for i in items)
+    got = by_fact(items)["preference/pref-002"]
+    assert got["reason"] == "superseded" and got["auto"] is False
+    assert got["note"] == "superseded: a person decides"
+
+
+def test_a_restated_fact_holding_three_words_more_goes_to_a_person():
+    rows = [row("fact-001", "The user knows a person named Lisa and plays cards with her.",
+                "12-01", "general"),
+            row("fact-002", "The user knows people named Danny and Lisa.", "12-05", "general")]
+    model = FakeModel(answering(("plays cards", "restated", "Danny and Lisa.")))
+    items, _ = consolidate.judge_entity("User", rows, model)
+    assert [(i["fact_id"], i["by"], i["auto"]) for i in items] == [
+        ("fact-001", "general/fact-002", False)]
+    assert items[0]["note"] == ("holds 3 words general/fact-002 lacks (goes, lunch, person); "
+                                "a person decides")
+
+
+def test_a_restated_fact_holding_two_words_more_stays_automatic():
+    rows = [row("fact-001", "Danny likes space, planets and black holes.", "12-01", "general"),
+            row("fact-002", "Danny likes space and holes and robots.", "12-05", "general")]
+    model = FakeModel(answering(("black holes", "restated", "and robots.")))
+    items, _ = consolidate.judge_entity("Danny", rows, model)
+    assert [(i["fact_id"], i["auto"]) for i in items] == [("fact-001", True)]
+    assert consolidate.extra_words("Danny", rows[0]["fact"], rows[1]["fact"]) == {
+        "planet", "black"}
+
+
+@pytest.mark.parametrize("entity,reason,gone,keep,why", [
+    ("Danny", "superseded", "Danny's favorite dinosaur is the Rontosaurus.",
+     "Danny's favorite dinosaur is the Brontosaurus.", "superseded: a person decides"),
+    ("Alan", "restated", "Alan is allergic to penicillin.", "Alan plays jazz piano.",
+     "shares 0 content words with its survivor; a person decides"),
+    ("Danny", "restated", "Danny likes space, planets, and black holes.",
+     "Danny likes space and robots.",
+     "holds 3 words its survivor lacks (black, holes, planets); a person decides"),
+    ("Danny", "restated", "Danny likes space, planets and black holes.",
+     "Danny likes space and holes and robots.", ""),
+])
+def test_unattended_why_from_the_texts(entity, reason, gone, keep, why):
+    assert consolidate.unattended_why(entity, reason, gone, keep) == why
 
 
 def test_a_moved_in_fact_counts_as_new():

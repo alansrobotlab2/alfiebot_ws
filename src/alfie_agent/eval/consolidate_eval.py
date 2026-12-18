@@ -27,8 +27,10 @@ Scores (only labelled facts count; ``unsure`` and null are left out):
   precision   of the facts proposed for retirement, the share whose gold
               label is restated, superseded or not_durable. A ``keep`` fact
               proposed is the error that matters; any retire-able label counts.
-  by reason   the same, split by the proposed reason; ``auto`` = restated and
-              superseded, the items that would apply unattended when armed.
+  auto        the same, over the items whose ``auto`` is true: what an armed
+              night applies with nobody involved (``apply.unattended_ok``
+              checks each again before it does).
+  by reason   the same, split by the proposed reason.
   by basis    the model's items apart from the model-less same_claim pass.
   recall      of the gold retire-able facts, the share proposed.
   survivor    for a restated or superseded proposal of a fact gold also
@@ -63,7 +65,7 @@ GOLD = Path.home() / "alfie_data/llm_eval/memory_gold/gold.jsonl"
 LABELS = ("keep", "restated", "superseded", "not_durable", "unsure")
 RETIRE = frozenset(("restated", "superseded", "not_durable"))
 SCORED = RETIRE | {"keep"}
-AUTO = frozenset(("restated", "superseded"))
+PAIRED = frozenset(("restated", "superseded"))     # reasons that name a survivor
 MODEL = "dist/qwen4-35B-A3B-q4f16_1-dt"
 
 
@@ -223,7 +225,7 @@ def score(gold, proposals, entity_rows=()):
     reasons = sorted({i.get("reason") for _, _, i, _ in scored} - {None})
     bases = sorted({i.get("basis") for _, _, i, _ in scored} - {None})
     survivor = [(e, h, i, r) for e, h, i, r in scored
-                if i.get("reason") in AUTO and r["label"] in AUTO]
+                if i.get("reason") in PAIRED and r["label"] in PAIRED]
     surv_ok = sum(1 for e, h, i, r in survivor if i.get("by") in accepted(by_entity[e], r))
     proposed = {(e, h) for e, h, _, _ in rows}
     gold_retire = [(e, r) for e, recs in gold.items() for r in recs
@@ -250,7 +252,7 @@ def score(gold, proposals, entity_rows=()):
         "repeats": repeats, "unknown_facts": unknown,
         "precision": prec(scored),
         "by_reason": {x: prec([s for s in scored if s[2].get("reason") == x]) for x in reasons},
-        "auto": prec([s for s in scored if s[2].get("reason") in AUTO]),
+        "auto": prec([s for s in scored if s[2].get("auto") is True]),
         "by_basis": {x: prec([s for s in scored if s[2].get("basis") == x]) for x in bases},
         "reason_as_gold": _share(sum(1 for *_, i, r in scored if i.get("reason") == r["label"]),
                                  len(scored)),
@@ -310,7 +312,7 @@ def report(scores):
             f"{scores['not_scored'] or 0}, repeats {scores['repeats']}, "
             f"unknown {scores['unknown_facts']})",
             f"precision      {_pct(scores['precision'])}   <- arm at >= 90 %",
-            f"auto precision {_pct(scores['auto'])}   (restated + superseded: applied "
+            f"auto precision {_pct(scores['auto'])}   (items marked auto: applied "
             "unattended when armed)"]
     out += [f"  {r:12} {_pct(s)}" for r, s in scores["by_reason"].items()]
     out += [f"  basis {b:6} {_pct(s)}" for b, s in scores["by_basis"].items()]
@@ -402,12 +404,13 @@ def self_check():
                   rec("general/g", "unsure"), rec("general/h", None),
                   rec("general/i", "restated", "general/c")]}
 
-    def item(fid, reason, by=None, basis="model"):
+    def item(fid, reason, by=None, basis="model", auto=False):
         return ("X", {"kind": "expire", "category": "general", "fact_id": fid,
-                      "reason": reason, "by": by and f"general/{by}", "basis": basis})
-    proposals = [item("a", "restated", "c"),            # the error
-                 item("b", "restated", "i", "same_claim"),  # right; i is in b's group
-                 item("d", "superseded", "b"),          # right, wrong survivor
+                      "reason": reason, "by": by and f"general/{by}", "basis": basis,
+                      "auto": auto})
+    proposals = [item("a", "restated", "c", auto=True),     # the error
+                 item("b", "restated", "i", "same_claim", auto=True),  # right; i in b's group
+                 item("d", "superseded", "b"),          # right, wrong survivor, not auto
                  item("f", "not_durable"), item("g", "not_durable"),
                  item("h", "restated", "c"), item("b", "restated", "c")]
     s = score(gold, proposals, [{"entity": "X", "s": 2.0, "prompt_sizes": [100, 300],
@@ -416,7 +419,7 @@ def self_check():
     assert s["proposed"] == 6 and s["repeats"] == 1 and s["scored"] == 4, s
     assert s["not_scored"] == {"unsure": 1, "unlabelled": 1}, s["not_scored"]
     assert s["precision"] == {"right": 3, "of": 4, "share": 0.75}, s["precision"]
-    assert s["auto"]["right"] == 2 and s["auto"]["of"] == 3, s["auto"]
+    assert s["auto"] == {"right": 1, "of": 2, "share": 0.5}, s["auto"]
     assert s["by_reason"]["not_durable"]["share"] == 1.0, s["by_reason"]
     assert s["by_basis"]["model"]["of"] == 3 and s["by_basis"]["same_claim"]["of"] == 1
     assert s["reason_as_gold"]["right"] == 3, s["reason_as_gold"]

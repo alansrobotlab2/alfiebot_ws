@@ -99,14 +99,14 @@ def test_plan_mode_applies_only_what_a_person_approved(v):
 
 def test_armed_applies_automatic_retirements(v):
     put("Danny", "preference", DINO)
-    ids = propose(v, expire(), expire("pref-002", DINO[1][1], "not_durable", None, None,
-                                      auto=False))
+    ids = propose(v, expire(reason="restated"),
+                  expire("pref-002", DINO[1][1], "not_durable", None, None, auto=False))
     res = apply.run(ctx(v, "armed"))
     assert item(v, ids[0])["status"] == "applied"
     assert item(v, ids[1])["status"] == "pending"       # not durable waits for a person
     f = fact("Danny", "preference", "pref-001")
     assert f["superseded_by"] == "preference/pref-003"
-    assert f["expired_reason"] == f"superseded ({ids[0]})"
+    assert f["expired_reason"] == f"restated ({ids[0]})"
     assert res.report == "retired 1 fact, 1 item waits for review"
     assert [r["op"] for r in journal(v)] == ["begin", "apply"]
     rows = applied_rows(v)
@@ -495,6 +495,66 @@ def test_a_person_may_still_approve_an_unrelated_pair(v):
     item_id = propose(v, unrelated(auto=False), status="approved")[0]
     apply.run(ctx(v, "armed"))
     assert item(v, item_id)["status"] == "applied"
+
+
+# --- superseded is for a person; restated only when little is lost ---------------------------
+
+def test_a_superseded_item_never_runs_unattended(v):
+    put("Danny", "preference", DINO)
+    item_id = propose(v, expire())[0]          # superseded, marked auto by hand
+    res = apply.run(ctx(v, "armed"))
+    got = item(v, item_id)
+    assert got["status"] == "pending" and got["auto"] is False
+    assert got["note"] == "superseded: a person decides"
+    assert not facts.retired(fact("Danny", "preference", "pref-001"))
+    assert not journal(v) and "turned over to a person" in res.summary
+
+
+def test_a_person_may_still_approve_a_superseded_item(v):
+    put("Danny", "preference", DINO)
+    item_id = propose(v, expire(auto=False), status="approved")[0]
+    apply.run(ctx(v, "armed"))
+    assert item(v, item_id)["status"] == "applied"
+    assert fact("Danny", "preference", "pref-001")["expired_reason"] == f"superseded ({item_id})"
+
+
+LUNCH = [("fact-001", "The user knows a person named Lisa and plays cards with her.", "12-01"),
+         ("fact-002", "The user knows people named Danny and Lisa.", "12-05")]
+
+
+def test_a_restated_fact_holding_three_words_more_goes_to_a_person(v):
+    put("User", "general", LUNCH)
+    item_id = propose(v, expire("fact-001", LUNCH[0][1], "restated", "general/fact-002",
+                                LUNCH[1][1], entity="User", category="general"))[0]
+    apply.run(ctx(v, "armed"))
+    got = item(v, item_id)
+    assert got["status"] == "pending" and got["auto"] is False
+    assert "holds 3 words its survivor lacks (goes, lunch, person)" in got["note"]
+    assert not facts.retired(fact("User", "general", "fact-001"))
+
+
+def test_a_restated_fact_holding_two_words_more_runs(v):
+    put("Danny", "general", [("fact-001", "Danny likes space, planets and black holes.",
+                              "12-01"),
+                             ("fact-002", "Danny likes space and holes and robots.", "12-05")])
+    item_id = propose(v, expire("fact-001", "Danny likes space, planets and black holes.",
+                                "restated", "general/fact-002",
+                                "Danny likes space and holes and robots.", category="general"))[0]
+    apply.run(ctx(v, "armed"))
+    assert item(v, item_id)["status"] == "applied"
+
+
+@pytest.mark.parametrize("change,why", [
+    ({}, "superseded: a person decides"),
+    ({"reason": "restated", "text": LUNCH[0][1], "by_fact": LUNCH[1][1], "entity": "User"},
+     "holds 3 words its survivor lacks"),
+    ({"reason": "restated", "text": ALLERGY[0][1], "by_fact": ALLERGY[1][1],
+      "entity": "Alan"}, "shares 0 content words"),
+    ({"reason": "restated"}, ""),
+])
+def test_unattended_ok_judges_from_the_texts(change, why):
+    got = apply.unattended_ok(expire(**change))
+    assert (why in got) if why else got == ""
 
 
 # --- review fixes: a person's decision is never overwritten ----------------------------------

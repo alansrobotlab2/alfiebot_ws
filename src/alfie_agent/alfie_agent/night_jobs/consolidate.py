@@ -27,6 +27,12 @@ that changes facts. Per entity:
    resolve to one survivor, and ``not_durable`` is always for a person to
    approve.
 
+Only ``restated`` items may be marked ``auto`` (applied with nobody involved
+when armed): from the first pass, or from the model when the two facts share
+``AUTO_MIN_SHARED`` content words and the retired one holds no more than
+``AUTO_MAX_EXTRA`` its survivor lacks (``unattended_why``). ``superseded``
+always goes to a person.
+
 The model is Qwen on the robot, one request at a time and shared with live
 conversation, so a request stays under about 1,500 prompt tokens and its
 answer is plain lines a regular expression checks (a 16-fact summary prompt
@@ -247,26 +253,74 @@ def stands_for(gone, keep):
     return not keep.claim < gone.claim and keep.age > gone.age
 
 
-# A model's restated or superseded answer is applied unattended only when the
-# two facts share at least this many content words (``shared_words``). One
-# wrong line from the model otherwise retired "Alan is allergic to
-# penicillin." as restated by "Alan plays jazz piano." with nobody involved.
-# Measured on the gold set (2026-12-17): 42 of its 46 restated pairs share 2
-# or more, as do 6 of 67 superseded pairs (a superseding fact is mostly about
-# something else: "uses camera-based recognition" for "cameras are broken"),
-# against 14 % of the other pairs that share a request and 4 % of all other
+# A model's restated answer is applied unattended only when the two facts
+# share at least this many content words (``shared_words``). One wrong line
+# from the model otherwise retired "Alan is allergic to penicillin." as
+# restated by "Alan plays jazz piano." with nobody involved. Measured on the
+# gold set (2026-12-17): 42 of its 46 restated pairs share 2 or more, against
+# 14 % of the other pairs that share a request and 4 % of all other
 # same-entity pairs. Below it the item is still proposed, for a person.
 AUTO_MIN_SHARED = 2
+# ... and only when the retired fact holds at most this many content words
+# its survivor lacks (``extra_words``): "restated" by the model also covered
+# "Danny likes space, planets, and black holes." for "Danny likes space and
+# robots.", and "knows a person named Lisa and plays cards with her" for
+# "knows people named Danny and Lisa". On the first real run's saved replies
+# (2026-12-17) every such loss added 3 or more words; of the pairs adding 2
+# or fewer, 9 of 10 were right (the miss kept the other copy of one pair).
+AUTO_MAX_EXTRA = 2
+# A superseded answer never runs unattended: that something stopped being
+# true is for a person to judge, and sharing words is no evidence for it (only
+# 6 of the gold set's 67 superseded pairs share two; the first real run's one
+# wrong automatic item was "left hand is stuck in an open position" retired for
+# a list of gestures that shared two words by accident).
+
+
+def content_words(entity, text):
+    """The content words of ``text``: ``same_claim``'s words less the entity's
+    own name, pronouns and glue words, plurals folded."""
+    drop = {_stem(w) for w in facts._words(entity)}
+    return {_stem(w) for w in claim_words(text) if w not in _GLUE} - drop
 
 
 def shared_words(entity, a, b):
-    """The content words texts ``a`` and ``b`` share: ``same_claim``'s words
-    less the entity's own name and pronouns, plurals folded."""
-    drop = {_stem(w) for w in facts._words(entity)}
+    """The content words texts ``a`` and ``b`` share."""
+    return content_words(entity, a) & content_words(entity, b)
 
-    def words(text):
-        return {_stem(w) for w in claim_words(text) if w not in _GLUE} - drop
-    return words(a) & words(b)
+
+def extra_words(entity, gone, keep):
+    """The content words of ``gone`` that ``keep`` lacks: what would be lost
+    if ``gone`` were retired for ``keep``."""
+    return content_words(entity, gone) - content_words(entity, keep)
+
+
+def unattended_why(entity, reason, gone, keep):
+    """'' when the model's ``reason`` for retiring text ``gone`` for text
+    ``keep`` may run with nobody involved, else a note saying why not.
+
+    Shared by ``consolidate`` (which sets ``auto``) and ``apply`` (which
+    checks again from the item's texts, whatever its ``auto`` says)."""
+    if reason != "restated":
+        return f"{reason}: a person decides"
+    shared = shared_words(entity, gone, keep)
+    if len(shared) < AUTO_MIN_SHARED:
+        return (f"shares {len(shared)} content word{'' if len(shared) == 1 else 's'}"
+                " with its survivor; a person decides")
+    return too_much_extra(entity, gone, keep)
+
+
+def too_much_extra(entity, gone, keep):
+    """'' when retiring text ``gone`` for text ``keep`` loses at most
+    ``AUTO_MAX_EXTRA`` content words, else a note naming them (as written)."""
+    extra = extra_words(entity, gone, keep)
+    if len(extra) <= AUTO_MAX_EXTRA:
+        return ""
+    written = {}
+    for w in sorted(claim_words(gone)):
+        written.setdefault(_stem(w), w)
+    shown = sorted(written.get(w, w) for w in extra)
+    return (f"holds {len(extra)} words its survivor lacks ({', '.join(shown)});"
+            " a person decides")
 
 
 def _subsumed(gone, keep):
@@ -538,13 +592,11 @@ class _Entity:
 
     def _item(self, f, reason, by, basis, note=""):
         auto = reason != "not_durable"
-        if auto and basis != "same_claim":
-            shared = shared_words(self.entity, f.text, by.text)
-            if len(shared) < AUTO_MIN_SHARED:
+        if auto and (basis != "same_claim" or reason != "restated"):
+            why = unattended_why(self.entity, reason, f.text, by.text)
+            if why:
                 auto = False
-                note = note or (f"shares {len(shared)} content word"
-                                f"{'' if len(shared) == 1 else 's'} with {by.key}; "
-                                "a person decides")
+                note = note or why.replace("its survivor", by.key)
         item = {"kind": "expire", "auto": auto, "entity": self.entity,
                 "category": f.category, "fact_id": f.id, "fact": f.text, "reason": reason,
                 "by": by.key if by else None, "by_fact": by.text if by else None,
