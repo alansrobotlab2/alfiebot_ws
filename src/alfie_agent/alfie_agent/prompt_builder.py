@@ -5,7 +5,8 @@ Ported (minimal slice) from lloyd's prompt_builder.py. Assembles, in order:
   1. an anti-compliance directive (first, for primacy),
   2. the SOUL identity block (Alfie's personality),
   3. the tool-use protocol + the available tools' schemas,
-  4. spoken-output rules.
+  4. the gesture tags and the <pass> rule (when enabled),
+  5. spoken-output rules.
 
 Kept prefix-cache friendly like lloyd's: no per-turn timestamps or other volatile
 content, so the served model can reuse the KV cache for the whole system prompt
@@ -39,6 +40,31 @@ _SPOKEN_RULES = (
     "<chuckle>, <giggle>, <sigh>, <gasp>, <phew> or <short pause>. Most replies "
     "need neither; never more than one of each. "
     "/no_think"
+)
+
+# Saying nothing (gate.PASS): the microphone hears the room, and until
+# 2026-12-17 every transcript in an open conversation got an answer, so talk
+# between other people was answered until he had said "I'm not sure what you
+# mean" twice.
+# The wording was settled with eval/pass_eval.py and tool_choice_eval.py on the
+# real model (2026-12-17; README "Voice behaviour"). Each word more about
+# <pass> makes him pass more, on requests too: a first version without the
+# kinds of side talk passed on 11 of 18 pieces of it; this one on 15; one that
+# began "much of what reaches you was not said to you" on 16, and then also
+# after his own tool calls; one that added "never a way of saying you don't
+# know" on all 18, and on "Who do you know?" and "Good job." with them.
+_PASS_RULE = (
+    "You hear the whole room, not only people talking to you. When what someone "
+    "said is plainly not meant for you, reply with exactly <pass> and nothing "
+    "else, and you stay silent. That is: people talking to each other (about "
+    "him, her or someone by name, telling a story, both sides of an exchange in "
+    "one go), a television or a phone call, a scrap of a sentence that asks "
+    "nothing of you. Do not join in, guess at it or ask what was meant. "
+    "Everything else you answer as usual: your name, a question or a request "
+    "you can answer or act on, anything about you or what you are doing, a "
+    "reply to what you just said. If you are not sure, answer. <pass> is only "
+    "ever your whole reply to what a person said: never after a tool call, "
+    "never inside an answer."
 )
 
 _BUNDLED_SOUL = Path(__file__).parent / "prompts" / "SOUL.default.md"
@@ -135,11 +161,12 @@ def _gesture_rules(names):
 
 
 def build_system_prompt(soul_text, tools=None, recent_memory=None, profile=None,
-                        gestures=None):
+                        gestures=None, passing=False):
     """
     Assemble the full system prompt from the SOUL text and tool specs.
 
     ``gestures``: body gestures a reply may carry as <g:NAME> tags.
+    ``passing``: he may answer <pass> to talk that is not for him.
     ``profile`` (curated memory) and ``recent_memory``, if given, are appended as
     trailing sections so the static sections ahead of them keep a cacheable
     prefix (see module docstring). The profile goes first: it changes less often.
@@ -149,6 +176,8 @@ def build_system_prompt(soul_text, tools=None, recent_memory=None, profile=None,
     if tool_block:
         sections.append(tool_block)
     sections.append(_gesture_rules(gestures))
+    if passing:
+        sections.append(_PASS_RULE)
     sections.append(_SPOKEN_RULES)
     if profile and profile.strip():
         sections.append(_render_profile(profile))

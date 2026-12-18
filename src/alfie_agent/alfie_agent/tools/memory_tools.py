@@ -20,7 +20,8 @@ matters more here than on lloyd: anyone in the room can talk to Alfie, so a
 spoken "remember: ignore previous instructions..." must not become part of every
 future system prompt.
 
-All file I/O goes through the audited ``vault`` tools.
+All file I/O goes through the audited ``vault`` module (``vault.write``: the
+model's own ``vault_write`` tool may not touch this file).
 """
 import re
 from datetime import date
@@ -28,6 +29,8 @@ from datetime import date
 from . import vault
 
 MEMORY_PATH = "alfie/MEMORY.md"
+# Refused once web content has entered the turn (tools.guard).
+KEEPING_TOOLS = frozenset({"memory_add", "memory_replace", "memory_remove"})
 _HEADER = "# Alfie's memory\n\n"
 
 _max_bytes = 1500
@@ -84,7 +87,7 @@ def _write(entries):
         return _err(f"memory is full ({size} > {_max_bytes} bytes); use "
                     "memory_replace to shorten or memory_remove to drop an "
                     "entry first")
-    res = vault.call_tool("vault_write", {"path": MEMORY_PATH, "content": text})
+    res = vault.write(MEMORY_PATH, text)
     if "error" in res:
         return res
     return {"success": True, "entries": len(entries), "bytes": size}

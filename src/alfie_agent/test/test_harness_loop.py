@@ -188,3 +188,73 @@ def test_budget_trim_groups_drops_whole_turns():
     assert harness.budget_trim_groups(groups, 250) == groups[1:]
     assert harness.budget_trim_groups(groups, 10) == groups[1:]  # always keeps the last
     assert harness.budget_trim_groups(groups, 10000) == groups
+
+
+def test_a_pass_after_a_tool_call_is_asked_for_the_answer_once():
+    """The tool call was the decision that it was meant for him."""
+    call = '<tool_call>{"name": "weather", "arguments": {}}</tool_call>'
+    llm = FakeLLM([call, "<pass>", "No, it stays dry."])
+    out = harness.run_turn("Do I need an umbrella tomorrow?", [], system_prompt="SYS",
+                           llm=llm, call_tool=lambda n, a: {"rain": False},
+                           is_current=_always_current)
+    assert out == "No, it stays dry."
+    assert llm.calls[2][-1] == {"role": "user", "content": harness._ANSWER_NOTE}
+    assert not any(m["content"] == "<pass>" for m in llm.calls[2])
+    # ... a second one gets the last, tool-free ask; a third stands (silence).
+    llm = FakeLLM([call, "<pass>", "<think>hm</think><pass>", "It is set."])
+    out = harness.run_turn("x", [], system_prompt="SYS", llm=llm,
+                           call_tool=lambda n, a: {}, is_current=_always_current)
+    assert out == "It is set." and len(llm.calls) == 4
+    assert "without calling any more tools" in llm.calls[3][-1]["content"]
+    llm = FakeLLM([call, "<pass>", "<pass>", "<pass>"])
+    out = harness.run_turn("x", [], system_prompt="SYS", llm=llm,
+                           call_tool=lambda n, a: {}, is_current=_always_current)
+    assert out == "<pass>" and len(llm.calls) == 4
+    # ... and with no tool call it is his to decide.
+    llm = FakeLLM(["<pass>"])
+    out = harness.run_turn("so anyway he said no", [], system_prompt="SYS", llm=llm,
+                           call_tool=lambda n, a: {}, is_current=_always_current)
+    assert out == "<pass>" and len(llm.calls) == 1
+    # ... and words after the tool are an answer; a marker beside them goes.
+    llm, record = FakeLLM([call, "<pass>\n\nHmm, it is set."]), {}
+    out = harness.run_turn("x", [], system_prompt="SYS", llm=llm, transcript=record,
+                           call_tool=lambda n, a: {}, is_current=_always_current)
+    assert out == "Hmm, it is set." and len(llm.calls) == 2
+    assert record["messages"][-1] == {"role": "assistant", "content": "Hmm, it is set."}
+    llm = FakeLLM(["Sure. <pass>"])
+    assert harness.run_turn("x", [], system_prompt="SYS", llm=llm,
+                            call_tool=lambda n, a: {}, is_current=_always_current) == "Sure."
+
+
+def test_a_pass_to_his_own_name_is_asked_for_the_answer_once():
+    llm = FakeLLM(["<pass>", "Who is?"])
+    out = harness.run_turn("(They said your name.)\nhe's cancelled", [],
+                           system_prompt="SYS", llm=llm, call_tool=lambda n, a: {},
+                           is_current=_always_current, must_answer=True)
+    assert out == "Who is?"
+    assert llm.calls[1][-1] == {"role": "user", "content": harness._ANSWER_NOTE}
+    llm = FakeLLM(["<pass>", "<pass>", "<pass>"])
+    out = harness.run_turn("x", [], system_prompt="SYS", llm=llm,
+                           call_tool=lambda n, a: {}, is_current=_always_current,
+                           must_answer=True)
+    assert out == "<pass>" and len(llm.calls) == 3
+
+
+def test_a_pass_when_the_tool_rounds_ran_out_is_asked_for_the_answer():
+    """Two calls that found nothing, then "<pass>" to the last, tool-free ask
+    (the real model, "Do I need an umbrella tomorrow?", eval 2026-12-17)."""
+    call = '<tool_call>{"name": "weather", "arguments": {}}</tool_call>'
+    llm = FakeLLM([call, call, "<pass>", "I couldn't get tomorrow's forecast."])
+    out = harness.run_turn("Do I need an umbrella tomorrow?", [], system_prompt="SYS",
+                           llm=llm, call_tool=lambda n, a: {"now": "overcast"},
+                           is_current=_always_current, max_tool_iters=2)
+    assert out == "I couldn't get tomorrow's forecast."
+    assert llm.calls[3][-1] == {"role": "user", "content": harness._ANSWER_NOTE}
+
+
+def test_a_second_pass_to_his_own_name_gets_the_last_ask_too():
+    llm = FakeLLM(["<pass>", "<pass>", "Sorry, who?"])
+    out = harness.run_turn("x", [], system_prompt="SYS", llm=llm,
+                           call_tool=lambda n, a: {}, is_current=_always_current,
+                           must_answer=True)
+    assert out == "Sorry, who?" and len(llm.calls) == 3

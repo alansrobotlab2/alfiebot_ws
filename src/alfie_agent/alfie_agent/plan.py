@@ -77,8 +77,8 @@ _AND_RE = re.compile(r"\s*,?\s+and\s+(?:then\s+)?|\s*,\s*(?:then\s+)?", re.I)
 
 
 def _split_compound(text):
-    """"come back and report what's there" -> two steps. Only after a move (the
-    step ends when the move does, so what follows would be lost): in "tell
+    """Split "come back and report what's there" into two steps. Only after a
+    move (the step ends when the move does, so what follows would be lost): in "tell
     Danny to come and eat" or "pick it up and throw it away" the "and" belongs
     to the step."""
     m = _AND_RE.search(text)

@@ -20,3 +20,14 @@ if not _has_registry():
     # drop it so the source package is the one imported.
     sys.modules.pop("alfie_gr00t", None)
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "alfie_gr00t"))
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _no_real_attempt_log(tmp_path, monkeypatch):
+    """A test that runs a GR00T task step on fakes must not write to the real
+    ~/alfie_logs/groot_attempts.jsonl (the list of runs to correct in VR)."""
+    from alfie_agent import body
+    monkeypatch.setattr(body, "ATTEMPT_LOG", str(tmp_path / "groot_attempts.jsonl"))

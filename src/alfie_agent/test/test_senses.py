@@ -21,8 +21,10 @@ class World:
             announce=lambda t, listen=False, urgent=False: self.said.append((t, listen, urgent)),
             idle=lambda: self._idle, look=self.looks.append,
             where=lambda: (self.pose, self.places, None) if self.pose else None,
-            come=lambda c: (self.came.append(c), {'ok': True} if self.come_ok else {'error': 'x'})[1],
-            ask=lambda q, s: (self.asked.append(q), self.answers.pop(0) if self.answers else '')[1],
+            come=lambda c: (self.came.append(c),
+                            {'ok': True} if self.come_ok else {'error': 'x'})[1],
+            ask=lambda q, s: (self.asked.append(q),
+                              self.answers.pop(0) if self.answers else '')[1],
             notify=self.pushed.append, log=lambda m: None, wave_action=wave_action,
             ack=lambda: self.acks.append(self.now),
             clock=lambda: self.now)

@@ -13,6 +13,10 @@ there too, next to the state they read, so the LLM can't talk its way past them.
 
 _reset = None
 
+# Clearing the e-stop lets everything move again: refused, like the tools that
+# move him, once web content has entered the turn (tools.guard).
+MOTION_TOOLS = frozenset({"clear_estop"})
+
 
 def configure(reset=None):
     """Wire the tool to the ROS side. ``reset() -> result dict|error``."""

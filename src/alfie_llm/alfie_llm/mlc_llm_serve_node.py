@@ -44,7 +44,14 @@ class MLCLLMServeNode(Node):
             'model_lib', 'dist/qwen4-35B-A3B-q4f16_1-dt/lib.so').value
         self.device = self.declare_parameter('device', 'cuda:0').value
         self.mode = self.declare_parameter('mode', 'interactive').value
-        self.host = self.declare_parameter('host', '0.0.0.0').value
+        # Local only. The server has no authentication, and with --enable-debug
+        # (below) a request can pin a system prompt, which uses up the one
+        # working sequence slot for good: before 2026-12-17 it listened on
+        # every interface, so any machine on the LAN or the tailnet could talk
+        # to the model or wedge it. The agent and the evals use localhost. To
+        # serve other machines again, set host to '0.0.0.0' in
+        # bringup_agent.launch.py (and think about who can reach port 8000).
+        self.host = self.declare_parameter('host', '127.0.0.1').value
         self.port = int(self.declare_parameter('port', 8000).value)
         # Memory-footprint tuning: cap the KV-cache context and hold the GPU memory
         # pool to a fraction of VRAM.

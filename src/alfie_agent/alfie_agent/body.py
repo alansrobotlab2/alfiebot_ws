@@ -18,7 +18,9 @@ never spins.
   * **GR00T** — drives the groot_client's existing control topics:
     ``groot_client/task_description`` (String) then ``groot_client/activate``
     (Bool), and reads ``groot_client/status``. ``stop_all`` (the hard-wired
-    stop path) deactivates it.
+    stop path) deactivates it, whatever the status last said: the client
+    ignores a deactivate while idle, and a status that stopped coming is no
+    proof that the policy stopped.
   * **Skills** — ``run_skill(plan)`` runs a plan built by ``skills.resolve``
     from the task registry (alfie_gr00t config/tasks.yaml) on a worker thread:
     start pose, then ``rounds`` x the plan's steps. Each step is one trained
@@ -39,8 +41,14 @@ never spins.
     (``plan_step``), so a wave or a timer can't cut in between two of them, and
     ``stop_all``, the e-stop and a VR takeover end the whole plan. A trained
     task that ends holding something keeps hold of it for the next step.
+  * **Holding** — ``start_hold`` keeps the arms and back where they are on
+    the mux's ``hold`` source (an item in hand) until ``release_hold`` or the
+    e-stop. While the mux (``mux/state``) says an operator drives an arm or
+    the back (VR, servotool, the gesture editor), the hold follows it, so it
+    stays where the operator leaves it.
   * **Timers** — ``timer`` tool countdowns; ``announce(text)`` speaks when one
-    fires.
+    fires. A repeating one keeps its schedule: the next time is counted from
+    when it was due, not from when it ran.
   * **Activity** — every task records what started it (``origin``: who asked,
     a wave, a timer), and ends, stops, policy runs started from outside, watch
     sightings and timer firings go into a short event log. ``activity()`` is
@@ -81,13 +89,30 @@ BACK_TOL = 0.02
 BACK_VEL, BACK_ACCEL = 0.2, 0.1   # as the client / VR teleop; start poses come
 #                                   from the task registry (22D order below)
 POSE_TOL = 0.05
+GRIP_TOL = 0.1
+# A start pose not reached in time: up to this many times a joint's tolerance
+# off he starts anyway (and says so in the log); further off he does not start.
+POSE_GIVE_UP = 3.0
+# Servo order of RobotLowState (arms, grippers, head) by name, for messages.
+_NAME22 = {i: name.replace("_", " ") for name, i in task_registry.JOINTS.items()}
+POSE_JOINTS = [_NAME22[7 + i] for i in range(15)]
 # A client that was just activated may be busy connecting; don't call it gone
 # before this (its status is 1 Hz and activation can block it).
 ACTIVATE_GRACE_S = 10.0
+# A status that said "active" and then stopped coming: the policy may still be
+# running this long after the last one (groot_maybe_active).
+GROOT_UNSURE_S = 20.0
 # (speed rad/s, accel rad/s^2, torque raw), as ab_trial.py
 ARM_CFG, GRIP_CFG, HEAD_CFG = (0.8, 3.0, 1000.0), (2.0, 8.0, 200.0), (1.0, 3.0, 500.0)
 GRIP_SQUEEZE = 0.15     # hold: grippers this much more closed than measured
+# The hold outranks these mux sources; any other owner of an arm or the back
+# while he holds is an operator (vr, tool, editor, init), and the hold follows.
+BELOW_HOLD = ("groot", "gesture", "idle")
+MUX_STALE_S = 3.0       # mux/state comes every second; older than this says nothing
 WATCH_S = 4 * 3600.0    # a "tell me when you see ..." lasts this long
+# One line per GR00T attempt inside an errand (_log_attempt); '' = not kept.
+# The tests point it away from the real one (test/conftest.py).
+ATTEMPT_LOG = "~/alfie_logs/groot_attempts.jsonl"
 # Being handed something (reach_out, close_hand), right gripper: 0 open, ~0.78
 # closed on nothing. It closes in small steps and stops where it lags behind.
 GRIP_STEP, GRIP_STEP_S, GRIP_STALL, GRIP_SHUT, GRIP_EMPTY = 0.04, 0.1, 0.15, 0.78, 0.70
@@ -97,6 +122,16 @@ LATE_S = 120.0          # a timer this overdue after a restart was missed
 MISSED_AFTER_S = 30.0   # say so once the rest of the stack (TTS) is up
 LEARNED_OFF = ("switched off (the GR00T client isn't running). Normal, not a fault: only "
                "picking things up needs it; your head, gestures and driving don't")
+
+
+class _PoseError(Exception):
+    """The start pose was not reached; the text says which joint is how far off."""
+
+
+def _next_due(due, every_s, now):
+    """When a repeating timer that was due at ``due`` comes next: the first
+    ``due + k * every_s`` after ``now``, so a late run doesn't move the rest."""
+    return due + max(1, math.floor((now - due) / every_s) + 1) * every_s
 
 
 class Body:
@@ -119,6 +154,9 @@ class Body:
         self._detect = None                  # nanoowl, for errands that look for things
         self._hold = None                    # {"stop": Event, "grip": [l, r]} while holding
         self.notifier = None                 # (text) -> None: push to the user's phone
+        # Eyes for the errand steps see / glance, set by agent_node:
+        self.picture = None                  # () -> JPEG bytes of the view now, or None
+        self.vision = None                   # (question, [jpeg], cancelled) -> answer | None
         self.skill_runner = None             # (name, args) -> result, set by tools/robot.py
         self.hold_pubs = [
             node.create_publisher(ArmCmd, 'cmd/left_arm/hold', QoSProfile(
@@ -139,6 +177,11 @@ class Body:
         node.create_subscription(HeadState, 'low/headstate', self._on_head, state_qos)
         node.create_subscription(RobotLowState, 'robotlowstate', self._on_low, state_qos)
         node.create_subscription(JetsonState, 'low/jetsonstate', self._on_jetson, state_qos)
+        # Who drives what (command_mux: latched, repeated every second).
+        self._mux = None              # (monotonic, {subsystem: source or None})
+        node.create_subscription(String, 'mux/state', self._on_mux, QoSProfile(
+            depth=1, reliability=ReliabilityPolicy.RELIABLE,
+            history=HistoryPolicy.KEEP_LAST, durability=DurabilityPolicy.TRANSIENT_LOCAL))
 
         # --- head ---
         cmd_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
@@ -186,7 +229,9 @@ class Body:
 
         # --- timers ---
         self._timers = {}             # label -> monotonic deadline
-        self._timer_jobs = {}         # label -> {"skill", "args", "every_s", "retries"}
+        # label -> {"skill", "args", "every_s", "retries"}, and while a busy
+        # retry waits "due": when the run it retries was due (monotonic)
+        self._timer_jobs = {}
         self._timer_says = {}         # label -> what to remind of, instead of "... is done"
         self._timers_path = os.path.expanduser(timers_path) if timers_path else None
         self._missed = []             # what went by while he was off, said once he can talk
@@ -209,6 +254,15 @@ class Body:
     def _on_jetson(self, msg):
         with self._lock:
             self._jetson = (time.monotonic(), msg)
+
+    def _on_mux(self, msg):
+        try:
+            owners = json.loads(msg.data).get("owners")
+        except (ValueError, AttributeError):
+            return
+        if isinstance(owners, dict):
+            with self._lock:
+                self._mux = (time.monotonic(), owners)
 
     @staticmethod
     def _fresh(entry):
@@ -628,7 +682,7 @@ class Body:
                 {"error": "the plan was stopped"}
         if self.plan_running():
             return {"error": "already doing a task: working through a plan. To change it, "
-                             "call plan (add, skip or cancel)"}
+                             "call plan (add, skip or cancel)", "busy": True}
         return None
 
     def _note_step(self, task):
@@ -678,7 +732,9 @@ class Body:
             else "is done"))
 
     def _start_refusal(self):
-        """Why a task can't start now, as an error dict, or None."""
+        """Why a task can't start now, as an error dict, or None. ``busy``
+        marks the ones that pass by themselves: something else is running
+        (a timer's skill is then tried again, see _run_job)."""
         if self._estopped():
             return {"error": "the e-stop is engaged; it has to be cleared first"}
         with self._lock:
@@ -688,9 +744,10 @@ class Body:
             return {"error": "the GR00T policy client isn't running "
                              "(launch with launch_groot:=true)"}
         if running is not None:
-            return {"error": f"already doing a task: {running['description']}"}
+            return {"error": f"already doing a task: {running['description']}", "busy": True}
         if groot.get("state") not in ("IDLE",):
-            return {"error": f"the policy client is {groot.get('state')}, not idle"}
+            return {"error": f"the policy client is {groot.get('state')}, not idle",
+                    **({"busy": True} if groot.get("state") in ("ACTIVE", "CONNECTING") else {})}
         return None
 
     def task_stop(self, why="stopped"):
@@ -849,7 +906,8 @@ class Body:
                 "origin": self._origin(origin)}
         with self._lock:
             if self._task is not None:
-                return {"error": f"already doing a task: {self._task['description']}"}
+                return {"error": f"already doing a task: {self._task['description']}",
+                        "busy": True}
             self._task = task
         # In a plan, what it picked up is for the steps that follow.
         task["keep"] = self._note_step(task) and steps[-1].get("holds_object") \
@@ -917,10 +975,12 @@ class Body:
         return s
 
     def _hold_pose(self, task, pose, seconds, until_settled):
-        """Publish a start pose at 50 Hz; False if cancelled."""
+        """Publish a start pose at 50 Hz. False if cancelled; else True, or
+        with ``until_settled`` True once he is there and None if the time ran
+        out first."""
         msgs = self._pose_msgs(pose)
         target = list(pose["left_arm"]) + list(pose["right_arm"]) + list(pose["head"])
-        tol = [0.1 if i in (5, 11) else POSE_TOL for i in range(15)]
+        tol = [GRIP_TOL if i in (5, 11) else POSE_TOL for i in range(15)]
         end = time.monotonic() + seconds
         settled = None
         while time.monotonic() < end:
@@ -940,11 +1000,35 @@ class Body:
                 else:
                     settled = None
             task["cancel"].wait(0.02)
-        return not task["cancel"].is_set()
+        if task["cancel"].is_set():
+            return False
+        return None if until_settled else True
 
-    def _pose_reset(self, task, pose):
+    def _pose_off(self, pose):
+        """The joint furthest from ``pose`` for its tolerance: (error in
+        tolerances, name, error, unit); (inf, why, None, None) when the joints
+        aren't reporting."""
+        with self._lock:
+            low = self._low_state[1] if self._fresh(self._low_state) else None
+        if low is None or len(low.servo_state) < 15:
+            return math.inf, "the arms aren't reporting their position", None, None
+        target = list(pose["left_arm"]) + list(pose["right_arm"]) + list(pose["head"])
+        back = abs(float(low.back_state.current_position) - float(pose["back"]))
+        worst = (back / BACK_TOL, "back", back, "m")
+        for i, want in enumerate(target):
+            err = abs(float(low.servo_state[i].current_location) - float(want))
+            tol = GRIP_TOL if i in (5, 11) else POSE_TOL
+            if err / tol > worst[0]:
+                worst = (err / tol, POSE_JOINTS[i], err, "rad")
+        return worst
+
+    def _pose_reset(self, task, pose, what=None):
         """Deactivate the client and move back, arms and head to a start pose
-        (the back too: a stopped client used to drop it to 0)."""
+        (the back too: a stopped client used to drop it to 0). True once
+        there, False if cancelled. Not there when the time is up: a little
+        off (within POSE_GIVE_UP tolerances) he goes on and notes it; further
+        off raises _PoseError, and the policy is not started from there.
+        ``what``: the task this is the start of, for that note."""
         self._stage(task, "start pose")
         if not self._live(task, self.activate_pub, Bool(data=False)):
             return False
@@ -959,7 +1043,23 @@ class Body:
             if res.get("seconds"):
                 if task["cancel"].wait(float(res["seconds"]) + 0.2):
                     return False
-        return self._hold_pose(task, pose, self.pose_timeout_s, until_settled=True)
+        got = self._hold_pose(task, pose, self.pose_timeout_s, until_settled=True)
+        if got is not None:
+            return got
+        ratio, joint, err, unit = self._pose_off(pose)
+        if ratio <= 1.0:               # there, only never still for long enough
+            return True
+        if err is None:
+            raise _PoseError(f"I couldn't get into the start pose ({joint})")
+        if ratio > POSE_GIVE_UP:
+            raise _PoseError(f"I couldn't get into the start pose "
+                             f"({joint} is {err:.2f} {unit} off)")
+        what = what or task["description"]
+        self.node.get_logger().warn(
+            f'{what}: start pose not reached in {self.pose_timeout_s:.0f} s, '
+            f'{joint} is {err:.3f} {unit} off; starting anyway')
+        self._event(f"started {what} off its start pose ({joint} {err:.2f} {unit} off)")
+        return True
 
     def _run_stage(self, task, step, activate):
         """Run one GR00T task until the client reports it done.
@@ -1002,6 +1102,8 @@ class Body:
     def _mission(self, task):
         try:
             msg = self._run_plan(task)
+        except _PoseError as e:
+            msg = f"I stopped {task['description']}: {e}."
         except Exception as e:   # noqa: BLE001 - never leave the client running
             self.node.get_logger().error(f'{task["description"]} crashed: {e!r}')
             msg = "Something went wrong, so I stopped."
@@ -1037,7 +1139,10 @@ class Body:
             return template.format(count=task["done"], round=rnd, rounds=rounds,
                                    step=(step or {}).get("id", "").replace("_", " "))
 
-        if not self._pose_reset(task, steps[0]["pose"]):
+        def named(step):
+            return step["id"].replace("_", " ")
+
+        if not self._pose_reset(task, steps[0]["pose"], named(steps[0])):
             return None
         active = False
         for rnd in range(1, rounds + 1):
@@ -1061,7 +1166,7 @@ class Body:
                             # Nothing in hand: safe to start the next step fresh
                             if not last_step:
                                 nxt = steps[(i + 1) % len(steps)]
-                                if not self._pose_reset(task, nxt["pose"]):
+                                if not self._pose_reset(task, nxt["pose"], named(nxt)):
                                     return None
                             active = False
                         break
@@ -1070,7 +1175,7 @@ class Body:
                                       or "I couldn't finish {step}, so I stopped.",
                                       step, rnd)
                     log.warn(f"{step['id']} timed out; resetting and retrying")
-                    if not self._pose_reset(task, step["pose"]):
+                    if not self._pose_reset(task, step["pose"], named(step)):
                         return None
                     active = False
             with self._lock:
@@ -1104,14 +1209,21 @@ class Body:
         if self._estopped():
             return {"error": "the e-stop is engaged; it has to be cleared first"}
         if self.groot_active():
-            return {"error": "the GR00T policy is running; stop it first"}
+            return {"error": "the GR00T policy is running; stop it first", "busy": True}
         if (refusal := self._plan_refusal()):
             return refusal
         with self._lock:
             running = self._task
         if running is not None:
-            return {"error": f"already doing a task: {running['description']}"}
+            return {"error": f"already doing a task: {running['description']}", "busy": True}
         kinds = [next(iter(st)) for st in plan["steps"]]
+        # see / glance with no eyes: say so now, not after the drive there
+        # (after a spot its report stands in, so that errand still runs).
+        looks = [k for k in kinds if k in ("see", "glance", "spot", "patrol")]
+        if looks and looks[0] in ("see", "glance") and \
+                (self.picture is None or self.vision is None):
+            return {"error": "I can't go and look right now: my eyes aren't connected "
+                             "to the model that sees"}
         if "take" in kinds and self.holding():
             return {"error": "I'm already holding something; say 'let go' first"}
         if "hand_over" in kinds and "hold" not in kinds and not self.holding():
@@ -1149,7 +1261,8 @@ class Body:
                 "origin": self._origin(origin, ctx.get("caller"))}
         with self._lock:
             if self._task is not None:
-                return {"error": f"already doing a task: {self._task['description']}"}
+                return {"error": f"already doing a task: {self._task['description']}",
+                        "busy": True}
             self._task = task
         self._note_step(task)
         self.stop_head()
@@ -1165,24 +1278,29 @@ class Body:
 
     def _errand(self, task, ctx):
         act, ok = _ErrandAct(self, task), False
+        kinds = [next(iter(s)) for s in task["plan"]["steps"]]
         try:
             runner = errand.ErrandRunner(self.nav, self.eyes, act)
             msg = runner.run(task["plan"], ctx)
             origin, ok = runner.origin, errand.went_ok(task["plan"], runner.outcome)
+            task["saw"] = runner.saw       # its words hold what the vision model wrote
         except Exception as e:   # noqa: BLE001 - the robot must not be left driving
             self.node.get_logger().error(f'{task["description"]} crashed: {e!r}')
             msg, origin = "Something went wrong, so I stopped.", None
         finally:
             act.release_head()
-        # "Come back" after a small move still means back from the last errand.
+        # "Come back" means back from the last errand that drove somewhere: a
+        # small move, taking or letting go of something, a no-go zone leave it be.
         if origin is not None and task["plan"]["name"] != "go_back" and \
-                any(next(iter(s)) != "nudge" for s in task["plan"]["steps"]):
+                any(k in errand.MOVING for k in kinds):
             self._last_origin = origin
             if self.plan_running() and self.plan.origin is None:
                 self.plan.origin = origin      # he didn't know where he was before
         with self._lock:
             self._reply_wait = None
-        if self.groot_active() and not self.task_running_other(task):
+        # A task step leaves the client active. Stood down whatever its status
+        # last said: one that stopped coming is how such a step can fail.
+        if ("task" in kinds or self.groot_active()) and not self.task_running_other(task):
             self.activate_pub.publish(Bool(data=False))
         if msg is None:          # cancelled: task_stop already said why
             return
@@ -1247,7 +1365,14 @@ class Body:
         if entry is None:
             return f"I wasn't trained to {task_id.replace('_', ' ')}"
         step = dict(entry, pose=tasks.start_pose(entry))
-        if not self._pose_reset(task, step["pose"]):
+        try:
+            return self._errand_attempts(task, task_id, step)
+        except _PoseError as e:        # (the errand's end stands the client down)
+            return str(e)
+
+    def _errand_attempts(self, task, task_id, step):
+        name = task_id.replace("_", " ")
+        if not self._pose_reset(task, step["pose"], name):
             return None
         active = False
         for attempt in range(1, step["attempts"] + 1):
@@ -1265,10 +1390,10 @@ class Body:
             if self._accepts_timeout(step):
                 return "ok"
             if attempt < step["attempts"]:
-                if not self._pose_reset(task, step["pose"]):
+                if not self._pose_reset(task, step["pose"], name):
                     return None
                 active = False
-        return f"I couldn't {task_id.replace('_', ' ')}"
+        return f"I couldn't {name}"
 
     def _log_attempt(self, task, task_id, attempt, res, t0):
         """One line per GR00T attempt inside an errand, for the training data:
@@ -1284,8 +1409,10 @@ class Body:
         line = {"t": round(t0, 1), "duration_s": round(time.time() - t0, 1),
                 "errand": task["description"], "task": task_id, "attempt": attempt,
                 "result": res, "place": place}
+        if not ATTEMPT_LOG:
+            return
         try:
-            path = os.path.expanduser("~/alfie_logs/groot_attempts.jsonl")
+            path = os.path.expanduser(ATTEMPT_LOG)
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "a") as f:
                 f.write(json.dumps(line) + "\n")
@@ -1334,6 +1461,33 @@ class Body:
         self.node.get_logger().warn(f'holding: grippers {grip[0]:.2f} / {grip[1]:.2f}')
         return "ok"
 
+    def _hold_yield(self, hold):
+        """While someone above the hold drives an arm or the back (the mux
+        says who), hold it where it is now: once they let go it stays where
+        they left it instead of going back to where the hold began. The
+        gripper squeezes as in start_hold. Nothing changes while the mux says
+        nothing (never heard, or not lately)."""
+        with self._lock:
+            mux = self._mux[1] if self._mux is not None and \
+                time.monotonic() - self._mux[0] < MUX_STALE_S else None
+            low = self._low_state[1] if self._fresh(self._low_state) else None
+        if mux is None or low is None:
+            return
+
+        def theirs(part):
+            owner = mux.get(part)
+            return owner is not None and owner != "hold" and owner not in BELOW_HOLD
+
+        joints, grip = list(hold["joints"]), list(hold["grip"])
+        for side, (part, first) in enumerate((("left_arm", 0), ("right_arm", 6))):
+            if theirs(part):
+                at = [float(low.servo_state[first + i].current_location) for i in range(6)]
+                joints[first:first + 6] = at
+                grip[side] = at[5] + GRIP_SQUEEZE if at[5] > 0.1 else at[5]
+                hold["joints"], hold["grip"] = joints, grip
+        if theirs("back"):
+            hold["back"] = float(low.back_state.current_position)
+
     def _hold_loop(self, hold):
         while not hold["stop"].wait(0.02):
             if self._estopped():
@@ -1346,6 +1500,7 @@ class Body:
                 if not hold.get("empty"):
                     self._event("dropped what you were holding, because the e-stop engaged")
                 return
+            self._hold_yield(hold)
             j, g = hold["joints"], hold["grip"]
             arms = []
             for side, grip in ((j[0:5], g[0]), (j[6:11], g[1])):
@@ -1413,6 +1568,13 @@ class Body:
         end = time.monotonic() + REACH_TIMEOUT_S
         while time.monotonic() < end:
             if cancelled():
+                # Stopped on the way out: the arm and the back stay where they
+                # are this moment (put_away then opens the hand and lets go).
+                with self._lock:
+                    low = self._low_state[1]
+                hold["joints"] = hold["joints"][:6] + [
+                    float(low.servo_state[6 + i].current_location) for i in range(5)] + [0.0]
+                hold["back"] = float(low.back_state.current_position)
                 return None
             with self._lock:
                 low, mine = self._low_state[1], self._hold is hold
@@ -1528,18 +1690,34 @@ class Body:
         return bool(groot) and (bool(groot.get("active"))
                                 or groot.get("state") in ("ACTIVE", "CONNECTING"))
 
+    def groot_maybe_active(self):
+        """The policy client is running, or may be: its last status said so
+        and none has come since, for up to GROOT_UNSURE_S. For the stop path,
+        where a status that stopped coming must not read as "nothing to stop"."""
+        with self._lock:
+            entry = self._groot
+        if entry is None or time.monotonic() - entry[0] >= GROOT_UNSURE_S:
+            return False
+        return bool(entry[1].get("active")) or entry[1].get("state") in ("ACTIVE", "CONNECTING")
+
     def stop_all(self, why="stopped by voice"):
         """Stop the task, any GR00T run (whoever started it) and any head
         motion: the hard-wired stop path (no LLM) and the ``task`` tool's
         stop. Ends the plan he is working through, also between two steps.
-        Holding, watches and timers are left alone: they don't move."""
+        Holding, watches and timers are left alone: they don't move.
+
+        The policy client is always told to stop (it ignores that while
+        idle); "policy" is in the answer when it was, or may have been,
+        running."""
         stopped = ["plan"] if self.end_plan(why) else []
+        policy = self.groot_maybe_active()
         if self.task_running():
             self.task_stop(why)
             stopped.append("task")
-        elif self.groot_active():
+        else:
             self.activate_pub.publish(Bool(data=False))
-            stopped.append("policy")
+            if policy:
+                stopped.append("policy")
         if self.stop_head():
             stopped.append("head")
         self.stop_gestures()
@@ -1559,9 +1737,14 @@ class Body:
         if every_s is not None and float(every_s) < 60:
             return {"error": "repeats can be every minute at most"}
         with self._lock:
-            if label in self._timers:
-                label = f"{label} {len(self._timers) + 1}"
+            if label in self._timers:              # "tea", "tea 2", "tea 3": the first free
+                n = 2
+                while f"{label} {n}" in self._timers:
+                    n += 1
+                label = f"{label} {n}"
             self._timers[label] = time.monotonic() + seconds
+            self._timer_jobs.pop(label, None)      # (left by an earlier one of this name)
+            self._timer_says.pop(label, None)
             if skill or every_s:
                 self._timer_jobs[label] = {"skill": skill, "args": dict(args or {}),
                                            "every_s": float(every_s) if every_s else None,
@@ -1590,7 +1773,10 @@ class Body:
             if not self._timers:
                 return {"error": "no timers are running"}
             if label:
-                match = [k for k in self._timers if label.lower() in k.lower()]
+                # The one called exactly that, else the only one with it in its name.
+                want = " ".join(label.lower().split())
+                match = [k for k in self._timers if k.lower() == want] or \
+                    [k for k in self._timers if want in k.lower()]
                 if len(match) != 1:
                     return {"error": f"{len(match)} timers match '{label}'"}
                 key = match[0]
@@ -1621,11 +1807,20 @@ class Body:
             for k in due:
                 job = self._timer_jobs.get(k)
                 says[k] = self._timer_says.get(k)
+                # A repeating one keeps its schedule: the next time is counted
+                # from when this run was due, not from now or from a busy retry.
+                base = job.pop("due", None) if job is not None else None
+                if base is None:
+                    base = self._timers[k]
                 if job is not None and job["skill"]:
-                    jobs[k] = self._timer_jobs.pop(k)
-                    del self._timers[k]
+                    jobs[k] = dict(job, due=base)
+                    if job["every_s"]:                 # stays armed whatever the run does
+                        self._timers[k] = _next_due(base, job["every_s"], now)
+                        job["retries"] = 0
+                    else:
+                        del self._timers[k], self._timer_jobs[k]
                 elif job is not None:                  # a reminder that repeats
-                    self._timers[k] = now + job["every_s"]
+                    self._timers[k] = _next_due(base, job["every_s"], now)
                 else:
                     del self._timers[k]
                     self._timer_says.pop(k, None)
@@ -1646,12 +1841,17 @@ class Body:
         if self._timers_path is None or self._timers_wait:   # the old ones aren't in yet
             return
         offset = time.time() - time.monotonic()
+
+        def row(label, at):
+            job = self._timer_jobs.get(label) or {}
+            out = {"label": label, "at": at + offset, "remind": self._timer_says.get(label),
+                   **{f: job.get(f) for f in ("skill", "args", "every_s")}}
+            if job.get("due") is not None:     # a busy retry: its place in the schedule
+                out["base"] = job["due"] + offset
+            return out
         with self._lock:
-            data = {"saved": time.time(), "timers": [
-                {"label": k, "at": v + offset, "remind": self._timer_says.get(k),
-                 **{f: (self._timer_jobs.get(k) or {}).get(f)
-                    for f in ("skill", "args", "every_s")}}
-                for k, v in self._timers.items()]}
+            data = {"saved": time.time(),
+                    "timers": [row(k, v) for k, v in self._timers.items()]}
             try:
                 os.makedirs(os.path.dirname(self._timers_path) or ".", exist_ok=True)
                 tmp = f"{self._timers_path}.tmp"
@@ -1677,17 +1877,21 @@ class Body:
                 return
             for it in items:
                 label, at, every = str(it["label"]), float(it["at"]), it.get("every_s")
+                base = it.get("base")          # a busy retry was waiting: see _save_timers
                 if wall - at > LATE_S:
                     self._missed.append(_missed_line(label, at, it))
                     if not every:
                         continue
-                    at += math.ceil((wall - at) / float(every)) * float(every)
+                    due = float(base) if base is not None else at
+                    at, base = due + math.ceil((wall - due) / float(every)) * float(every), None
+                job = {"skill": it.get("skill"), "args": dict(it.get("args") or {}),
+                       "every_s": float(every) if every else None, "retries": 0}
+                if base is not None and every:
+                    job.update(retries=1, due=mono + float(base) - wall)
                 with self._lock:
                     self._timers.setdefault(label, mono + at - wall)
                     if it.get("skill") or every:
-                        self._timer_jobs.setdefault(label, {
-                            "skill": it.get("skill"), "args": dict(it.get("args") or {}),
-                            "every_s": float(every) if every else None, "retries": 0})
+                        self._timer_jobs.setdefault(label, job)
                     if it.get("remind"):
                         self._timer_says.setdefault(label, str(it["remind"]))
         except (OSError, ValueError, KeyError, TypeError) as e:
@@ -1699,23 +1903,30 @@ class Body:
 
     def _run_job(self, label, job):
         """A timer that runs a skill: retried every minute (up to 10 times)
-        while another task is running; re-armed when it repeats."""
+        while something else is running (a refusal marked ``busy``). One that
+        repeats was armed again when it fired (_timer_tick), so nothing that
+        happens here can lose it, and a retry keeps ``due``, its place in the
+        schedule."""
         runner = self.skill_runner
         origin = _went_off(label)
-        res = runner(job["skill"], job["args"], origin) if runner \
-            else {"error": "skills not loaded"}
-        busy = "already doing a task" in str(res.get("error", ""))
+        try:
+            res = runner(job["skill"], job["args"], origin) if runner \
+                else {"error": "skills not loaded"}
+        except Exception as e:   # noqa: BLE001 - this thread would die telling nobody
+            self.node.get_logger().error(f'timer {label}: {job["skill"]} crashed: {e!r}')
+            res = {"error": "something went wrong when I started it"}
+        if not isinstance(res, dict):
+            res = {}
+        busy = bool(res.get("busy")) or "already doing a task" in str(res.get("error", ""))
         with self._lock:
-            if busy and job["retries"] < 10:
-                job["retries"] += 1
+            # (a repeating one cancelled while this ran stays cancelled)
+            retry = busy and job["retries"] < 10 and \
+                (not job["every_s"] or label in self._timer_jobs)
+            if retry:
                 self._timers[label] = time.monotonic() + 60.0
-                self._timer_jobs[label] = job
-            elif job["every_s"]:
-                self._timers[label] = time.monotonic() + job["every_s"]
-                self._timer_jobs[label] = dict(job, retries=0)
-            retry = self._timer_jobs.get(label) is job
-        self._save_timers()
+                self._timer_jobs[label] = dict(job, retries=job["retries"] + 1)
         if retry:
+            self._save_timers()
             return
         if "error" in res:
             self._event(f"the {label} timer couldn't start {job['skill']}: {res['error']}")
@@ -1825,6 +2036,28 @@ class _ErrandAct:
     def notify(self, text):
         if self.body.notifier is not None:
             self.body.notifier(text)
+
+    def picture(self):
+        """The view now as JPEG bytes, or None."""
+        take = self.body.picture
+        if take is None:
+            return None
+        try:
+            return take() or None
+        except Exception as e:   # noqa: BLE001 - no picture is an answer the step handles
+            self.log(f'no picture: {e!r}')
+            return None
+
+    def vision(self, question, jpegs):
+        """What the model that sees says about the pictures, or None."""
+        ask = self.body.vision
+        if ask is None or not jpegs:
+            return None
+        try:
+            return ask(question, list(jpegs), self.cancelled)
+        except Exception as e:   # noqa: BLE001
+            self.log(f'the model that sees failed: {e!r}')
+            return None
 
     def watch(self, who, kind, place):
         self.body._add_watch({"who": who, "place": place})

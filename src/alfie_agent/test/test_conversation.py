@@ -89,7 +89,8 @@ def test_sign_offs():
 
 def test_a_reply_that_says_he_is_lost():
     for text in ("Flip what? Happy to help, but I need a little more to go on.",
-                 "I'm not sure what you mean by \"flip\" or \"workers.\" Could you say a bit more?",
+                 "I'm not sure what you mean by \"flip\" or \"workers.\" "
+                 "Could you say a bit more?",
                  "I'm not quite following, sorry.", "They were absolutely what?",
                  "I don't know who \"he\" is.", "Could you clarify what you mean?",
                  "I’m not sure what you’re referring to.", "Were you talking to me?",

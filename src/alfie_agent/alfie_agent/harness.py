@@ -28,6 +28,11 @@ tool runs. ``on_tool(name)`` fires just before each tool executes.
 Pictures: a tool result may carry a JPEG (picture.py). It is taken out of the
 result before that is logged or sent, and follows the tool messages as a user
 message, the only role the server accepts pictures in.
+
+A cut-off call is never run: when the token cap ends a generation inside a
+``<tool_call>``, what there is of it still parses (a note that stops in the
+middle of a sentence), so the model is told it was cut off and asked again
+with a larger cap (``cut_off`` below).
 """
 import json
 import re
@@ -147,6 +152,26 @@ def parse_tool_calls(text, param_types=None):
     return calls
 
 
+def cut_off(raw):
+    """The index where a tool call the token cap cut short begins, or None.
+
+    Only a generation the server ended for length counts (``finish_reason`` on
+    llm_client's Completion): a call the model left unclosed on its own is
+    still read from its tail, as before.
+    """
+    if getattr(raw, "finish_reason", None) != "length":
+        return None
+    start = raw.rfind("<tool_call>")
+    if start < 0 or "</tool_call>" in raw[start:]:
+        return None
+    return start
+
+
+_CUT_OFF_ERROR = ("this call was cut off before it was complete (your reply ran out "
+                  "of length), so nothing was done. Make the call again; if it is "
+                  "long, make the content shorter")
+
+
 def strip_markup(text):
     """Strip <think> reasoning and <tool_call> blocks, leaving spoken text."""
     text = _THINK_RE.sub("", text)
@@ -170,12 +195,14 @@ class SpokenFilter:
     """
 
     _OPEN = ("<think>", "<tool_call>")
+    PASS = "<pass>"     # "not for me" (gate.PASS): never spoken
 
     def __init__(self):
         self._buf = ""
         self._state = "out"     # "out" | "think" | "tool"
         self._started = False   # emitted any non-whitespace yet
         self.saw_tool = False
+        self.passed = False     # the generation held a <pass>
 
     def feed(self, delta):
         self._buf += delta or ""
@@ -206,7 +233,9 @@ class SpokenFilter:
                 self._buf = rest[len("</think>"):]  # stray close: drop the tag
             elif rest.startswith("<tool_call>"):
                 self._state, self._buf, self.saw_tool = "tool", "", True
-            elif any(t.startswith(rest) for t in self._OPEN + ("</think>",)):
+            elif rest.startswith(self.PASS):
+                self._buf, self.passed = rest[len(self.PASS):], True
+            elif any(t.startswith(rest) for t in self._OPEN + ("</think>", self.PASS)):
                 self._buf = rest     # could still become a tag: wait
                 break
             else:
@@ -226,6 +255,35 @@ class SpokenFilter:
             if text:
                 self._started = True
         return text
+
+
+# "<pass>" (not for me) where it is no answer: after a tool ran, or to words
+# that began with his name. See run_turn.
+# It names the marker: the real model then answers all three eval cases it
+# had passed on (2026-12-17), each beginning "<pass>\n\nHmm, actually - ...",
+# which _answer and the SpokenFilter take out. With "staying silent is no
+# answer" instead it passed three times running on one of them.
+_ANSWER_NOTE = ("(That was said to you, so <pass> is no answer to it. Answer in "
+                "words now; if you could not find something out, say so.)")
+
+
+def _only_pass(raw):
+    rest = strip_markup(raw).replace(SpokenFilter.PASS, "")
+    return SpokenFilter.PASS in raw and not rest.strip(" \n\t.!,;:-\"'")
+
+
+def _answer(raw):
+    """A reply as it is recorded: the marker stays only when it is the whole
+    of it. Beside words it was never spoken (SpokenFilter), and left in the
+    history it would be copied."""
+    if SpokenFilter.PASS not in raw or _only_pass(raw):
+        return raw
+    return re.sub(r"\s*" + re.escape(SpokenFilter.PASS) + r"\s*", " ", raw).strip()
+
+
+_MOTION_REFUSAL = ("refused: movement is disabled for the rest of this turn "
+                   "because it read web or relayed content; ask the user to "
+                   "repeat the request")
 
 
 def _tool_result_messages(pairs):
@@ -322,8 +380,47 @@ def parse_summary(raw):
             facts = []
         return {"summary": str(obj.get("summary") or "").strip(),
                 "facts": [f for f in map(_parse_fact, facts) if f]}
-    # Fallback: no parseable JSON — keep the plain text as the summary.
+    # Not JSON: an unquoted summary, or one the token cap cut short. Take what
+    # it does hold rather than keeping the JSON text itself as the summary.
+    salvaged = _salvage_summary(text)
+    if salvaged is not None:
+        return salvaged
+    if text.lstrip().startswith(("{", "[")):
+        return {"summary": "", "facts": []}
     return {"summary": text.strip()[:400], "facts": []}
+
+
+_SUMMARY_VALUE_RE = re.compile(
+    r'"summary"\s*:\s*"?(.*?)(?:"?\s*,\s*"facts"\s*:|"?\s*\}\s*$|$)', re.DOTALL)
+_FACTS_START_RE = re.compile(r'"facts"\s*:\s*\[')
+
+
+def _salvage_summary(text):
+    """``{"summary", "facts"}`` out of a reply that is almost the JSON asked for:
+    the summary's text, and every fact that is a whole object. None if the
+    reply has no summary key at all."""
+    m = _SUMMARY_VALUE_RE.search(text)
+    if not m:
+        return None
+    summary = m.group(1).replace('\\"', '"').replace("\\n", " ").strip().strip('"').strip()
+    complete = bool(text[m.end(1):].strip())    # something follows the value
+    if not complete and summary:
+        # Cut short: keep whole sentences when there are any.
+        end = max(summary.rfind(". "), summary.rfind("? "), summary.rfind("! "))
+        summary = summary[:end + 1] if end > 0 else summary
+    facts = []
+    start = _FACTS_START_RE.search(text)
+    rest = text[start.end():] if start else ""
+    while rest:
+        blob = _extract_json_object(rest)
+        if blob is None:
+            break
+        try:
+            facts.append(json.loads(blob))
+        except json.JSONDecodeError:
+            pass
+        rest = rest[rest.find(blob) + len(blob):]
+    return {"summary": summary, "facts": [f for f in map(_parse_fact, facts) if f]}
 
 
 def _speakers_note(speakers, labelled=False):
@@ -362,7 +459,8 @@ def _transcript(turns):
     return "\n".join(lines), labelled
 
 
-def summarize(turns, llm, *, max_tokens=256, speakers=()):
+def summarize(turns, llm, *, max_tokens=512, speakers=(), is_current=None,
+              **llm_kwargs):
     """
     Summarize an episode's turns into ``{"summary", "facts"}`` via the LLM.
 
@@ -371,6 +469,9 @@ def summarize(turns, llm, *, max_tokens=256, speakers=()):
     whoever said them when the turns say so; otherwise ``speakers`` (the
     people identified in the episode) is all the summarizer is told, so facts
     are filed under the person rather than ``User``.
+
+    ``max_tokens``: 256 cut 2 of 186 logged summaries off inside the JSON.
+    ``llm_kwargs`` go to ``stream_completion`` (priority, preemptible).
     """
     convo, labelled = _transcript(turns)
     messages = [
@@ -378,8 +479,8 @@ def summarize(turns, llm, *, max_tokens=256, speakers=()):
         {"role": "user", "content": convo + "\n\n"
          + _speakers_note(speakers, labelled) + _SUMMARIZER_INSTR},
     ]
-    raw = llm.stream_completion(messages, is_current=lambda: True,
-                                max_tokens=max_tokens)
+    raw = llm.stream_completion(messages, is_current=is_current or (lambda: True),
+                                max_tokens=max_tokens, **llm_kwargs)
     if raw is None:
         return {"summary": "", "facts": []}
     return parse_summary(raw)
@@ -389,7 +490,8 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
              logger=None, max_tool_iters=4, max_tokens=None, on_text=None,
              on_tool=None, on_first_delta=None, taint_tools=frozenset(),
              motion_tools=frozenset(), tools=None, trace=None,
-             transcript=None, tainted=False):
+             transcript=None, tainted=False, guard=None, cut_off_max_tokens=800,
+             priority=None, pictures=None, must_answer=False):
     """
     Run one conversational turn, resolving any tool calls.
 
@@ -409,7 +511,19 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
     relayed answers) has returned in this turn, tools in ``motion_tools`` are
     refused for the rest of it — a page saying "start the task" must not move
     the robot. The user can simply ask again in a new turn. ``tainted``: the
-    message itself already holds such content.
+    message itself already holds such content. ``guard(name, arguments)`` ->
+    the refusal to give the model, or None, decides it per call instead (a
+    timer is fine, a timer that starts a skill is not; see tools.guard).
+
+    ``cut_off_max_tokens``: the cap for the rest of the turn once a tool call
+    was cut off by the normal one. ``priority``: passed to the LLM client.
+
+    ``pictures``: JPEGs (picture.prepare) that go with ``user_text``, what the
+    camera sees as it is said (picture.question).
+
+    ``must_answer``: ``<pass>`` ("not for me", prompt_builder's rule) is no
+    answer to these words (they began with his name): it is asked for one in
+    words, once. The same after a tool call, whoever spoke.
 
     ``tools`` (the specs given to the prompt builder) lets native-form string
     arguments stay strings; without it, values that parse as JSON are decoded.
@@ -436,16 +550,19 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
                 pass
     messages = ([{"role": "system", "content": system_prompt}]
                 + list(history)
-                + [{"role": "user", "content": user_text}])
+                + [picture.question(pictures, user_text) if pictures
+                   else {"role": "user", "content": user_text}])
 
     first_new = 1 + len(history)    # index of this turn's first message
     first = {"seen": False}
+    cap = {"max_tokens": max_tokens}
+    extra = {} if priority is None else {"priority": priority}
 
     def generate():
         """One streamed completion, its spoken text forwarded to ``on_text``."""
         if on_text is None and on_first_delta is None:
             return llm.stream_completion(messages, is_current=is_current,
-                                         max_tokens=max_tokens)
+                                         max_tokens=cap["max_tokens"], **extra)
         filt = SpokenFilter()
 
         def on_delta(piece):
@@ -459,7 +576,8 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
                     on_text(text)
 
         raw = llm.stream_completion(messages, is_current=is_current,
-                                    max_tokens=max_tokens, on_delta=on_delta)
+                                    max_tokens=cap["max_tokens"], on_delta=on_delta,
+                                    **extra)
         if raw is not None and on_text is not None:
             text = filt.flush()
             if text:
@@ -471,8 +589,9 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
     def record(raw):
         if transcript is not None:
             transcript["messages"] = ([dict(m) for m in messages[first_new:]]
-                                 + [{"role": "assistant", "content": raw}])
+                                      + [{"role": "assistant", "content": raw}])
             transcript["tainted"] = tainted
+    asked_again = acted = False
     for gen in range(max_tool_iters):
         if not is_current():
             return None
@@ -483,27 +602,58 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
             note('gen', i=gen, raw=None, s=round(time.monotonic() - t0, 3),
                  cancelled=True)
             return None  # cancelled mid-stream
+        finish = getattr(raw, "finish_reason", None)
         note('gen', i=gen, raw=raw, s=round(time.monotonic() - t0, 3),
-             prompt_tok=prompt_tok)
+             prompt_tok=prompt_tok,
+             **({"finish": finish} if finish not in (None, "stop") else {}))
         if logger:
             dt = time.monotonic() - t0
             logger(f"gen {gen}: {dt:.2f}s (prompt ~{prompt_tok} tok, "
                    f"out ~{approx_tokens(raw)} tok)")
 
-        calls = parse_tool_calls(raw, param_types)
+        cut = cut_off(raw)
+        if cut is None:
+            calls = parse_tool_calls(raw, param_types)
+        else:
+            # The calls before it are whole and run; the cut one is answered
+            # with an error, and the rest of the turn gets more room.
+            tail = _XML_FUNC_RE.search(raw[cut:])
+            calls = parse_tool_calls(raw[:cut], param_types) + [
+                {"name": tail.group(1) if tail else None, "arguments": {},
+                 "error": _CUT_OFF_ERROR}]
+            cap["max_tokens"] = max(cut_off_max_tokens, cap["max_tokens"] or 0)
+            if logger:
+                logger(f"tool call cut off by the token cap; not run "
+                       f"(cap now {cap['max_tokens']})")
+        if (not calls and (gen or must_answer) and not asked_again
+                and _only_pass(raw)):
+            # "Not for me" after doing what was asked, or to his own name
+            # (both seen with the real model, eval 2026-12-17: "Do I need an
+            # umbrella tomorrow?" -> weather -> <pass>, when the tool had
+            # nothing on tomorrow). The call, or the name, settled whom it was
+            # for: ask once for the answer, so it is not met with silence.
+            asked_again = True
+            if logger:
+                logger("a pass where an answer is due; asking for it")
+            messages.append({"role": "user", "content": _ANSWER_NOTE})
+            continue
+        if not calls and (acted or must_answer) and _only_pass(raw):
+            break   # ... and again: the last, tool-free ask below
         if not calls:
             if logger:
                 logger(f"turn done in {time.monotonic() - turn_t0:.2f}s "
                        f"({gen + 1} generation(s), no tool)" if gen == 0 else
                        f"turn done in {time.monotonic() - turn_t0:.2f}s "
                        f"({gen + 1} generation(s))")
+            raw = _answer(raw)
             record(raw)
             return strip_markup(raw)
 
         # Record the model's tool-call turn (trimmed, as Qwen4's template does
         # with history), then run the tools and feed back one `tool` message each.
         messages.append({"role": "assistant", "content": raw.strip()})
-        pairs, pictures = [], []
+        acted = True
+        pairs, shown, shown_note = [], [], picture.NOTE
         for call in calls:
             if not is_current():
                 return None
@@ -515,13 +665,14 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
                 continue
             if logger:
                 logger(f"tool call: {name}({call['arguments']})")
-            if tainted and name in motion_tools:
+            refusal = None
+            if tainted:
+                refusal = guard(name, call["arguments"]) if guard is not None else (
+                    _MOTION_REFUSAL if name in motion_tools else None)
+            if refusal:
                 if logger:
                     logger(f"refused {name}: web content entered this turn")
-                err = {"error": (
-                    "refused: movement is disabled for the rest of this turn "
-                    "because it read web or relayed content; ask the user to "
-                    "repeat the request")}
+                err = {"error": refusal}
                 note('refused', name=name, args=call['arguments'], result=err)
                 pairs.append((name, err))
                 continue
@@ -533,16 +684,18 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
             except Exception as e:  # tools shouldn't raise, but never crash a turn
                 result = {"error": f"tool {name} raised: {e}"}
             jpeg = result.pop(picture.KEY, None) if isinstance(result, dict) else None
+            note_text = result.pop(picture.NOTE_KEY, None) if isinstance(result, dict) else None
             if jpeg:
-                pictures.append(jpeg)
+                shown.append(jpeg)
+                shown_note = note_text or shown_note
             note('tool', name=name, args=call["arguments"], result=result,
                  s=round(time.monotonic() - t_tool, 3))
             if name in taint_tools:
                 tainted = True
             pairs.append((name, result))
         messages.extend(_tool_result_messages(pairs))
-        if pictures:
-            messages.append(picture.message(pictures))
+        if shown:
+            messages.append(picture.message(shown, shown_note))
 
     # Budget exhausted — force a final, tool-free spoken answer.
     if not is_current():
@@ -554,10 +707,18 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
     raw = generate()
     note('gen', i=max_tool_iters, raw=raw, s=round(time.monotonic() - t0, 3),
          forced_final=True, cancelled=raw is None)
+    if raw is not None and (acted or must_answer) and not asked_again and _only_pass(raw):
+        # Out of tool rounds with nothing found, and "<pass>" for an answer.
+        messages.append({"role": "user", "content": _ANSWER_NOTE})
+        t0 = time.monotonic()
+        raw = generate()
+        note('gen', i=max_tool_iters + 1, raw=raw, s=round(time.monotonic() - t0, 3),
+             forced_final=True, cancelled=raw is None)
     if raw is None:
         return None
     if logger:
         logger(f"turn done in {time.monotonic() - turn_t0:.2f}s "
                f"(hit max_tool_iters={max_tool_iters})")
+    raw = _answer(raw)
     record(raw)
     return strip_markup(raw)

@@ -20,6 +20,10 @@ agent_node wires them via ``configure(backend)``: a dict of callables
 
 _backend = {}
 
+# Refused once web content has entered the turn (tools.guard): a page must not
+# decide whose face or voice goes by which name.
+KEEPING_TOOLS = frozenset({"learn_person", "learn_pet", "rename_person"})
+
 
 def configure(backend=None):
     global _backend

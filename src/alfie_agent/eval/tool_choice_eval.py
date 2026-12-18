@@ -6,10 +6,10 @@ Each request runs as a fresh one-turn conversation through the real harness and
 MLC server with the agent's real system prompt; tools are faked (they record the
 call and return a plausible result), so nothing moves and nothing is fetched. A
 case passes if the first tool called is the expected one (None = no tool; a
-tuple lists every acceptable first tool; a dict also checks its arguments). Each request goes through the real
-prefetch with the real skill registry, as in the agent, so the skills leg is
-part of what is tested: a command must start a skill, a question about one
-must not.
+tuple lists every acceptable first tool; a dict also checks its arguments).
+Each request goes through the real prefetch with the real skill registry, as
+in the agent, so the skills leg is part of what is tested: a command must
+start a skill, a question about one must not.
 
 Strictly sequential requests (one MLC slot). Don't run mid-conversation.
 
@@ -93,6 +93,22 @@ CASES = [
     ("At six tonight tell everyone dinner is ready.",
      {"tool": "timer", "skill": "tell_everyone", "message": "dinner"}),
     ("Did you hear anything just now?", "noticed"),
+    # Going somewhere to look at something (the model's own eyes, on an errand).
+    ("Go see if the back door is closed.",
+     {"tool": "skill", "name": "go_and_look", "place": "door", "question": "closed"}),
+    ("Can you check whether I left the stove on?",
+     {"tool": "skill", "name": "go_and_look", "question": "stove"}),
+    ("Go check what's on the kitchen counter.",
+     {"tool": "skill", "name": "go_and_look", "place": "kitchen"}),
+    ("Go see if Danny is in the office.",
+     {"tool": "skill", "name": "look_for", "who": "danny", "place": "office"}),
+]
+
+# Only with --vision: the `look` that shows the model the picture.
+VISION_CASES = [
+    ("Can you read the label on that bottle?", {"tool": "look", "closer": ("label", "bottle")}),
+    ("What does the sign on the door say?", {"tool": "look", "closer": ("sign", "door")}),
+    ("What colour is my shirt?", "look"),
 ]
 
 
@@ -113,7 +129,8 @@ def matches(want, calls):
 
 
 FAKE = {
-    "weather": {"place": "Portland, Oregon", "now": {"conditions": "overcast", "temperature": "59F"}},
+    "weather": {"place": "Portland, Oregon",
+                "now": {"conditions": "overcast", "temperature": "59F"}},
     "robot_status": {"estop": "clear", "hottest_servo_c": 41, "cpu_c": 52},
     "timer": {"ok": True},
     "turn_head": {"ok": True},
@@ -130,15 +147,17 @@ FAKE = {
     "list_rooms": {"rooms": [{"name": "kitchen", "views": 9},
                              {"name": "living room", "views": 18}]},
     "forget_room": {"forgotten": "garage", "known_rooms": ["kitchen"]},
-    "web_search": {"results": [{"title": "Result", "url": "https://example.com", "snippet": "An answer."}]},
+    "web_search": {"results": [{"title": "Result", "url": "https://example.com",
+                                "snippet": "An answer."}]},
     "ask_lloyd": {"answer": "Nothing scheduled."},
     "look": {"seeing": True, "summary": "a cup (ahead of you, close)"},
     "calculate": {"result": 391},
     "memory_add": {"success": True},
     "learn_person": {"voice": {"ok": True, "result": "learned Alan's voice"}},
     "who_do_you_know": {"people": [{"name": "Alan", "voice": True, "face": True}]},
-    "rename_person": {"voice": {"ok": True, "result": "renamed the voice called new voice to Alan"},
-                      "face": {"ok": True, "result": "renamed the face called new voice to Alan"}},
+    "rename_person": {
+        "voice": {"ok": True, "result": "renamed the voice called new voice to Alan"},
+        "face": {"ok": True, "result": "renamed the face called new voice to Alan"}},
 }
 
 
@@ -147,14 +166,37 @@ def main():
     ap.add_argument("--llm", default="http://localhost:8000/v1")
     ap.add_argument("--only-args", action="store_true",
                     help="only the cases that check arguments")
+    ap.add_argument("--pin", action="store_true",
+                    help="pin the system prompt first, as the agent does (run with "
+                         "the agent stopped: a second pin wedges the server)")
+    ap.add_argument("--vision", action="store_true",
+                    help="the `look` wording that goes with pictures (llm_vision)")
+    ap.add_argument("--only", default="",
+                    help="only the cases with one of these words in them, comma-separated")
+    ap.add_argument("--no-pass", action="store_true",
+                    help="without the <pass> rule (side_talk_pass: false)")
     args = ap.parse_args()
-    cases = [c for c in CASES if isinstance(c[1], dict)] if args.only_args else CASES
-    tools.configure("/nonexistent-vault")
+    cases = CASES + (VISION_CASES if args.vision else [])
+    if args.only_args:
+        cases = [c for c in cases if isinstance(c[1], dict)]
+    only = [w.strip().lower() for w in args.only.split(",") if w.strip()]
+    if only:
+        cases = [c for c in cases if any(w in c[0].lower() for w in only)]
+    if args.vision:
+        tools.configure("/nonexistent-vault", see_picture=lambda: None,
+                        see_zoom=lambda box: None)
+    else:
+        tools.configure("/nonexistent-vault")
     specs = tools.list_tools()
     system = prompt_builder.build_system_prompt(
-        prompt_builder.load_soul(None), specs)
+        prompt_builder.load_soul(None), specs, passing=not args.no_pass)
     llm = LLMClient(args.llm, "dist/qwen4-35B-A3B-q4f16_1-dt",
                     timeout=(5, 60), temperature=0.0, max_tokens=200)
+    if args.pin:
+        llm.stream_completion(
+            [{"role": "system", "content": system}], is_current=lambda: True,
+            max_tokens=1, abortable=False,
+            debug_config={"pinned_system_prompt": True, "system_prompt_prefix_only": True})
     prefetcher = Prefetcher(skills=SkillRegistry())
     passed = 0
     for text, want in cases:
@@ -170,7 +212,7 @@ def main():
         model_text = f"{context}\n\n{model_text}" if context else model_text
         reply = harness.run_turn(model_text, [], system_prompt=system, llm=llm,
                                  call_tool=call_tool, is_current=lambda: True,
-                                 max_tool_iters=2, tools=specs)
+                                 max_tool_iters=2, tools=specs, guard=tools.guard)
         ok = matches(want, calls)
         passed += ok
         print(f"{'OK  ' if ok else 'MISS'} {time.monotonic() - t0:4.1f}s "

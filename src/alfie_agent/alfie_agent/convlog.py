@@ -61,7 +61,7 @@ class ConvLog:
 
     # --- conversations ---
 
-    def open(self, why, system_prompt, **extra):
+    def open(self, why, system_prompt, **extra):   # noqa: A003 - a log is opened
         """Start a new conversation file (closing any open one)."""
         if not self.enabled:
             return

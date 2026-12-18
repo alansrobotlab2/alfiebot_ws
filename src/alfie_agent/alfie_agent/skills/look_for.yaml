@@ -9,6 +9,10 @@ description: >-
   family room", "go find Gracie". Leave place empty unless the user names a
   room: you then look where they were last seen.
 triggers: [see, check, whether, find, look, where]
+# A name is in no description, so "go see if Danny is in the office" matched
+# only on "office" (go_to_place). The shape of the request puts this first:
+# "see if <someone> is in / at / home ...", "go find ...".
+match: '\b(see|check|find out) (if|whether) (the |my |our )?\w+ (is|are)( still)? (in|at|home|here|there|around|awake|asleep|outside|upstairs|downstairs)\b|\b(go|come)( and)? (find|look for) (?!(my|the|a|an|some|it|them|that|this)\b)'
 limit_s: 1200
 params:
   who: {type: string, description: the person's or dog's name}

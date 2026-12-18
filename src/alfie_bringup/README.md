@@ -174,7 +174,7 @@ Nodes (`ros2 run alfie_bringup <name>`):
 | `jetson_stats` | hw | Jetson temperatures, load, memory, disk and WiFi on `low/jetsonstate`, 1 Hz |
 | `health_monitor` | hw | rolls the stack's state into one latched `status` (JSON, 1 Hz): a verdict, open issues, what he's doing, an event log (transitions and every WARN/ERROR on `/rosout`); the Foxglove Alfie Status panel's backend |
 | `robot_init` | init | startup sequence: head zero, arm tuck, back calibration, startup sound |
-| `gstreamer_camera_node` | camera | the stereo USB camera: `left/right_wide`, `left/right_center` (352x256) and `left/right_full` (800x582) JPEG streams |
+| `gstreamer_camera_node` | camera | the stereo USB camera: `left/right_wide`, `left/right_center` (352x256) and `left/right_full` (800x582) JPEG streams; `left_native` (the left wide crop unscaled, 1600x1164, quality 90, ~400 KB a frame) only while it has a subscriber (a valve in the pipeline; `publish_native`, `native_quality`), for the agent's close-up `look` |
 | `stereo_camera_info_pub` | camera | calibrated CameraInfo from `config/stereo_calibration/left.yaml` / `right.yaml` on `stereo_camera/{left,right}/camera_info` |
 | `imu_bridge` | odom | the back board's BNO085 block -> `/alfie/imu`, yaw rate scaled by `yaw_rate_scale` |
 | `odom_covariance_relay` | odom | `low/odom` with covariances -> `low/odom_cov` for the EKF |

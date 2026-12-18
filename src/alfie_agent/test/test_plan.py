@@ -37,7 +37,8 @@ class Script:
                         for k, v in answers.items()}
         self.before, self.asked = before, []
 
-    def stream_completion(self, messages, *, is_current, max_tokens=None, on_delta=None):
+    def stream_completion(self, messages, *, is_current, max_tokens=None, on_delta=None,
+                          **_):
         prompt = next(m['content'] for m in reversed(messages)
                       if m['role'] == 'user' and 'Your plan:' in m['content'])
         self.asked.append(prompt)

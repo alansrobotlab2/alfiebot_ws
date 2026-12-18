@@ -1,4 +1,4 @@
-"""
+r"""
 skills — what Alfie can be asked to do, as data.
 
 A skill is a named, described capability the LLM starts with the ``skill`` tool.

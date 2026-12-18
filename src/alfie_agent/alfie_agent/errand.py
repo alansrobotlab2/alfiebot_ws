@@ -53,13 +53,26 @@ Steps (``say`` templates take {who}, {place}, {message}):
                       then close on what was put there and hold it. {nothing}
                       when nobody answers, they say no, or the hand is empty.
     spot: "a, b"      who is in view, and which of these things ({report}).
+    glance: "..."     one picture of what is straight ahead, and the model that
+                      sees answers the question from it ({report}).
+    see: "..."        the same from three pictures: ahead, 50 deg left, 50 deg
+                      right. No picture or no answer fails the step, unless an
+                      earlier step already left a {report}: then that one stays.
     notify: "..."     push it to the user's phone, when that is set up.
 
 With no place, ``find`` searches where {who} was last seen, then every other
 place, nearest first. The plan's ``say`` has the final report: ``done``
 (found, or no find step), ``missing`` (the find failed), ``failed`` ({why}),
 ``no_answer`` (an ask got none), ``lost`` (follow lost them), ``kept``
-(hand_over got no answer), ``nothing`` (take got nothing).
+(hand_over got no answer, or a "no, wait"), ``nothing`` (take got nothing).
+
+A drive that someone else stops (Stop in the Map Editor, alfie_nav's guard when
+he is lifted or e-stopped) ends the errand there with its ``failed`` sentence:
+no step sends another goal after it (``_Stopped``).
+
+What ``see`` / ``glance`` report is the model's words about a picture: it is
+said or sent (say, notify, the final sentences) and never names a place, a
+person or a thing for another step (``WORDS_ONLY``).
 
 The runner only talks to the robot through three small interfaces, so it runs
 the same against the real robot (navigation.py, Body) and against the fakes in
@@ -75,7 +88,8 @@ test/test_errand.py:
           start() / stop(); detections(since) -> [Sighting];
           locate(sighting) -> (x, y) | None
           go_nowait(x, y, yaw) / stop(): steer without blocking (follow);
-          follow_state() -> 'arrived' | 'failed' | None (going / stopped);
+          follow_state() -> 'arrived' | 'failed' | 'stopped' (by someone else)
+          | None (going, or stopped by us);
           yield_head(): keep nav_head off the head for the next second
     act   look(yaw, pitch, timeout_s) -> True | False | None (cancelled);
           head() -> [yaw, pitch, roll] | None; say(text) -> bool (False: cancelled);
@@ -85,6 +99,8 @@ test/test_errand.py:
           release() -> 'ok' | why; watch(who, kind, place) -> 'ok' | why;
           reach() -> 'ok' | why | None (hand out, open); grab() -> 'ok' |
           'empty' | why | None; put_away(); notify(text);
+          picture() -> JPEG bytes | None; vision(question, [jpeg]) -> the
+          answer | None (cancelled, not there, busy);
           cancelled() -> bool; stage(text); log(text)
 """
 from dataclasses import dataclass, field
@@ -100,7 +116,7 @@ from alfie_nav.places import normalize
 
 STEP_KINDS = ('go', 'find', 'say', 'return', 'mark', 'block', 'unblock', 'come',
               'follow', 'ask', 'tour', 'task', 'hold', 'hand_over', 'release', 'watch',
-              'seek', 'patrol', 'nudge', 'take', 'spot', 'notify')
+              'seek', 'patrol', 'nudge', 'take', 'spot', 'notify', 'see', 'glance')
 # Steps that drive, and so need navigation and a localized robot.
 MOVING = ('go', 'find', 'return', 'come', 'follow', 'tour', 'seek', 'patrol')
 MAPPED = MOVING + ('mark', 'block')
@@ -156,6 +172,19 @@ FACE_FIRST_RAD = 0.25     # 'closer': turn to them first when further off than t
 SPOT_DWELL_S, SPOT_SCORE = 2.0, 0.2
 SPOT_PITCHES = (-0.1, 0.35)   # faces, then the floor
 NO = re.compile(r"\b(no|nope|never ?mind|forget it|cancel|not now|nothing)\b")
+# hand_over: an answer that is not "I have it". He keeps hold (the item would
+# drop), so when in doubt it is one of these.
+KEEP = re.compile(r"\b(no(?! (problem|worries))|nope|not (yet|now|ready)|wait|hold on|hang on|"
+                  r"one (second|sec|moment|minute)|don.?t(?! worry)|do not|"
+                  r"keep (it|hold|holding)|stop|never ?mind|forget it|cancel)\b")
+# see / glance: servo yaw of each picture (ahead, 50 deg left, 50 deg right),
+# head level, and how long the camera gets to catch up with the head.
+SEE_VIEWS = (('straight ahead', 0.0), ('to your left', hm.YAW_SIGN * math.radians(50.0)),
+             ('to your right', -hm.YAW_SIGN * math.radians(50.0)))
+SEE_PITCH, SEE_SETTLE_S = 0.0, 0.5
+REPORT_MAX = 300          # characters of what he saw that are said
+# Context the vision model wrote: words to say or send, never a step's target.
+WORDS_ONLY = ('report',)
 TOUR_SKIP_M = 2.5         # places this close to one already visited are skipped
 
 
@@ -212,6 +241,24 @@ def parse_move(direction, distance=None):
 def listed(parts):
     """'a', 'a and b', 'a, b and c'."""
     return parts[0] if len(parts) == 1 else ', '.join(parts[:-1]) + ' and ' + parts[-1]
+
+
+def one_line(text, limit=REPORT_MAX):
+    """What the vision model answered, as one line to say: at most ``limit``
+    characters, cut at the end of a sentence when there is one."""
+    text = ' '.join(str(text or '').split())
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    end = max(cut.rfind(mark) for mark in ('. ', '! ', '? '))
+    if end >= limit // 3:
+        return cut[:end + 1]
+    return cut[:cut.rfind(' ')].rstrip(' ,;:') + '...'
+
+
+class _Stopped(Exception):
+    """Someone else stopped navigation (Stop in the Map Editor, alfie_nav's
+    guard when he is lifted or e-stopped): the errand ends where he stands."""
 
 
 def prepare(plan, nav, eyes):
@@ -365,6 +412,7 @@ class ErrandRunner:
         self.nav, self.eyes, self.act = nav, eyes, act
         self.origin = None        # where the errand started, once known
         self.outcome = 'failed'   # or done, missing, no_answer, lost, kept, nothing
+        self.saw = False          # its report holds what the vision model wrote
 
     # --- the plan -------------------------------------------------------------------
 
@@ -372,7 +420,25 @@ class ErrandRunner:
         """Run the steps; returns the final sentence, or None if cancelled."""
         say = plan.get('say') or {}
         ctx = dict(ctx)
+        try:
+            return self._run(plan, ctx, say)
+        except _Stopped as stop:
+            return fill(say.get('failed') or "I couldn't finish: {why}.",
+                        {**ctx, 'why': str(stop)})
+
+    def _run(self, plan, ctx, say):
         kinds = [next(iter(s)) for s in plan['steps']]
+
+        def unseen():             # the context without what the model saw
+            return {k: v for k, v in ctx.items() if k not in WORDS_ONLY}
+
+        def named(step, template):
+            """A step that acts on a name (a place, a zone): the name can't
+            come from what was seen."""
+            name = fill(template, unseen())
+            if name != fill(template, ctx):
+                return "what I saw can't be the name of a place or a zone"
+            return step(name, ctx)
         if any(k in MAPPED for k in kinds):
             where = self._localize()
             if where is None:
@@ -427,17 +493,21 @@ class ErrandRunner:
                 res = self._take(fill(value, ctx))
             elif kind == 'spot':
                 res = self._spot(value, ctx)
+            elif kind in ('see', 'glance'):
+                # (its question may quote the detector's report, not the model's own)
+                res = self._see(fill(value, unseen() if self.saw else ctx), ctx,
+                                wide=kind == 'see')
             elif kind == 'notify':
                 self.act.notify(fill(value, ctx))
                 res = 'ok'
             elif kind == 'return':
                 res = self._return(value == 'previous', ctx)
             elif kind == 'mark':
-                res = self._mark(fill(value, ctx), ctx)
+                res = named(self._mark, value)
             elif kind == 'block':
-                res = self._block(fill(value, ctx), ctx)
+                res = named(self._block, value)
             elif kind == 'unblock':
-                res = self._unblock(fill(value, ctx), ctx)
+                res = named(self._unblock, value)
             else:
                 res = f'I have no step called {kind}'
             if res is None:
@@ -470,10 +540,19 @@ class ErrandRunner:
             return 'ok'
         if res == 'cancelled':
             return None
-        if room and res != STOPPED and self._inside(room):
+        self._not_stopped(res, f'on the way to {what}')
+        if room and self._inside(room):
             self.act.log(f'{what}: {res}; in the {room} all the same, so staying here')
             return 'ok'
         return f"I couldn't get to {what} ({res})"
+
+    @staticmethod
+    def _not_stopped(res, where):
+        """Every result of a drive passes here (_drive, a small move, the
+        follow goal): one that someone else stopped ends the errand, whatever
+        step it is in, so none can go on to its next goal."""
+        if res == STOPPED:
+            raise _Stopped(f'navigation was stopped {where}')
 
     def _inside(self, room):
         """Is he in the room drawn as ``room``, and sure of it?"""
@@ -503,8 +582,6 @@ class ErrandRunner:
             why = self._drive(*spot, f'the {place}', room=place)
             if why in ('ok', None):
                 ctx['at_spot'] = self.nav.pose() or spot
-                return why
-            if STOPPED in why:
                 return why
         return why
 
@@ -597,6 +674,8 @@ class ErrandRunner:
             why, moved = self.nav.nudge(kind, amount, self.act.cancelled)
             if why == 'cancelled':
                 return None
+            self._not_stopped(why, 'while I was turning' if kind == 'turn'
+                              else f'while I was moving {kind}')
             if why != 'arrived':
                 if kind != 'turn' and moved >= 0.05:
                     return f'I only got {round(moved * 100)} centimetres, {why}'
@@ -677,7 +756,7 @@ class ErrandRunner:
                     # As far as he got is worth a look too, if he got anywhere.
                     self.act.log(res)
                     pose = self.nav.pose()
-                    if STOPPED in res or pose is None or looked is None or \
+                    if pose is None or looked is None or \
                             math.hypot(pose[0] - looked[0], pose[1] - looked[1]) < 1.0:
                         continue
             looked = self.nav.pose()
@@ -931,6 +1010,8 @@ class ErrandRunner:
                     return None
                 if time.monotonic() - seen_at > FOLLOW_LOST_S:
                     return 'lost'
+                if goal is not None and self.nav.follow_state() == 'stopped':
+                    self._not_stopped(STOPPED, 'while I was following you')
                 self.nav.yield_head()
                 found = self._track(name, track, xy)
                 if found is not None:
@@ -938,8 +1019,8 @@ class ErrandRunner:
                     name, track = s.name or name, s.extra.get('track')
                     xy, seen_at = new_xy, time.monotonic()
                     self._center(s, 'person', timeout=0.3)
-                    if failed_at is not None and \
-                            math.hypot(xy[0] - failed_at[0], xy[1] - failed_at[1]) > FOLLOW_RESET_M:
+                    if failed_at is not None and math.hypot(
+                            xy[0] - failed_at[0], xy[1] - failed_at[1]) > FOLLOW_RESET_M:
                         gap, failed_at = FOLLOW_GAP_M, None
                     if goal is not None and self.nav.follow_state() == 'failed':
                         gap, failed_at, goal = gap + FOLLOW_BACKOFF_M, xy, None
@@ -969,7 +1050,8 @@ class ErrandRunner:
         for s in reversed(self.eyes.detections(self._now() - 1.0)):
             if s.kind not in ('person', 'body'):
                 continue
-            same = (name and s.name == name) or (track is not None and s.extra.get('track') == track)
+            same = (name and s.name == name) or \
+                (track is not None and s.extra.get('track') == track)
             xy = self.eyes.locate(s)
             if xy is None:
                 continue
@@ -1003,8 +1085,8 @@ class ErrandRunner:
         reply = self.act.listen(HAND_OVER_S)
         if reply is None:
             return None
-        if not reply.strip():
-            return 'kept'
+        if not reply.strip() or KEEP.search(reply.lower()):
+            return 'kept'              # nothing said, or "no, wait": he keeps hold
         return self.act.release()
 
     def _take(self, text):
@@ -1179,6 +1261,52 @@ class ErrandRunner:
             parts.append("someone I don't recognize")
         parts += [t for t in things if t != 'a person' and not (dogs and t == 'a dog')]
         ctx['report'] = f'I see {listed(parts)}.' if parts else "I don't see anyone."
+        return 'ok'
+
+    def _see(self, question, ctx, wide):
+        """Take a picture of what is ahead (``wide``: ahead, left and right)
+        and have the model that sees answer ``question`` from it. Sets
+        {report}: words to say or send, nothing a later step goes by.
+
+        'ok', None (cancelled) or why not. With no picture or no answer an
+        earlier step's {report} (spot) stays and the errand goes on."""
+        self.act.stage('taking a look')
+        yield_head = getattr(self.nav, 'yield_head', lambda: None)
+        shots, views = [], []
+        for view, yaw in SEE_VIEWS if wide else SEE_VIEWS[:1]:
+            yield_head()
+            reached = self.act.look(yaw, SEE_PITCH, HEAD_TIMEOUT_S)
+            if reached is None:
+                return None
+            if not reached and shots:      # the head didn't turn: the same view again
+                continue
+            if not self._dwell(SEE_SETTLE_S):
+                return None
+            shot = self.act.picture()
+            if shot:
+                shots.append(shot)
+                views.append(view)
+        if wide:
+            yield_head()
+            if self.act.look(0.0, SEE_PITCH, HEAD_TIMEOUT_S) is None:
+                return None
+        answer = None
+        if shots:
+            self.act.stage('working out what I see')
+            asked = question or 'What do you see?'
+            if len(shots) > 1:
+                asked += f' (The pictures show, in order, what is {listed(views)}.)'
+            answer = self.act.vision(asked, shots)
+        if self.act.cancelled():
+            return None
+        report = one_line(answer)
+        if report:
+            ctx['report'] = report
+            self.saw = True
+        elif not ctx.get('report'):
+            return "I couldn't get a look: " + (
+                "what I saw made no sense to me in time" if shots
+                else "there was no picture from my eyes")
         return 'ok'
 
     # --- house check --------------------------------------------------------------------

@@ -70,6 +70,42 @@ def normalize_entity(raw):
     return name
 
 
+# What the summarizer calls someone it has no name for. A fact filed under one
+# of these is nobody's: "he" and "Someone" each had a folder of them by
+# 2026-12-17, and the prefetch offered the "he" ones for any sentence with the
+# word in it.
+PLACEHOLDERS = frozenset("""
+he she they them him her it we us i me you someone somebody anyone anybody
+everyone nobody person people speaker unknown unnamed unidentified stranger
+guest visitor human man woman
+""".split()) | {"the person", "the speaker", "a person", "unidentified person",
+                "unknown person", "another person", "the other person", "the man",
+                "the woman", "the guest", "the visitor"}
+_USER = ("user", "the user")
+
+
+def file_under(entity, speakers=()):
+    """The entity a summarizer's fact is filed under, '' for none.
+
+    A placeholder is nobody. ``User`` is the one person identified in the
+    episode (``speakers``) when there is exactly one, as is ``UserAlan``;
+    with nobody or several identified it stays ``User``.
+    """
+    name = normalize_entity(entity)
+    low = name.lower()
+    if not name or low in PLACEHOLDERS:
+        return ""
+    known = sorted({str(s).strip() for s in speakers if str(s).strip()})
+    if low in _USER:
+        return known[0] if len(known) == 1 else "User"
+    if low.startswith("user"):
+        rest = low[4:].strip()
+        for who in known:
+            if who.lower() == rest:
+                return who
+    return name
+
+
 def _now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -159,8 +195,7 @@ def add_facts(entity, category, texts, *, source_doc=None, confidence=0.8):
         facts.append(fact)
         added += 1
     if added:
-        vault.call_tool("vault_write", {
-            "path": rel, "content": render_fact_file(entity, category, facts, now)})
+        vault.write(rel, render_fact_file(entity, category, facts, now))
     return added
 
 
@@ -171,11 +206,13 @@ def _facts_root():
 
 
 def entities():
-    """Return the known entity names (fact directory names)."""
+    """Return the known entity names (fact directory names). A folder filed
+    under a placeholder before ``file_under`` existed is not one."""
     root = _facts_root()
     if root is None or not root.is_dir():
         return []
-    return sorted(p.name for p in root.iterdir() if p.is_dir())
+    return sorted(p.name for p in root.iterdir()
+                  if p.is_dir() and p.name.lower() not in PLACEHOLDERS)
 
 
 def all_facts(entity, category=None, include_invalid=False):

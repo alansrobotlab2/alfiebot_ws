@@ -16,6 +16,11 @@ When the language model served can see (agent parameter ``llm_vision``),
 ``picture()`` is wired too and `look` also returns the camera picture itself
 (picture.py): the detector's list gives places and distances, the picture the
 rest (colours, counts, writing, what is going on). Either one alone will do.
+
+``closer`` asks for a close-up of one thing instead: the detector finds it, and
+``zoom(box)`` (agent_node, from the camera's native-resolution stream) cuts it
+out at full sharpness: the whole view is 704 pixels across 104 degrees, too
+coarse for a label or a book's spine a metre away.
 """
 import threading
 
@@ -23,6 +28,11 @@ from alfie_agent import picture as pic
 
 _detect = None
 _picture = None
+_zoom = None
+
+# The centre stream is this share of the whole eye, around its middle (704x512
+# of 1600x1164 camera pixels): a box found there is placed in the whole eye.
+CENTER_SHARE = 0.44
 
 _MAX_OBJECTS = 12      # cap the list handed back to the LLM
 
@@ -37,12 +47,23 @@ GENERAL_SCORE = 0.2
 _PICTURE_WAIT_S = 3.0
 
 
-def configure(detect=None, picture=None):
+def configure(detect=None, picture=None, zoom=None):
     """Wire the tool to the ROS side. ``detect(prompt) -> snapshot dict|error``;
-    ``picture() -> JPEG bytes or None``, only with a model that can see."""
-    global _detect, _picture
+    ``picture() -> JPEG bytes or None`` and ``zoom(box) -> JPEG bytes or None``
+    (box: x0, y0, x1, y1 as fractions of the whole eye), only with a model that
+    can see."""
+    global _detect, _picture, _zoom
     _detect = detect
     _picture = picture
+    _zoom = zoom
+
+
+def whole_eye(box, source_topic=''):
+    """``box`` (fractions of the detector's image) as fractions of the whole
+    eye: the same, unless the detector looked at the centre stream."""
+    if 'center' not in (source_topic or ''):
+        return tuple(float(v) for v in box)
+    return tuple(0.5 + (float(v) - 0.5) * CENTER_SHARE for v in box)
 
 
 def _err(msg):
@@ -109,9 +130,38 @@ def _snapshot_to_result(snap, looked_for=None):
     return result
 
 
+def _look_closer(params, thing):
+    """A close-up of ``thing``; None when it can't be had (the caller then
+    looks as usual and says so)."""
+    snap = _detect(thing) if _detect is not None else None
+    if not isinstance(snap, dict) or snap.get("error"):
+        return None
+    dets = sorted(snap.get("detections", []), key=lambda d: -d.get("score", 0.0))
+    if not dets:
+        return None
+    d = dets[0]
+    box = whole_eye((d["x0"], d["y0"], d["x1"], d["y1"]), snap.get("source_topic"))
+    jpeg = _zoom(box)
+    if not jpeg:
+        return None
+    return {"close_up_of": d.get("label") or thing,
+            "position": _position(box[0], box[2]),
+            "distance": _distance(*box),
+            pic.KEY: jpeg, pic.NOTE_KEY: pic.CLOSE_NOTE}
+
+
 def _look(params):
     if _picture is None:
         return _look_detector(params)
+    thing = str((params or {}).get("closer") or "").strip()
+    if thing and _zoom is not None:
+        close = _look_closer(params, thing)
+        if close is not None:
+            return close
+        params = {**params, "look_for": (params or {}).get("look_for") or thing}
+        res = _look(params={k: v for k, v in params.items() if k != "closer"})
+        return {**res, "closer": f"I couldn't pick out {thing} for a close-up; "
+                                 "this is the whole view."}
     # Both at once: each waits for something else (a frame, the detector).
     got = []
     worker = threading.Thread(target=lambda: got.append(_picture()), daemon=True)
@@ -128,6 +178,20 @@ def _look(params):
         # "Nothing matching in view" would be taken for an answer.
         result["summary"] = "The detector picked nothing out; go by the picture."
     return {**result, pic.KEY: jpeg}
+
+
+def look_again(params):
+    """`look` in a turn whose words already came with the picture of this
+    moment (agent_node, picture_with_question): the close-up if one is asked
+    for, else the detector's list alone. No second picture: the model has this
+    view, and reading it again is most of what a `look` costs."""
+    if str((params or {}).get("closer") or "").strip():
+        return _look(params)
+    result = _look_detector(params)
+    if result.get("error"):
+        result = {"detector": result["error"]}
+    return {**result, "picture": "the one you were given with what was said: it is "
+                                 "this moment. Answer from it."}
 
 
 def _look_detector(params):
@@ -185,9 +249,18 @@ _PICTURE_DESCRIPTION = (
     "question about what is in front of you: 'what/who do you see?', 'what am I "
     "holding?', 'is there a ...?', colours, counting, reading something, what "
     "someone is doing; never guess. Pass look_for to pick out specific things by "
-    "name (e.g. 'a red mug, a laptop'). An earlier picture is how it was then: use "
-    "it for questions about that moment, and look again when things may have "
-    "changed. Takes a moment.")
+    "name (e.g. 'a red mug, a laptop'). When what was said already came with a "
+    "picture of this moment, answer from that and do not call this. An earlier "
+    "picture is how it was then: use it for questions about that moment, and look "
+    "again when things may have changed. For small writing or a detail of one "
+    "thing, pass closer with its name (e.g. 'the label on the bottle', 'the "
+    "book'): you get a close-up of it at full sharpness instead of the whole "
+    "view. Takes a moment.")
+
+_CLOSER_PARAM = {
+    "type": "string",
+    "description": "Optional: one thing to get a close-up of, by name.",
+}
 
 _HANDLERS = {"look": _look}
 
@@ -195,7 +268,16 @@ _HANDLERS = {"look": _look}
 def list_tools():
     if _picture is None:
         return list(_TOOLS)
-    return [{**t, "description": _PICTURE_DESCRIPTION} for t in _TOOLS]
+    out = []
+    for t in _TOOLS:
+        params = t["parameters"]
+        if _zoom is not None:
+            params = {**params, "properties": {**params["properties"],
+                                               "closer": _CLOSER_PARAM}}
+        out.append({**t, "description": _PICTURE_DESCRIPTION if _zoom is not None
+                    else _PICTURE_DESCRIPTION.split(" For small writing")[0]
+                    + " Takes a moment.", "parameters": params})
+    return out
 
 
 def call_tool(name, arguments):

@@ -391,6 +391,43 @@ def is_lost_reply(text: str) -> bool:
     return bool(_LOST_RE.search((text or "").replace("’", "'")))
 
 
+#: Words about what is in front of him. With a model that can see, the camera
+#: picture then goes along with them (agent_node ``picture_with_question``),
+#: and the answer needs no `look` call first. Kept narrow: a picture nobody
+#: asked about costs about a second.
+_VISUAL_RE = re.compile(
+    r"\b(?:what|who)(?:'s| is| are| was)? (?:this|that|these|those)(?: thing| things)?"
+    r"(?! (?:about|supposed|mean|for|noise|sound|song|smell))\b"
+    r"|\b(?:what|who|how many \w+|how many) (?:do|can|did) you see\b"
+    r"|\b(?:do|can|did) you see (?!what i mean|my point|the point|why|how)"
+    r"|\bwhat am i (?:holding|wearing|doing|pointing at|showing you|carrying)\b"
+    r"|\bwhat(?:'s| is) (?:in|on) my (?:hand|hands|shirt|head|face|lap)\b"
+    r"|\bwhat(?:'s| is) (?:in front of|around|behind) (?:you|me)\b"
+    r"|\bhow many fingers\b"
+    r"|\b(?:take a )?look at (?:this|that|these|those|me|my|what)\b"
+    r"|\b(?:can|could) you (?:read|see) (?:this|that|these|what|me|my)\b"
+    r"|\bwhat colou?r (?:is|are) (?:this|that|these|those|my|the)\b"
+    r"|\bhow do i look\b"
+    r"|\bwhat does (?:this|that|it) (?:say|look like)\b"
+    r"|\bwho(?:'s| is) (?:here|there|in the room|with me|in front of you)\b"
+    r"|\bdescribe (?:what you see|this|that|the room|me)\b", re.I)
+
+
+def is_visual(text: str) -> bool:
+    """Are these words about what is in front of him right now?"""
+    return bool(_VISUAL_RE.search((text or "").replace("’", "'")))
+
+
+#: Said when a turn failed (the LLM server down or not answering), so that the
+#: person is not left waiting for nothing; the second when it failed twice
+#: running.
+TURN_FAILED = "Sorry, something went wrong on my end. Could you say that again?"
+TURN_FAILED_AGAIN = "My language model isn't answering right now, so I can't reply."
+
+#: Told to the model when the utterance opened with his name: it is for him
+#: (prompt_builder's <pass> rule).
+NAMED_NOTE = "(They said your name.)"
+
 #: Spoken before a slow tool runs, when the model said nothing first — the
 #: "One moment." of lloyd's filler, but saying what Alfie is doing (contextual
 #: fillers raise rapport as well as perceived speed).

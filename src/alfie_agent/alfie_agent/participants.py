@@ -43,8 +43,8 @@ UNKNOWN_VOICE = '?'
 class Speaker:
     name: str = ''          # who said it; '' unless the evidence is good
     likely: str = ''        # best guess when there is no `name`
-    basis: str = 'unknown'  # voice+face | voice | face | only-face |
-                            # continuing | conflict | unknown
+    # voice+face | voice | face | only-face | continuing | conflict | unknown
+    basis: str = 'unknown'
     maybe: tuple = ()       # candidates when not identified
     voice: str = ''         # what speaker ID said
     face: str = ''          # the known face the speech was matched to

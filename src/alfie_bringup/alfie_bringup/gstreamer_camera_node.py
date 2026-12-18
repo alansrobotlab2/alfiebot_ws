@@ -88,6 +88,13 @@ class GStreamerCameraNode(Node):
         # 2x downscale (less noise than the camera's own 1600x600 mode).
         self.declare_parameter('full_width', 0)
         self.declare_parameter('full_height', 0)
+        # The left eye's wide crop at the camera's own size (e.g. 1600x1164),
+        # on stereo_camera/left_native, for a close-up of something small
+        # (alfie_agent's `look` closer). It runs only while someone is
+        # subscribed: a valve at the head of its branch stays shut otherwise,
+        # so nothing is converted or encoded for it.
+        self.declare_parameter('publish_native', True)
+        self.declare_parameter('native_quality', 90)
         # nvvidconv interpolation-method for every scaled stream: 0 Nearest
         # (the GStreamer default, no pixel averaging), 1 Bilinear, 2 5-Tap,
         # 3 10-Tap, 4 Smart, 5 Nicest.
@@ -123,6 +130,8 @@ class GStreamerCameraNode(Node):
         self.use_hardware_accel = self.get_parameter('use_hardware_accel').get_parameter_value().bool_value
         self.jpeg_quality = self.get_parameter('jpeg_quality').get_parameter_value().integer_value
         self.publish_full = bool(self.get_parameter('publish_full').value)
+        self.publish_native = bool(self.get_parameter('publish_native').value)
+        self.native_quality = int(self.get_parameter('native_quality').value)
         self.full_width = int(self.get_parameter('full_width').value)
         self.full_height = int(self.get_parameter('full_height').value)
         self.interpolation_method = int(self.get_parameter('interpolation_method').value)
@@ -196,6 +205,14 @@ class GStreamerCameraNode(Node):
                 CompressedImage, 'stereo_camera/left_full/image_raw/compressed', 1)
             self.right_full_image_pub = self.create_publisher(
                 CompressedImage, 'stereo_camera/right_full/image_raw/compressed', 1)
+
+        # The native left eye, on demand (see publish_native).
+        self._native_valve = None      # set with the pipeline
+        self._native_open = False
+        if self.publish_native:
+            self.left_native_image_pub = self.create_publisher(
+                CompressedImage, 'stereo_camera/left_native/image_raw/compressed', 1)
+            self.create_timer(0.1, self._native_tick)
 
         # GLib main loop and bus (for cleanup)
         self.main_loop = None
@@ -605,6 +622,18 @@ class GStreamerCameraNode(Node):
                     f'appsink name={side}_full_sink emit-signals=true max-buffers=1 drop=true sync=false'
                 )
 
+        if self.publish_native:
+            # Branch 7: the left wide crop unscaled, behind a valve that
+            # _native_tick opens while the topic has a subscriber.
+            pipeline_str += (
+                f' t. ! queue max-size-buffers=1 leaky=downstream ! '
+                f'valve name=native_valve drop=true ! '
+                f'nvvidconv left={left_wide_x_start} right={left_wide_x_start + wide_w} top={wide_y} bottom={wide_y_end} flip-method={flip_method} ! '
+                f'video/x-raw(memory:NVMM),format=I420,width={wide_w},height={wide_h} ! '
+                f'nvjpegenc quality={self.native_quality} ! '
+                f'appsink name=left_native_sink emit-signals=true max-buffers=1 drop=true sync=false async=false'
+            )
+
         flip_str = "Flip→" if self.flip_vertical else ""
         self._detail(f'🚀 Hardware Pipeline: {self.source_width}x{self.source_height}@{self.framerate}fps → 4 streams (2×wide + 2×center) all {self.output_width}x{self.output_height}')
         self._detail(f'   Full GPU: Decode→Tee→{flip_str}Crop/Scale→Encode')
@@ -636,6 +665,14 @@ class GStreamerCameraNode(Node):
                     'new-sample', self._on_full_sample, self.left_full_image_pub, 'left_full_camera_link')
                 pipeline.get_by_name('right_full_sink').connect(
                     'new-sample', self._on_full_sample, self.right_full_image_pub, 'right_full_camera_link')
+
+            self._native_valve, self._native_open = None, False
+            if self.publish_native:
+                pipeline.get_by_name('left_native_sink').connect(
+                    'new-sample', self._on_full_sample, self.left_native_image_pub, 'left_full_camera_link')
+                self._native_valve = pipeline.get_by_name('native_valve')
+                self.get_logger().info(f'Native left eye: {wide_w}x{wide_h} on '
+                                       'stereo_camera/left_native while subscribed')
 
             return pipeline
 
@@ -730,6 +767,17 @@ class GStreamerCameraNode(Node):
         if publisher is self.left_wide_image_pub:
             self._auto_gain_update(msg.data)
     
+    def _native_tick(self):
+        """Open the native branch's valve while its topic has a subscriber."""
+        valve = self._native_valve
+        if valve is None:
+            return
+        want = self.left_native_image_pub.get_subscription_count() > 0
+        if want != self._native_open:
+            valve.set_property('drop', not want)
+            self._native_open = want
+            self._detail(f'native left eye {"on" if want else "off"}')
+
     def _on_full_sample(self, sink, publisher, frame_id):
         """Hardware pipeline full-resolution eye: publish the JPEG as is."""
         sample = sink.emit('pull-sample')

@@ -12,9 +12,11 @@ safety checks (e-stop, a running task owning the head, travel limits) live in
 Body, next to the state they read, so the model can't talk its way past them.
 
 ``MOTION_TOOLS`` lists the tools that move the robot; the harness refuses them
-for the rest of a turn once web content has entered it (see harness.run_turn).
-``task`` is not one: it only reports and stops, and a stop must never be
-refused.
+for the rest of a turn once web content has entered it (see harness.run_turn
+and tools.guard). ``timer`` is one only when it starts a skill
+(``starts_motion``): a reminder is just words, a timer with ``skill`` drives
+him later. ``task`` is not one: it only reports and stops, and a stop must
+never be refused.
 """
 from alfie_agent import head_motion as hm
 from alfie_agent.tools import plan as plan_tool
@@ -24,6 +26,16 @@ _detect = None
 _skills = None
 
 MOTION_TOOLS = frozenset({"turn_head", "gesture", "skill"})
+
+
+def starts_motion(name, arguments):
+    """A call to a tool outside MOTION_TOOLS that moves him all the same: a
+    timer that runs a skill when it fires."""
+    if name != "timer" or not isinstance(arguments, dict):
+        return False
+    action = str(arguments.get("action") or "set").lower()
+    return action == "set" and bool(arguments.get("skill"))
+
 
 # Horizontal FOV per detector camera stream. left_wide is idle_behavior's
 # measured 104 deg; left_center is a 1:1 352-px crop of the 800-px eye, so
@@ -212,7 +224,8 @@ def _task(params):
         if not stopped:
             return {"ok": True, "result": "nothing was moving"}
         return {"ok": True, "stopped": stopped, "result": "stopped " + " and ".join(
-            {"plan": "the plan", "task": "the task", "policy": "the GR00T policy", "head": "the head motion"}[s]
+            {"plan": "the plan", "task": "the task", "policy": "the GR00T policy",
+             "head": "the head motion"}[s]
             for s in stopped)}
     if action == "status":
         return _body.task_status()

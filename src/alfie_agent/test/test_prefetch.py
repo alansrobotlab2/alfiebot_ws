@@ -204,3 +204,37 @@ def test_skills_leg_caps_at_three_and_survives_the_char_cap(v):
     block, st = p.build("what does alan like to juggle")
     assert st["skills"] == 3 and block.count("\n- s") == 3 and len(block) <= 400
     assert "Known facts:" not in block        # the fact row did not fit; skills did
+
+
+# --- nothing twice in one conversation ------------------------------------------------
+
+def test_a_row_the_model_already_has_is_not_sent_again(sp):
+    facts.add_facts("Alan", "preference", ["Alan likes a clean room."])
+    first, _ = sp.build("alan wants you to clean the room")
+    history = [{"role": "user", "content": f"{first}\n\nalan wants you to clean the room"},
+               {"role": "assistant", "content": "On it."}]
+    block, st = sp.build("alan wants you to clean the room",
+                         shown=prefetch.shown_in(history))
+    assert st["repeats"] == 2
+    assert "Known facts" not in block and "Find soda cans" not in block
+    assert block == ("<context>\nSkills described above that fit this too: "
+                     "clean_room(rounds?:int).\n</context>")
+    assert len(block) < len(first) / 4
+
+
+def test_rows_come_back_once_they_are_gone_from_the_history(sp):
+    facts.add_facts("Alan", "preference", ["Alan likes a clean room."])
+    first, _ = sp.build("alan wants you to clean the room")
+    again, st = sp.build("alan wants you to clean the room", shown="")
+    assert again == first and st["repeats"] == 0
+
+
+def test_shown_in_reads_text_and_picture_messages_of_the_user_only():
+    messages = [
+        {"role": "system", "content": "- a row"},
+        {"role": "user", "content": "one"},
+        {"role": "assistant", "content": "- not this"},
+        {"role": "tool", "content": "- nor this"},
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}},
+                                     {"type": "text", "text": "two"}]}]
+    assert prefetch.shown_in(messages) == "one\ntwo"

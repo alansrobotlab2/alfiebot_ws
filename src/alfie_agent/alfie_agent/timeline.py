@@ -46,7 +46,7 @@ class TurnTimeline:
         a, b = self.marks.get("speech_end"), self.marks.get("first_audio")
         return None if a is None or b is None else b - a
 
-    def format(self) -> str:
+    def format(self) -> str:   # noqa: A003
         parts = []
         prev = None
         # Chronological: a filler can put first_clause/first_audio ahead of

@@ -15,10 +15,10 @@
 ## Overview
 
 Alfie is a conversational humanoid robot built on ROS2 Jazzy. He talks
-(wake word, speech recognition, a local LLM, text-to-speech), sees (faces,
-pets, rooms, open-vocabulary objects, stereo depth), maps and drives himself
-around the house, and picks things up with an NVIDIA GR00T N1.7 policy. His
-body is driven by five micro-ROS Pico boards.
+(wake word, speech recognition, a local LLM, text-to-speech), sees (the LLM
+looks through his camera; faces, pets, rooms, open-vocabulary objects, stereo
+depth), maps and drives himself around the house, and picks things up with an
+NVIDIA GR00T N1.7 policy. His body is driven by five micro-ROS Pico boards.
 
 | | |
 |---|---|
@@ -45,8 +45,15 @@ turns a request into a tool call or a skill
 
 **Conversation**
 - Spoken conversation with an LLM that runs on the Orin itself, not in the cloud. You can talk over him to cut him off. ([alfie_wakeword](src/alfie_wakeword/README.md), [alfie_asr](src/alfie_asr/README.md), [alfie_llm](src/alfie_llm/README.md), [alfie_tts](src/alfie_tts/README.md))
-- Remembers what he is told about people and the household from one conversation to the next. Answers the time, the weather and sums, searches the web, and sets timers and reminders, including repeating ones. ([alfie_agent](src/alfie_agent/README.md))
+- Waits for you to finish when you pause mid-sentence, and usually stays quiet when the talk in the room is not meant for him: people talking to each other, the television (15 of 18 such pieces in the test set, none before). Words that begin with his name get an answer. (alfie_agent "Voice behaviour")
+- Remembers what he is told about people and the household from one conversation to the next. Answers the time, the weather and sums, searches the web, and sets timers and reminders, including repeating ones. Nothing he reads on the web can move him or change what he remembers. ([alfie_agent](src/alfie_agent/README.md))
 - Knows who is talking, by voice and by face, and learns a new person or dog when introduced. ([alfie_face](src/alfie_face/README.md), alfie_agent "People", "Pets")
+
+**Seeing** (the same LLM, through the left camera; alfie_agent "What he sees")
+- Answers questions about what is in front of him: "what is this?", "what am I holding?", "what colour is my shirt?", "how many fingers?". The picture goes to the model with the question.
+- Looks closer at one thing: "can you read the label on that bottle?" gets a close-up of it at the camera's full resolution, about 2.3 times the detail of the whole view.
+- Goes and looks: "go see if the back door is closed", "check whether the stove is on". He drives there, looks ahead, left and right, comes back and tells you. (alfie_agent "Errands", `go_and_look`)
+- What moves him still goes by the detector, depth and the map, not by what the model says it sees.
 
 **People and pets**
 - When he is idle, he turns toward a voice or a sound and keeps faces in view. ([alfie_bringup](src/alfie_bringup/README.md) idle_behavior)
@@ -57,7 +64,7 @@ turns a request into a tool call or a skill
 - Builds a map of the house, driven or exploring on his own. Knows the rooms drawn on it, and can be taught to recognize a room by sight. ([alfie_nav](src/alfie_nav/README.md), [alfie_room](src/alfie_room/README.md))
 - Goes to a room or a remembered spot, comes to you, follows you, goes where you point and goes back. Also moves a little on request ("back up a bit", "turn around").
 - Stays out of places you tell him to ("don't go past here"). Keeps away from drop-offs and from ground he hasn't looked at. ([alfie_depth](src/alfie_depth/README.md), alfie_nav "Safety")
-- Walks the house and reports who and what is where. Goes to the front door to look when someone knocks or rings.
+- Walks the house and reports who and what is where. Goes to the front door to look when someone knocks or rings, and says in his own words who or what is there.
 - Remembers where he last saw everyday things (keys, phone, remote, glasses, ...) and goes and shows you. ([alfie_senses](src/alfie_senses/README.md) objects_node)
 
 **Hands** (GR00T N1.7 policies learned from VR demonstrations, [alfie_gr00t](src/alfie_gr00t/README.md))
@@ -66,14 +73,15 @@ turns a request into a tool call or a skill
 
 **Noticing things**
 - Hears household sounds and where they came from: doorbell, knocking, a smoke alarm, breaking glass, a crying baby, a ringing phone. He announces the urgent ones at once and can push them to a phone. ([alfie_senses](src/alfie_senses/README.md))
-- Looks for anything you name ("what do you see?", "look at the mug"). ([alfie_nanoowl](src/alfie_nanoowl/README.md))
+- Finds anything you name and turns to it ("look at the mug", "where is the remote?"). ([alfie_nanoowl](src/alfie_nanoowl/README.md))
 
 **Body language**
 - Nods, shakes and tilts his head, and plays arm gestures (a wave, a shrug, ...) in time with what he says. He rests his arms in idle postures. ([alfie_gestures](src/alfie_gestures/README.md))
 - His eyes and the mic array's LED ring show whether he is listening, thinking or talking. ([alfie_mic](src/alfie_mic/README.md))
 
 **Safety**
-- Saying "stop" halts any motion at once, with no wake word needed.
+- Saying "stop" halts any motion at once, with no wake word needed, also when the policy client has stopped reporting.
+- A learned task does not start from a pose it was not trained from: if the arms can't reach the start pose he says so instead.
 - A latched e-stop cuts all motion until it is reset. It is set by the mic array's button, a gamepad button or the Foxglove tool panels, or by itself on a servo fault or a tilt. ([alfie_bringup](src/alfie_bringup/README.md) command_mux)
 
 **Teleoperation and tools**
@@ -86,7 +94,7 @@ turns a request into a tool call or a skill
 
 | Package | What it is |
 |---|---|
-| [alfie_agent](src/alfie_agent/README.md) | The conversation agent: transcript in, LLM turn with tools and skills, spoken reply out |
+| [alfie_agent](src/alfie_agent/README.md) | The conversation agent: transcript in, LLM turn with tools, skills and the camera picture, spoken reply out |
 | [alfie_asr](src/alfie_asr/README.md) | Hearing: speech and end-of-turn detection, Parakeet transcription, speaker identification |
 | [alfie_bringup](src/alfie_bringup/README.md) | Launch files for every bringup group, the body's core nodes (command mux, board status, robot_init, camera, odometry) |
 | [alfie_depth](src/alfie_depth/README.md) | Stereo depth from the head cameras and the nvblox obstacle map |
@@ -95,7 +103,7 @@ turns a request into a tool call or a skill
 | [alfie_foxglove_extension](src/alfie_foxglove_extension/README.md) | Alfie's Foxglove panels: Alfie Services, Episode Manager, Servo Tool, Gesture Editor, Map Editor, AlfieVR |
 | [alfie_gestures](src/alfie_gestures/README.md) | Keyframed gesture clips, the gesture node that plays them and keeps the arms at rest, and the gesture editor |
 | [alfie_gr00t](src/alfie_gr00t/README.md) | GR00T N1.7 integration: inference server and client, episode recording, conversion and review, training config |
-| [alfie_llm](src/alfie_llm/README.md) | The local MLC-LLM server (Qwen, OpenAI-compatible API on port 8000) as a ROS node |
+| [alfie_llm](src/alfie_llm/README.md) | The local MLC-LLM server (Qwen with vision, OpenAI-compatible API on localhost port 8000) as a ROS node |
 | [alfie_mic](src/alfie_mic/README.md) | The reSpeaker XVF3800 mic array: audio stream, DSP and DOA control, LED ring, stop button |
 | [alfie_msgs](src/alfie_msgs/README.md) | Custom messages and services for the boards, perception and speech |
 | [alfie_nanoowl](src/alfie_nanoowl/README.md) | On-demand open-vocabulary object detection (NanoOWL, TensorRT) |
@@ -127,7 +135,7 @@ Every node in the workspace, by its `ros2 run <package> <executable>` name.
 | | `idle_behavior` | hw | Lowest-priority life: eye glow, turning the head to voices and faces, a base turn toward them |
 | | `jetson_stats` | hw | Jetson temperatures, load, memory, disk and WiFi, 1 Hz |
 | | `robot_init` | init | Startup: head to zero, arms tucked, back homed, startup sound |
-| | `gstreamer_camera_node` | camera | The stereo USB camera as wide, center and full JPEG streams per eye |
+| | `gstreamer_camera_node` | camera | The stereo USB camera as wide, center and full JPEG streams per eye, and the left eye at native resolution on demand |
 | | `stereo_camera_info_pub` | camera | Calibrated CameraInfo for the wide streams |
 | | `imu_bridge` | odom | The back board's BNO085 as `/alfie/imu` |
 | | `odom_covariance_relay` | odom | Wheel odometry with covariances, for the EKF |

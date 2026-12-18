@@ -31,6 +31,12 @@ Legs (all CPU, no LLM call — the Orin has one LLM slot and the turn needs it):
   * **earlier** — temporal questions only ("yesterday", "last time"): episode
                   summaries older than the recent window already in the prompt.
 
+Nothing is said twice: a row the model already has in this conversation's
+history (``build(shown=...)``: the earlier messages as it saw them) is left
+out, a skill kept as its name and arguments only. In 13 days of logs the block
+was 67 % of each message the model read, and 36 % of the skill lines repeated
+one from earlier in the same conversation.
+
 Kept from lloyd: the budget (``budget_ms``; late legs are abandoned, not awaited),
 ``SessionFocus``-style keyword weights decaying per turn (so "what about the
 other one?" keeps its topic), carrying a late vault result to the next turn, and
@@ -262,13 +268,17 @@ class Prefetcher:
         found = self.skills.search(stems(text), limit=SKILLS_MAX, text=text)
         return render({"skills": [skill_mod.line(s) for s in found]}, self.max_chars)
 
-    def build(self, text, speaker=""):
+    def build(self, text, speaker="", shown=""):
         """
         Return ``(context_block, stats)`` for this user message.
 
         ``speaker`` (a recognized voice) answers first-person questions in place
         of ``primary_user``; ``"?"`` (a voice speaker ID didn't recognize)
         suppresses ``primary_user``.
+
+        ``shown``: the text of the conversation's earlier messages as the model
+        has them (``shown_in``). A row that is in there is not sent again;
+        ``stats["repeats"]`` counts them.
 
         ``context_block`` is "" when nothing relevant was found (or the message is
         too short); ``stats`` is a small dict for the turn's log line.
@@ -277,14 +287,16 @@ class Prefetcher:
         self.focus.update(text)
         kws = keywords(text)
         stats = {"skills": 0, "facts": 0, "vault": 0, "earlier": 0, "late": [],
-                 "carried": 0}
+                 "carried": 0, "repeats": 0}
         try:
             skill_rows = self._skills_leg(text)
         except Exception:  # a broken leg never breaks a turn
             skill_rows = []
         stats["skills"] = len(skill_rows)
         if len((text or "").strip()) < MIN_CHARS or not kws:
-            block = render({"skills": skill_rows}, self.max_chars)
+            sections = {"skills": skill_rows}
+            stats["repeats"] = _drop_shown(sections, shown)
+            block = render(sections, self.max_chars)
             return block, {**stats, "skipped": True, "chars": len(block),
                            "ms": round((time.monotonic() - t0) * 1000)}
 
@@ -320,6 +332,7 @@ class Prefetcher:
         if "vault" in stats["late"]:
             self._pending = (time.monotonic(), futs["vault"])
 
+        stats["repeats"] = _drop_shown(sections, shown)
         block = render(sections, self.max_chars)
         stats["ms"] = round((time.monotonic() - t0) * 1000)
         stats["chars"] = len(block)
@@ -337,6 +350,46 @@ class Prefetcher:
         except Exception:
             return []
         return res.get("rows", []) if isinstance(res, dict) else []
+
+
+AGAIN = "Skills described above that fit this too: "
+
+
+def shown_in(messages):
+    """The text of ``messages`` (a turn's history, as sent) that a context row
+    can be found in again: what the user messages say."""
+    out = []
+    for m in messages or []:
+        if m.get("role") != "user":
+            continue
+        content = m.get("content")
+        if isinstance(content, str):
+            out.append(content)
+        elif isinstance(content, (list, tuple)):
+            out.extend(p.get("text", "") for p in content if p.get("type") == "text")
+    return "\n".join(out)
+
+
+def _drop_shown(sections, shown):
+    """Take the rows already in ``shown`` out of ``sections`` (in place);
+    returns how many. A skill's name and arguments go to ``sections["again"]``:
+    the cue that it fits this message, without its description a second time."""
+    if not shown:
+        return 0
+    repeats, again = 0, []
+    for name, rows in list(sections.items()):
+        kept = []
+        for row in rows or []:
+            if f"- {row}" not in shown:
+                kept.append(row)
+                continue
+            repeats += 1
+            if name == "skills":
+                again.append(row.split(" — ", 1)[0])
+        sections[name] = kept
+    if again:
+        sections["again"] = again
+    return repeats
 
 
 def _recent_episode(path, cutoff):
@@ -385,6 +438,11 @@ def render(sections, max_chars):
         if added:
             out.append(heading)
             out.extend(added)
+    again = sections.get("again") or []
+    line = "\n" + AGAIN + ", ".join(again) + "." if again else ""
     if len(out) == 1:
-        return ""
+        # Nothing new: no heading to explain, just the pointer (if any).
+        return f"<context>{line}{tail}" if line else ""
+    if line and used + len(line) <= max_chars:
+        out.append(line)
     return "".join(out) + tail

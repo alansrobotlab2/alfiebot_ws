@@ -14,8 +14,9 @@ talking to that node over its local HTTP endpoint (the same shape as
     ``replace`` starts the room over.
   * ``identify_room(look_around?)`` -> which known room this is. With navigation
     running and the rooms drawn on the map (Foxglove Map Editor), that is the
-    outline he stands in. Otherwise one look straight ahead; if that isn't a confident match (or ``look_around``
-    is set) the head does the same sweep and all the views are matched
+    outline he stands in. Otherwise one look straight ahead; if that isn't a
+    confident match (or ``look_around`` is set) the head does the same sweep and
+    all the views are matched
     together, which doesn't depend on which way the robot happens to face.
   * ``forget_room(name)`` / ``list_rooms`` -> manage what has been learned.
 

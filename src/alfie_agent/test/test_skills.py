@@ -33,9 +33,10 @@ def tmp_reg(tmp_path):
 
 
 PACKAGED = ["allow_again", "ask_someone", "bring_soda", "bring_that", "check_door",
-            "check_house", "clean_room", "come_here", "deliver_message", "find_object", "follow_me",
-            "give_to_person", "go_back", "go_there", "go_to_place", "hand_over", "hold_this",
-            "keep_out", "let_go", "look_for", "move_a_little", "pick_up_soda_can", "put_soda_can_in_trash", "remember_place",
+            "check_house", "clean_room", "come_here", "deliver_message", "find_object",
+            "follow_me", "give_to_person", "go_and_look", "go_back", "go_there",
+            "go_to_place", "hand_over", "hold_this", "keep_out", "let_go", "look_for",
+            "move_a_little", "pick_up_soda_can", "put_soda_can_in_trash", "remember_place",
             "tell_everyone", "tell_me_when_seen"]
 
 
@@ -43,7 +44,8 @@ def test_packaged_skills_and_generated_task_skills(reg):
     assert reg.names() == PACKAGED
     assert reg.get("pick_up_soda_can")["steps"] == [{"task": "pick_up_soda_can"}]
     assert skills.signature(reg.get("clean_room")) == "clean_room(rounds?:int)"
-    assert skills.line(reg.get("pick_up_soda_can")) == "pick_up_soda_can() — Find a soda can and pick it up."
+    assert skills.line(reg.get("pick_up_soda_can")) == \
+        "pick_up_soda_can() — Find a soda can and pick it up."
 
 
 def test_resolve_builds_a_plan_from_the_task_registry(reg):
@@ -58,7 +60,8 @@ def test_resolve_builds_a_plan_from_the_task_registry(reg):
     assert reg.resolve("clean_room", {"rounds": "4"})["plan"]["rounds"] == 4
     assert reg.resolve("clean_room", {"rounds": 5.0})["plan"]["rounds"] == 5
     single = reg.resolve("put_soda_can_in_trash")["plan"]
-    assert single["rounds"] == 1 and [s["id"] for s in single["steps"]] == ["put_soda_can_in_trash"]
+    assert single["rounds"] == 1
+    assert [s["id"] for s in single["steps"]] == ["put_soda_can_in_trash"]
 
 
 @pytest.mark.parametrize("args, error", [
@@ -103,6 +106,37 @@ def test_a_match_pattern_puts_a_skill_first(reg, text, first):
     """Words like "go" and "this" say too little: a pattern offers the skill
     however many others share a word with the request."""
     assert reg.search(stems(text), text=text)[0]["name"] == first
+
+
+@pytest.mark.parametrize("text", [
+    "go see if the back door is closed", "check whether I left the stove on",
+    "What's on the kitchen counter?", "did I leave the oven on?", "go look at the stove",
+    "is the window open", "go check if the garage door is open",
+    "go to the kitchen and see if the stove is on"])
+def test_go_and_look_is_offered_for_a_question_about_a_place(reg, text):
+    assert reg.search(stems(text), text=text)[0]["name"] == "go_and_look"
+
+
+@pytest.mark.parametrize("text, wanted", [
+    ("go see if Gracie is in the kitchen", "look_for"), ("go find Gracie", "look_for"),
+    ("check whether Dani is in the family room", "look_for"),
+    ("see if the dog is in the kitchen", "look_for"),
+    ("go find my keys", "find_object"), ("where are my keys", "find_object"),
+    ("I left my phone somewhere, find it", "find_object"),
+    ("see who's at the door", "check_door"), ("check the house", "check_house")])
+def test_go_and_look_does_not_crowd_out_people_and_things(reg, text, wanted):
+    found = [s["name"] for s in reg.search(stems(text), text=text)]
+    assert wanted in found and found[0] != "go_and_look", found
+
+
+def test_go_and_look_plan(reg):
+    plan = reg.resolve("go_and_look", {"place": "kitchen", "question": "Is the stove on?"})["plan"]
+    assert plan["steps"] == [{"go": "{place}"}, {"see": "{question}"}, {"return": "start"}]
+    assert plan["say"]["done"] == "{report}" and "{why}" in plan["say"]["failed"]
+    assert "needs" in reg.resolve("go_and_look", {"place": "kitchen"})["error"]
+    assert "timer" in reg.get("go_and_look")["description"]
+    door = [next(iter(s)) for s in reg.resolve("check_door")["plan"]["steps"]]
+    assert door == ["go", "spot", "glance", "notify"]
 
 
 @pytest.mark.parametrize("text", ["Come back.", "go back", "come back here", "come to me"])
@@ -171,3 +205,16 @@ def test_broken_task_registry_keeps_the_previous_skills(tmp_path):
     tasks.write_text("tasks: {x: {text: ''}}\n")
     assert reg.names() == PACKAGED
     assert len(errors) == 1 and "task registry" in errors[0]
+
+
+def test_look_for_is_offered_first_for_a_name_no_description_holds(reg):
+    """A name is in no description: "Go see if Danny is in the office" shares
+    only "office" with one (go_to_place's). The shape of it is look_for's."""
+    def offered(text):
+        return [s["name"] for s in reg.search(stems(text), text=text)]
+    for text in ("Go see if Danny is in the office.", "check if Alan is home",
+                 "Go find Gracie", "see if the dog is in the yard"):
+        assert offered(text)[0] == "look_for", text
+    # ... and states are go_and_look's; a word of its examples is no cue.
+    assert offered("Check whether the stove is on.")[0] == "go_and_look"
+    assert "go_and_look" not in offered("Forget the garage.")

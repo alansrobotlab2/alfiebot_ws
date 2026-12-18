@@ -113,3 +113,48 @@ def test_summarize_names_recognized_speaker():
     harness.summarize([{"role": "user", "content": "hi"}], FakeLLM(),
                       speakers=["Alan"])
     assert "The user in this conversation is Alan." in FakeLLM.seen[-1]["content"]
+
+
+# --- replies that are almost the JSON asked for (5 of 186 logged summaries) --------
+
+def test_parse_summary_reads_an_unquoted_summary():
+    out = harness.parse_summary(
+        '{"summary": Alan checked that the audio was working. Alfie said it was.", '
+        '"facts": [{"entity": "Alan", "category": "state", "fact": "Alan uses a headset."}]}')
+    assert out == {"summary": "Alan checked that the audio was working. Alfie said it was.",
+                   "facts": [{"entity": "Alan", "category": "state",
+                              "fact": "Alan uses a headset."}]}
+
+
+def test_parse_summary_keeps_whole_sentences_of_a_summary_cut_short():
+    out = harness.parse_summary(
+        '{"summary": "They talked about a robot car. They also talked about a drone and said h')
+    assert out == {"summary": "They talked about a robot car.", "facts": []}
+
+
+def test_parse_summary_keeps_the_facts_that_are_whole_when_cut_in_the_facts():
+    out = harness.parse_summary(
+        '{"summary": "Alfie agreed the trade was worth it (131ms to 155ms).", "facts": ['
+        '{"entity": "Alan", "category": "goal", "fact": "Alan wants more free memory."}, '
+        '{"entity": "')
+    assert out["summary"] == "Alfie agreed the trade was worth it (131ms to 155ms)."
+    assert [f["fact"] for f in out["facts"]] == ["Alan wants more free memory."]
+
+
+def test_parse_summary_never_stores_json_text_as_the_summary():
+    assert harness.parse_summary('{"facts": [')["summary"] == ""
+    assert harness.parse_summary('{"summary": "He said \\"hi\\" twice."')["summary"] == \
+        'He said "hi" twice.'
+
+
+def test_summarize_passes_priority_to_the_client_and_asks_for_room():
+    seen = {}
+
+    class LLM:
+        def stream_completion(self, messages, *, is_current, max_tokens=None, **kw):
+            seen.update(kw, max_tokens=max_tokens)
+            return '{"summary": "s", "facts": []}'
+    out = harness.summarize([{"role": "user", "content": "hi"}], LLM(),
+                            priority=2, preemptible=True)
+    assert out == {"summary": "s", "facts": []}
+    assert seen == {"priority": 2, "preemptible": True, "max_tokens": 512}

@@ -19,6 +19,7 @@ def node(groot=True, quiet=True):
     n.body.wants_reply.return_value = False
     n.body.stop_all.return_value = ['groot']
     n._groot_quiet = lambda: AgentNode._groot_quiet(n)
+    n._act_on = lambda *a: AgentNode._act_on(n, *a)
     n._paused = False
     n._llm_ready = True
     return n

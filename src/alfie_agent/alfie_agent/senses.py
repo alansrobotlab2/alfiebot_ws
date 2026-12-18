@@ -139,7 +139,8 @@ class Senses:
                 where = f'toward the {place}' if place else None
             where = where or direction_words(bearing)
             self.look(bearing)
-        text = SAY.get(label, f'I heard {label.replace("_", " ")}') + (f', {where}' if where else '')
+        text = SAY.get(label, f'I heard {label.replace("_", " ")}') + \
+            (f', {where}' if where else '')
         self.events.append((time.time(), label, where, float(score)))
         self.log(f'sound: {label} ({score:.2f}) {where or ""}')
         if label in ANNOUNCE_NOW:
@@ -222,7 +223,8 @@ class Senses:
             name = b.get('name') or ''
             who = f'{name}, ' if name else ''
             for attempt in range(2):
-                q = f'{who}are you OK?' if attempt == 0 else f'{who}are you OK? Say yes if you are.'
+                q = f'{who}are you OK?' if attempt == 0 else \
+                    f'{who}are you OK? Say yes if you are.'
                 answer = self.ask(q, ANSWER_S)
                 if answer is None:            # couldn't ask (busy): try again later
                     self._checked.pop(b['track'], None)

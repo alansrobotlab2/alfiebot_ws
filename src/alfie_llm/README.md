@@ -37,14 +37,14 @@ running agent pins again on the fresh server.
 | | Name | Type | |
 |---|---|---|---|
 | out | `llm/ready` | `std_msgs/Bool` (latched: RELIABLE, TRANSIENT_LOCAL) | False at start and on failure; true once `GET /v1/models` answers 200 |
-| HTTP | `0.0.0.0:8000` | OpenAI-compatible (`mlc_llm serve`) | `GET /v1/models`, `POST /v1/chat/completions` (the agent streams with `stream=True`) |
+| HTTP | `127.0.0.1:8000` | OpenAI-compatible (`mlc_llm serve`) | `GET /v1/models`, `POST /v1/chat/completions` (the agent streams with `stream=True`) |
 
 The node runs, in a bash child:
 
 ```bash
 cd ~/mlc-llm && source .envrc.local && \
 MLC_PREFIX_CACHE_FORK_RECYCLED=<0|1> exec .venv/bin/python -m mlc_llm serve <model> \
-  --model-lib <model_lib> --device cuda:0 --mode interactive --host 0.0.0.0 --port 8000 \
+  --model-lib <model_lib> --device cuda:0 --mode interactive --host 127.0.0.1 --port 8000 \
   --enable-debug --overrides "context_window_size=...;max_history_size=...;max_num_sequence=...;prefix_cache_max_num_recycling_seqs=...;gpu_memory_utilization=..."
 ```
 
@@ -109,7 +109,7 @@ Read once at start. Relative paths are under `mlc_dir`.
 | `model_lib` | `dist/qwen4-35B-A3B-q4f16_1-dt/lib.so` | Compiled model library; must come from the same build as `model` |
 | `device` | `cuda:0` | |
 | `mode` | `interactive` | `mlc_llm serve --mode` |
-| `host`, `port` | `0.0.0.0`, 8000 | The agent's `llm_base_url` default is `http://localhost:8000/v1` |
+| `host`, `port` | `127.0.0.1`, 8000 | Local only: the server has no authentication, and with `--enable-debug` any client can pin a prompt and use up the one working slot. The agent's `llm_base_url` default is `http://localhost:8000/v1`. To serve other machines, set `host` to `0.0.0.0` in `bringup_agent.launch.py` |
 | `context_window_size` | 32768 | KV-cache context cap |
 | `max_num_sequence` | 2 | |
 | `prefix_cache_recycling_seqs` | 0 | Bringup: 2 |

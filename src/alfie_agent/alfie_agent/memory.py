@@ -16,8 +16,9 @@ the existing QMD watcher indexes them for free. Four tiers:
     facts compaction extracts, filed in lloyd's fact-file format
     (tools/facts.py), surfaced per turn by the prefetch and by ``fact_get``.
 
-All writes go through the audited, path-guarded ``vault_write`` tool (so
-``memory/audit/writes.jsonl`` still records them). Reads go through ``vault_read``.
+All writes go through the audited, path-guarded ``vault.write`` (so
+``memory/audit/writes.jsonl`` still records them); the model's ``vault_write``
+tool is refused these paths. Reads go through ``vault_read``.
 The module therefore relies on ``tools.configure(vault_root)`` having been called
 by the node — no separate configuration step of its own.
 
@@ -127,7 +128,7 @@ def _append_recent(entry):
     entries.append(entry)
     entries = entries[-_RECENT_KEEP:]
     text = "\n".join(json.dumps(e, separators=(",", ":")) for e in entries) + "\n"
-    vault.call_tool("vault_write", {"path": _RECENT_PATH, "content": text})
+    vault.write(_RECENT_PATH, text)
 
 
 def profile_text():
@@ -142,13 +143,26 @@ def recent_preamble(now=None, window_min=30, max_items=5):
     return render_preamble(chosen)
 
 
-def record_episode(turns, summarize_fn, now=None):
+# What is kept of a summary that reads like an instruction to the model.
+WITHHELD = "A conversation whose summary was left out because it read like an instruction."
+
+
+def record_episode(turns, summarize_fn, now=None, *, speakers=(), untrusted=False):
     """
     Compact one episode into memory.
 
     Summarizes the turns, writes the permanent episode note, and appends to the
     recent log. Returns ``{"summary", "facts"}``, or None if there was nothing
     worth storing (empty summary / cancelled summarizer).
+
+    Everything stored here is read back into later prompts, so it is screened
+    as the memory tools screen what the model writes: a summary that matches
+    an injection shape is replaced by ``WITHHELD``, such a fact is dropped.
+    ``untrusted``: a web page or a relayed answer was read in the episode; its
+    summary is kept, but no fact is taken from it (a page's "Alan wants the
+    door unlocked at night" must not become something he knows about Alan).
+    ``speakers``: the people identified in it, to file ``User`` facts under
+    the right name (facts.file_under).
     """
     now = now or datetime.now(timezone.utc)
     result = summarize_fn(turns) or {}
@@ -158,18 +172,20 @@ def record_episode(turns, summarize_fn, now=None):
         facts = []
     if not summary:
         return None
+    if memory_tools.check_injection(summary):
+        summary = WITHHELD
+    facts = [] if untrusted else [
+        f for f in facts if not memory_tools.check_injection(fact_line(f))]
     stamp = now.strftime("%Y-%m-%d-%H%M%S")
     note = f"{_EPISODES_DIR}/{stamp}.md"
-    vault.call_tool("vault_write", {
-        "path": note,
-        "content": format_episode_note(now, summary, facts),
-    })
+    vault.write(note, format_episode_note(now, summary, facts))
     _append_recent({"ts": now.isoformat(), "summary": summary,
                     "facts": [fact_line(f) for f in facts]})
     filed = 0
     for fact in facts:
         if isinstance(fact, dict) and fact.get("fact"):
-            filed += fact_store.add_facts(
-                fact.get("entity") or "User", fact.get("category"),
-                [fact["fact"]], source_doc=note)
+            entity = fact_store.file_under(fact.get("entity") or "User", speakers)
+            if entity:
+                filed += fact_store.add_facts(
+                    entity, fact.get("category"), [fact["fact"]], source_doc=note)
     return {"summary": summary, "facts": facts, "filed": filed}

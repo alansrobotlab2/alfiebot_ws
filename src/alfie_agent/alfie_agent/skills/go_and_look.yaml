@@ -1,0 +1,31 @@
+# "Go see if the back door is closed": drive there, take three pictures (ahead,
+# left, right), and the model that sees answers the question from them; then
+# back to say it. The answer is only ever said (or sent): it names no place,
+# person or thing for another step. Needs agent_node's picture / vision hooks;
+# without them the skill is refused before he drives off.
+name: go_and_look
+title: take a look at the {place}
+kind: errand
+description: >-
+  Go to a place, look at it with your own eyes and say what you see there:
+  whether a door or a window is open or closed, whether the stove or a light
+  is still on, what is on a counter. For "go see if the patio door is
+  closed", "check whether the stove is on", "what is on the kitchen
+  counter?". Schedule it with the timer tool for regular checks.
+triggers: [check, whether, closed, open, shut, stove, oven, door, window, counter, light]
+# "see" and "check" are look_for's words too, so a pattern puts this skill first
+# for the shapes that ask about a thing or a state ("see if the", "whether I",
+# "did I leave"), and not when the thing is a pet. The description names no
+# other skill's subject (people, fetching): every word in it is matched on.
+match: '\b(go|come)( and)? (see|check|look)( \w+)? (what|how)\b|\b(see|check|look|find out) (if|whether) (the|my|our|i|we|there|it|a|an|any)\b(?! (dog|cat|puppy|kids?|baby)\b)|\b(go|come)( and)? (check on|look at|(have|take) a look at) (the|my|our)\b(?! (dog|cat|puppy|kids?|baby)\b)|\bdid (i|we) (leave|turn|shut|close|lock)\b'
+limit_s: 900
+params:
+  place: {type: string, description: "the room or spot to look in, e.g. 'kitchen'"}
+  question: {type: string, description: "what to find out there, as a question: 'Is the back door closed?'"}
+steps:
+  - go: "{place}"
+  - see: "{question}"
+  - return: start
+say:
+  done: "{report}"
+  failed: "I couldn't check the {place}: {why}."

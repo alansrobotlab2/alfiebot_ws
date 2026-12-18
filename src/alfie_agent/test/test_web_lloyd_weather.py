@@ -100,7 +100,8 @@ def test_weather_formats_forecast():
     weather._geo_cache.clear()
     geo = mock.Mock(**{"json.return_value": {"results": [
         {"name": "Portland", "admin1": "Maine", "country": "US", "latitude": 1, "longitude": 2},
-        {"name": "Portland", "admin1": "Oregon", "country": "US", "latitude": 3, "longitude": 4}]}})
+        {"name": "Portland", "admin1": "Oregon", "country": "US",
+         "latitude": 3, "longitude": 4}]}})
     fc = mock.Mock(**{"json.return_value": {
         "current": {"temperature_2m": 59.4, "apparent_temperature": 57, "weather_code": 3,
                     "wind_speed_10m": 6},

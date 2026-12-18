@@ -2,12 +2,26 @@
 
 The conversation **brain** for Alfie. It bridges ASR and TTS: it takes a
 transcript (`asrresult`), runs an agentic turn against the local MLC-LLM server
-(Qwen4 35B-A3B) — which can call **tools** such as reading, writing, and
-searching notes in a shared Obsidian vault — and publishes the spoken reply as
-`speechrequest`s, clause by clause while the model is still writing. Ported
-(minimal slice) from the [lloyd](https://github.com/alansrobotlab2/lloyd) agent;
-the voice behaviour follows lloyd's `architecture/voice.md` (see
-[Voice behaviour](#voice-behaviour)).
+(Qwen4 35B-A3B, the vision build) — which can call **tools** such as reading,
+writing, and searching notes in a shared Obsidian vault — and publishes the
+spoken reply as `speechrequest`s, clause by clause while the model is still
+writing. Ported (minimal slice) from the
+[lloyd](https://github.com/alansrobotlab2/lloyd) agent; the voice behaviour
+follows lloyd's `architecture/voice.md` (see [Voice behaviour](#voice-behaviour)).
+
+What he can do, and where it is described:
+
+| | |
+|---|---|
+| Talk | wake word or his name, follow-ups without it, interruptions, end words, staying out of talk that is not for him ([Voice behaviour](#voice-behaviour), [Ending a conversation](#ending-a-conversation)) |
+| See | the camera picture goes to the same model: with a question about what is in front of him, on `look`, as a close-up of one thing, and from the places an errand goes to ([What he sees](#what-he-sees)) |
+| Remember | facts about people, a short list he curates, summaries of earlier conversations, notes in the vault ([Context management & memory](#context-management--memory)) |
+| Know who is there | voices, faces, pets, who said what ([Speaker ID](#speaker-id), [Face ID](#face-id), [Who is speaking](#who-is-speaking), [People](#people), [Pets](#pets)) |
+| Move | head, gestures, holding and handing things over, the trained GR00T tasks ([Body tools](#body-tools), [Skills](#skills)) |
+| Go places | rooms and people on the house map: fetch someone, carry a message, check a door, go and look at something, follow, patrol ([Errands](#errands), [Plans](#plans)) |
+| Notice | sounds, waves, someone on the floor, arrivals ([Senses](#senses)) |
+| Look things up | time, sums, weather, the web, lloyd ([Web and lloyd](#web-and-lloyd)) |
+| Keep time | timers and reminders, which may run a skill ([Body tools](#body-tools)) |
 
 ## Architecture
 
@@ -22,9 +36,22 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
                 └─▶ speechrequest (TTS),  generating (thinking LED)
 ```
 
-- **`agent_node.py`** — ROS node: topic I/O, wake gating, conversation rules,
-  pause-then-decide barge-in, turn-id cancellation, fillers, latency log.
-  Delegates thinking to the harness.
+- **`agent_node.py`** — ROS node: topic I/O, pause-then-decide barge-in,
+  turn-id cancellation, fillers, latency log. Delegates thinking to the
+  harness, and the question "what does this transcript do?" to `gate.py`.
+- **`gate.py`** — the conversation rules as pure functions, no ROS: `hear()`
+  takes one transcript down the ladder (motion stop, an errand's question,
+  GR00T quiet, a paused reply, echo, the wake gate, end words, backchannels,
+  holding, turn) and returns a `Verdict` the node carries out; `State` answers
+  "is a reply under way", "may he greet", "may a plan take its next step" from
+  one snapshot, where five hand-written conditions used to drift apart.
+  `test/test_gate.py` walks the ladder; `test/test_hearing.py` runs transcripts
+  through a node without ROS.
+- **`camera.py`** — `Frames`: the left eye's latest frame while a conversation
+  is open (so a picture costs no wait), one frame on demand otherwise, and the
+  native-resolution frame for a close-up.
+- **`picture.py`** — a camera frame as the model gets it: 704x512, as a message
+  part, with the question, or cut out around one thing (`zoom`).
 - **`speakable.py`** — `ClauseStream`: streamed text → speakable clauses (lloyd's).
 - **`conversation.py`** — backchannel / closer / stopper vocabularies, transcript
   wake, mention and echo detection, tool fillers.
@@ -37,7 +64,9 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
   parsed), and each result goes back as a `tool`-role message. Measured
   2026-12-04 with `eval/tool_choice_eval.py`: 39/40 against a pinned server,
   vs 26/40 with the old Qwen3 JSON prompt.
-- **`llm_client.py`** — streaming client for the MLC-LLM OpenAI-compatible server.
+- **`llm_client.py`** — streaming client for the MLC-LLM OpenAI-compatible
+  server, and the queue for its one working slot (see
+  [One model, one slot](#one-model-one-slot)).
 - **`prompt_builder.py`** — assembles the system prompt: anti-compliance directive
   + SOUL personality + tool protocol + gesture-tag rules + spoken rules (style
   and sound tags). Loads `SOUL.md` from the vault
@@ -68,6 +97,10 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 - **`tools/`** — in-process tool modules behind lloyd's `list_tools()` /
   `call_tool()` interface (so they can be lifted behind an MCP server later):
   - `vault.py` — `vault_read`, `vault_write` (path-escape-guarded, audited).
+    The model's `vault_write` cannot touch `alfie/SOUL.md`, `alfie/MEMORY.md`
+    or `memory/`: his personality, the list injected into every prompt and
+    what memory wrote. `MEMORY.md` changes only through the `memory_*` tools,
+    which cap and screen it.
   - `qmd_search.py` — `vault_search` via the QMD daemon (below).
   - `memory_tools.py` — `memory_add`, `memory_replace`, `memory_remove` over the
     curated `alfie/MEMORY.md` (byte-capped, injection-screened).
@@ -93,7 +126,9 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
     `who_do_you_know`, `rename_person` (both stores at once); see [People](#people)
     and [Pets](#pets).
 
-  31 tools in all. `clear_estop` refuses until the e-stop has been latched for
+  - `plan.py` — `plan`: several things in order (see [Plans](#plans)).
+
+  32 tools in all. `clear_estop` refuses until the e-stop has been latched for
   `estop_reset_min_hold_sec` (5 s), so Alfie can't clear it on hearing his own
   "E-stop engaged".
 
@@ -131,10 +166,13 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 | in | `groot/takeover` | `std_msgs/String` (latched) — VR operator took over a run: the running task is cancelled |
 | out | `cmd/{left_arm,right_arm,head,back}/groot` | `ArmCmd` / `HeadCmd` / `BackCmd` — a skill's start pose, through GR00T's own mux inputs (as `ab_trial.py`) |
 | out | `cmd/{left_arm,right_arm,back}/hold` | `ArmCmd` / `BackCmd` — holding an item (mux `hold` source, priority 60), 50 Hz |
+| in | `mux/state` | `std_msgs/String` JSON (latched, 1 Hz) — command_mux: who drives each subsystem; a hold follows an operator who takes an arm |
 | out | `gesture/play` / `gesture/cue` / `gesture/stop` | `std_msgs/String` JSON / `std_msgs/String` JSON / `std_msgs/Empty` — alfie_gestures gesture_node |
 | in | `gesture/result` | `std_msgs/String` JSON — gesture_node's answer to a `gesture/play` |
 | in | `sound_events` | `alfie_msgs/SoundEvent` — alfie_senses (see [Senses](#senses)) |
 | in | `bodies` | `alfie_msgs/Bodies` — alfie_senses body_node: whole bodies, waves, pointing, lying down |
+| in | `stereo_camera/left_full/image_raw/compressed` | `sensor_msgs/CompressedImage` — what he sees, subscribed only while a conversation is open (latest frame kept) or for one frame (`camera.py`) |
+| in | `stereo_camera/left_native/image_raw/compressed` | `sensor_msgs/CompressedImage` — the same eye at the camera's own 1600x1164, for one frame when `look` is asked for a close-up; the camera node encodes it only while someone is subscribed |
 
 Errands add `nav/navigate_to_pose` (action), `nav/info`, `nav/localization`,
 `nav/map_planning`, `nav/localize` and `nav/head_yield`, TF on `/alfie/tf`, and
@@ -150,9 +188,9 @@ scans; param `nanoowl_service`), `estop_reset`, `asr/enroll_speaker`,
 The node is the package's only entry point (`agent_node`). Bringup runs it in
 the `agent` group (`alfie_bringup/launch/bringup_agent.launch.py`, the
 `alfie@agent` user service) together with the LLM, ASR and wakeword nodes, and
-overrides four defaults: `primary_user: Alan`, `faithful_history: true`,
-`warm_episode: true`, `pin_prefix_only: true`. The voice-only `alfie_chat.py`
-sets the last three. Restart the agent and the LLM together (`alfie restart
+overrides five defaults: `primary_user: Alan`, `faithful_history: true`,
+`warm_episode: true`, `pin_prefix_only: true`, `llm_vision: true`. The
+voice-only `alfie_chat.py` sets the middle three. Restart the agent and the LLM together (`alfie restart
 agent`): restarting `agent_node` alone can wedge the engine with a pinned
 prompt.
 
@@ -165,6 +203,7 @@ prompt.
 | `qmd_skip_rerank` | `true` | skip the cross-encoder reranker (unneeded in agent use; much faster on CPU) |
 | `room_url` | `http://localhost:8182/` | alfie_room room-recognition HTTP service |
 | `llm_vision` | `False` | the LLM served can see: `look` shows it the camera picture too ([What he sees](#what-he-sees)); bringup turns it on together with the vision build |
+| `picture_with_question` | `true` | with `llm_vision`: words about what is in front of him ("what is this?", "what am I holding?") go to the model together with the camera picture, without a `look` call ([What he sees](#what-he-sees)) |
 | `nanoowl_service` / `nanoowl_timeout` | `nanoowl/detect` / `10.0` | on-demand detector service and its time budget (s) |
 | `estop_reset_min_hold_sec` | `5.0` | `clear_estop` refuses until the latch has been held this long |
 | `max_tool_iters` | `4` | max tool round-trips per turn |
@@ -193,6 +232,8 @@ prompt.
 | `followup_window_s` | `6.0` | listening window after a wake / after each reply |
 | `question_window_s` | `10.0` | window after a reply that ended with a question (not after a "what do you mean?" reply: that gets `followup_window_s`) |
 | `lost_limit` | `2` | replies in a row saying he can't tell what was meant before Alfie leaves the conversation, the last one unspoken (0 = never) |
+| `side_talk_pass` | `true` | the model may answer `<pass>` to talk that is not for him and stay silent ([Voice behaviour](#voice-behaviour)) |
+| `hold_max_s` | `4.0` | a request whose speaker is talking again by the time its transcript arrives waits for the rest, at most this long (0 = answer at once) |
 | `merge_gap_s` | `3.0` | an utterance starting this soon after the last one, before any of its reply was heard, is answered together with it (0 = off) |
 | `text_wake` | `true` | a transcript that opens with a wake phrase wakes Alfie |
 | `closer_ack` | `true` | say a short sign-off ("You're welcome.", "Bye!") after a polite end word |
@@ -258,6 +299,67 @@ prompt.
   before anything was heard). If the second starts within `merge_gap_s` of the
   first, no tool has run and none of the reply has been heard, the two are
   answered as one request; otherwise it is a new request, as before.
+- **Still talking: hold.** The turn model can also commit while the speaker
+  only paused. When the VAD says speech began again after the utterance ended
+  (`vad/speech` rising later than its `speech_end`), the request is held
+  instead of answered: the next transcript is joined to it and the two are
+  answered as one. It is released when nobody has spoken for 1.5 s, on an
+  empty transcript, or after `hold_max_s` (4 s) whatever the VAD says. A VAD
+  that was already up before the utterance ended (room noise) holds nothing.
+  An end word drops what was held. This comes before the merge above: nothing
+  was started, so nothing has to be cancelled. It goes by the VAD alone, as
+  the merge does: someone else who starts talking right after a request (or a
+  television) delays the answer the same way and their words are joined to
+  it. `hold_max_s: 0` turns it off. Tested on transcripts and VAD edges fed to
+  the node, not yet with a live voice (2026-12-17).
+- **Not for him: `<pass>`.** The window stays open after a reply, so talk
+  between other people, or the television, arrives as a turn. The system
+  prompt (`side_talk_pass`) lets the model answer exactly `<pass>` to speech
+  that is plainly not meant for him: nothing is spoken, the turn is not put in
+  the history, and a second pass in a row closes the conversation as "Leaving
+  when lost" does. An utterance that began with his name carries the note
+  `(They said your name.)`, and is his. The marker never reaches TTS
+  (`SpokenFilter`). The stop words, end words and echo checks run before the
+  model and are unchanged.
+
+  Measured on the real model with `eval/pass_eval.py` (2026-12-17, temperature
+  0; the agent runs at 0.7): 18 pieces of side talk, most of them from the
+  conversation logs, and 20 things said to him.
+
+  | Rule in the prompt | side talk passed on | his own answered | passes in `tool_choice_eval` (63 requests) |
+  |---|---|---|---|
+  | none (before) | 0/18, 7 answered with "what do you mean?" | 20/20 | - |
+  | first wording, one sentence | 11/18 | 19/20 | 0 |
+  | **as shipped**: the kinds of side talk spelled out, "if you are not sure, answer" | **15/18** | **18/20** | 1, after a tool call |
+  | "much of what reaches you was not said to you" | 16/18 | 17/20 | 8, seven of them after his own tool call |
+  | as shipped + "never a way of saying you don't know" | 18/18 | 17/20 | 4 ("Who do you know?", "Good job.") |
+
+  Every sentence more about `<pass>` makes him use it more, on requests too, so
+  the rule stays short (the comment at `_PASS_RULE`). The three pieces he still
+  answers follow from what he just said ("That one seemed to be a tough one"
+  after a sum); the two of his own he passes on are "I'm just wondering why
+  you're rolling around" with nothing in the turn saying he is moving, and a
+  sentence about someone else with only the name note to say it is his.
+
+  Two cases are not left to the wording (`harness.run_turn`): a `<pass>` after
+  a tool call in the same turn, and a `<pass>` to words that began with his
+  name (`must_answer`). Either is asked once more for an answer in words, then
+  with the last, tool-free ask. That turned "Do I need an umbrella tomorrow?"
+  -> `weather` -> `<pass>` (the tool had nothing on tomorrow) into "I wasn't
+  able to get tomorrow's forecast", and "At six tonight tell everyone dinner
+  is ready" -> `timer` -> `<pass>` into "Done! ...". It is no guarantee: the
+  named sentence about someone else was answered in one run and passed three
+  times running in two others. A marker beside words is dropped from the reply
+  and the history.
+
+  The shipped wording was run three times (twice with the prompt pinned, once
+  without, the last with the committed set, in which the first names from the
+  logs are changed): 15/18 each time, his own 18, 18 and 19 of 20, and not the
+  same cases each time. Take the figures as that rough, and rougher at the
+  agent's temperature. Through the
+  running node, a transcript of side talk fed in after a reply was passed on in
+  1.5 s (`Not for him (pass): ...` in the log); not yet tried with live voices
+  in a room. `side_talk_pass: false` takes the rule out of the prompt.
 - **Leaving when lost.** A reply in which Alfie says he can't tell what was
   meant (`conversation.is_lost_reply`: "Flip what?", "I'm not sure what you
   mean", "Could you clarify?") is followed by the short window only. A second
@@ -277,6 +379,15 @@ prompt.
   that started it) ends normally. Depth pauses as well
   (`alfie_depth` `pause_during_groot`); senses, face and pet recognition were
   already paused.
+- **When a turn fails.** A turn that raises (the LLM server down, a timeout)
+  with nothing said yet says "Sorry, something went wrong on my end. Could you
+  say that again?"; the second failure running says the language model is not
+  answering. `agent/activity` carries `turn_failures`. Before 2026-12-17 the
+  filler ("One moment.") was the last thing heard.
+- **A tool call that ran out of tokens is not run.** A generation that ends at
+  `max_tokens` inside a `<tool_call>` used to be parsed as far as it got (a
+  note half written, a message cut mid sentence). Now the model is told its
+  call was cut off and writes it again with more room (800 tokens).
 - **Ending a conversation.** See [below](#ending-a-conversation).
 - **Latency.** Each turn logs one line, e.g.
   `[latency] eos->audio 1.30s | speech_end -> asr_done +451ms -> turn_start +1ms -> first_delta +479ms -> first_clause +303ms -> first_audio +56ms -> done +550ms | asr 120ms/1.5s (complete, p=0.50)`.
@@ -336,6 +447,23 @@ Alfie has no "new chat" button, so context is managed automatically as
     fields; `provenance: ALFIE_VOICE`). Exact duplicates are refused. Entity
     resolution, contradiction handling and graph edges are lloyd's nightly job
     and are not done on the Orin.
+
+  What is kept is checked on the way in (`memory.record_episode`):
+  - A summary the model wrote badly (unclosed JSON, text around it, a fence)
+    is salvaged field by field (`harness.parse_summary`); raw JSON is never
+    stored as the summary text. The five malformed summaries in the logs of
+    12-10..12-16 all come out clean.
+  - Summary and facts pass the same injection screen as `MEMORY.md`; what
+    fails is withheld, with a line in the log.
+  - An episode in which `web_search`, `web_fetch` or `ask_lloyd` returned
+    anything files **no facts**: the summary is kept, but a page's claims do
+    not become things Alfie knows about people.
+  - A fact about "the user", "speaker", "someone" is filed under the one person
+    who spoke in the episode when there was exactly one, else dropped
+    (`facts.file_under`), instead of piling up in a `User` folder.
+  - The summary request runs in the background and gives way to a turn or a
+    plan's step (it is asked again afterwards), so a conversation that starts
+    while the last one is being summarized no longer waits for it.
 - **Curated memory — `alfie/MEMORY.md`.** A short list the model edits itself with
   `memory_add` / `memory_replace` / `memory_remove` (lloyd's memory tools). Capped
   at `memory_max_bytes`; writes matching lloyd's prompt-injection shapes ("ignore
@@ -361,6 +489,15 @@ Alfie has no "new chat" button, so context is managed automatically as
     the vector leg matches *something* on a small vault, so it cannot gate;
   - **earlier** — only on explicit past-conversation cues ("yesterday", "what did
     we", "last time"): episode summaries older than the recent window.
+
+  Nothing is sent twice in a conversation: a fact, note or skill description
+  the model already has from an earlier turn's block is left out
+  (`prefetch.shown_in`), and a skill that fits again is named in one line
+  ("Skills described above that fit this too: ...") instead of described
+  again. Replayed over the 398 logged turns of 12-10..12-17, 45% of the
+  context text sent on a conversation's later turns was such a repeat (25%
+  over all turns). A row comes back when the turn that carried it has been
+  trimmed from the history.
 
   Messages under 10 characters (or with no content words) skip the three
   retrieval legs; the skills leg still runs. Measured on the Orin: 10–20 ms per turn.
@@ -417,7 +554,11 @@ half. Safety checks live in `Body`, next to the state they read.
   instead (see [Errands](#errands), "Scheduled and repeating errands"). Timers
   are kept in `timers_file` and survive a restart. One that came due while he
   was off is said to have been missed 30 s after the start; a skill is not run
-  late, and a repeating one goes on from its next time.
+  late, and a repeating one goes on from its next time. A second timer of the
+  same name gets the first free number ("tea", "tea 2"), and `cancel` takes
+  the one named exactly so before one that only contains the words. A
+  repeating timer keeps to its schedule: the next time is counted from when it
+  was due, not from when its run ended or its busy retry went through.
 - **`skill(name, args?)`** — runs a registered skill (see [Skills](#skills)).
   A task or sequence needs the GR00T client running and idle and the e-stop
   clear; errands need navigation (see [Errands](#errands)). There is no
@@ -442,7 +583,27 @@ half. Safety checks live in `Body`, next to the state they read.
   `abort`, `cancel`, `let go`, or any stopper) stops them all at once, and the plan they
   belong to (also between two of its steps, when nothing moves), and Alfie
   says "Stopped.": no wake word, no LLM call (`conversation.is_motion_stop`). A
-  hard `barge_in` stops them too.
+  hard `barge_in` stops them too. The policy client is told to stop every
+  time, whatever its status last said (it ignores that while idle), and a
+  client whose last status said "active" still counts as running for 20 s
+  after its status stops coming (`Body.groot_maybe_active`): a client that
+  hung mid-run used to read as "nothing to stop". An errand that ran a task
+  step stands the client down when it ends for the same reason.
+- **Start pose.** A task starts from its trained start pose. When the joints
+  have not settled there in `pose_timeout_s` (10 s): within three times a
+  joint's tolerance (arms and head 0.15 rad, grippers 0.3 rad, back 0.06 m;
+  `body.POSE_GIVE_UP`) he starts anyway and notes which joint was how far off
+  (the log, and the recent events of `task status`); further off, or with the
+  arms not reporting, he does not start the policy and says "I stopped clean
+  the room: I couldn't get into the start pose (right elbow pitch is 0.40 rad
+  off)." Before 2026-12-17 the policy was started from wherever the arms had
+  got to. Not yet run on the robot: if a joint habitually settles more than
+  its limit off, starts will be refused, and `POSE_GIVE_UP` is the knob.
+- **Holding and an operator.** While he holds something (`hold` source,
+  priority 60) and the mux (`mux/state`) says a higher source drives an arm or
+  the back (VR, servotool, the gesture editor), the hold follows the measured
+  position, so when the operator lets go the arm stays where it was left
+  instead of swinging back to where the hold began.
 
 ## Activity awareness
 
@@ -489,7 +650,7 @@ Four kinds:
 | task | one trained GR00T task | generated from every entry of `alfie_gr00t/config/tasks.yaml` that has a `description` (`pick_up_soda_can`, `put_soda_can_in_trash`) |
 | `sequence` | task steps in order, optionally repeated (`clean_room`) | `Body.run_skill` on a worker thread |
 | `prompt` | instructions returned to the LLM, to carry out with its other tools | the tool result; moves nothing itself |
-| `errand` | go / find / say / return / mark steps on the house map (`deliver_message`, `look_for`, `go_to_place`, `go_back`, `remember_place`) | `Body.run_errand` on a worker thread; see [Errands](#errands) |
+| `errand` | go / find / say / see / return / mark steps on the house map (`deliver_message`, `look_for`, `go_to_place`, `go_and_look`, `go_back`, `remember_place`) | `Body.run_errand` on a worker thread; see [Errands](#errands) |
 
 - **Where they live.** One YAML file per skill in `alfie_agent/skills/` (format
   in `skills/__init__.py`). What a GR00T task needs — exact training string,
@@ -572,7 +733,7 @@ word, the e-stop, VR takeover and the time limit (15 min, or the skill's
 | "Go tell Dani dinner is ready" | `deliver_message(who, message, place?)` | goes to the room (or where Dani was last seen), finds Dani, says "Danny, dinner is ready", comes back, says "I told Danny." |
 | "Go see if Gracie is in the kitchen" | `look_for(who, place?)` | goes, looks, comes back, reports either way |
 | "Go to the kitchen" | `go_to_place(place)` | goes and stays |
-| "Come back" | `go_back` | returns to where the last errand started ("come back to the office" is `go_to_place`) |
+| "Come back" | `go_back` | returns to where the last errand that drove somewhere started ("come back to the office" is `go_to_place`) |
 | "Remember this spot as the couch" | `remember_place(place)` | marks the spot on the map |
 | "Ask Dani if she'd like pizza" | `ask_someone(who, question, place?)` | finds Dani, asks, waits 12 s for the answer (asks once more if none), comes back, says "Danny said: ..." |
 | "Tell everyone dinner is ready" | `tell_everyone(message)` | drives to every place on the map, nearest first (taught places within 2.5 m of one already visited are skipped; rooms drawn on the map never are), says it in each, comes back |
@@ -581,7 +742,8 @@ word, the e-stop, VR takeover and the time limit (15 min, or the skill's
 | "Bring me a soda" | `bring_soda(place=kitchen)` | drives there, runs the trained `pick_up_soda_can`, holds the can, drives back, says "Here's your soda..." and lets go when the person answers (no answer in 20 s: keeps holding) |
 | "Back up a bit", "come closer", "scoot over", "turn around" | `move_a_little(direction, distance?)` | a small move from where he stands (0.3 m unless told; at most 0.5 m back, 1 m forward, 0.6 m sideways), no map needed |
 | "Hold this for me" | `hold_this` | holds his right hand out open, waits 20 s to be told it's there, says "Watch your fingers", closes gently and keeps hold until `let_go` |
-| "See who's at the door" | `check_door(place=front door)` | goes to the place, looks for known faces, people, dogs and packages, says what he sees and pushes it to `notify_url` |
+| "See who's at the door" | `check_door(place=front door)` | goes to the place, looks for known faces, people, dogs and packages, has the model word what the picture shows, says it and pushes it to `notify_url` |
+| "Go see if the back door is closed", "did I leave the stove on?" | `go_and_look(place, question)` | goes there, takes three pictures (ahead, 50 deg left, 50 deg right), the model answers the question from them, comes back and says it |
 | "Let go" | `let_go` | opens the grippers and stops holding (works any time, no map needed) |
 | "Tell me when Gracie comes into the kitchen" | `tell_me_when_seen(who, place?)` | returns at once; for 4 h, the first time Gracie is recognized (in the kitchen, if given) Alfie says "Gracie is in the kitchen." |
 | "Don't go past here" | `keep_out(name?)` | a no-go zone 1.2 m wide, 0.3-0.9 m ahead of Alfie, on the map (alfie_nav guard) |
@@ -603,7 +765,31 @@ wave aims `come_here` at that exact person.
 
 **Answers** (`ask`, `hand_over`): while an errand waits, the next transcript
 goes to it, with no wake word and not to the LLM (own-voice echo is dropped).
-The stop word still stops the errand.
+The stop word still stops the errand. A hand-over lets go on an answer that
+says they have it; "no", "wait", "hold on", "not yet" (`errand.KEEP`) and
+silence keep hold, since letting go would drop it.
+
+**Looking** (`see`, `glance`): the head goes level and straight (`see`: then
+50 deg left and right), each view gets 0.5 s to settle, and the pictures go to
+the model with the step's question (agent_node `_vision_question`: a prompt of
+its own, no tools, no history, 120 tokens, behind any spoken turn in the LLM
+queue). The answer, at most 300 characters, is `{report}`. It is words to say
+or send only: a step that takes a place, a zone or a name refuses a template
+filled from it (`errand.WORDS_ONLY`), so nothing written on a sign or said by
+the model about a picture can steer an errand. With no picture or no answer
+the step fails, unless an earlier `spot` already left a report (`check_door`
+then says what the detector saw). Without the vision build
+(`llm_vision: false`) `go_and_look` is refused before he drives off.
+
+**Stopped by someone else**: a drive that ends because navigation was stopped
+from outside (Stop in the Map Editor, alfie_nav's guard when he is lifted or
+e-stopped) ends the whole errand where he stands, in every step that drives
+(going, finding, following, small moves). Before 2026-12-17 only `go` did;
+a search went on to its next room.
+
+**"Come back"** means back from the last errand that drove somewhere. Small
+moves, taking or letting go of something and no-go zones do not move that
+point.
 
 **Fetching** (`task`, `hold`, `hand_over`): the `task` step runs a trained
 GR00T task from the task registry where Alfie stands (start pose, attempts and
@@ -624,7 +810,9 @@ and either `at` ("18:00", "6:30 pm"; tomorrow if already passed) or
 `minutes`, and `every_minutes` to repeat ("at 6 tell everyone dinner is
 ready", "check on Gracie every hour"). When it fires it runs the skill through
 the same checks as the skill tool; if another task is running it retries every
-minute (10 times), and failures are announced.
+minute (10 times), and failures are announced. A repeating one is armed
+again the moment it fires, so a run that fails, crashes or is refused cannot
+lose the schedule.
 
 **Small moves** (`nudge` step) are Nav2's own behaviors (`nav/backup`,
 `nav/drive_on_heading`, `nav/spin`) in the odometry frame. alfie_nav's guard
@@ -639,8 +827,10 @@ right arm on the `hold` mux source, gripper open (arms that hang are folded
 first). The gripper closes in 0.04 rad steps and stops where it lags 0.15 rad
 behind, then squeezes as `hold` does; closed past 0.70 rad means the hand is
 empty. Stopped, refused or empty, it always opens again and the arm goes back
-to rest. `move_a_little`, `hold_this` and `check_door` have only run against
-fakes so far, not on the robot (2026-12-15).
+to rest; stopped on the way out, the arm first stays where it is that moment
+instead of finishing the reach. `move_a_little`, `hold_this`, `check_door`
+and `go_and_look` have only run against fakes so far, not on the robot
+(2026-12-17).
 
 **Finding someone** (`find` step): the head sweeps all the way round (level
 for people, tilted down for dogs) and watches at each stop for the face or
@@ -742,11 +932,18 @@ mistake there is logged and left out).
   lloyd only serves `/api` to its trusted networks (Tailscale `100.64.0.0/10` by
   default), so the Orin reaches it over the tailnet.
 - **Untrusted-content guard.** Once `web_search`, `web_fetch` or `ask_lloyd` has
-  returned in a turn, the harness refuses `turn_head`, `gesture`, `skill`,
-  `learn_room`, `identify_room` and `forget_room` for the rest of that turn
-  (`harness.run_turn(taint_tools=, motion_tools=)`), and the reply's gesture
-  tags are dropped. A page that says "start the task" can't move the robot; the
-  user just asks again. `task` is not refused: a stop must always work.
+  returned in a turn, `tools.guard` refuses for the rest of that turn
+  (`harness.run_turn(taint_tools=, guard=)`):
+  - what moves him: `turn_head`, `gesture`, `skill`, `learn_room`,
+    `identify_room`, `forget_room`, `clear_estop`, and a `timer` that carries
+    a skill (motion later is still motion);
+  - what he keeps: `vault_write`, `memory_add` / `_replace` / `_remove`,
+    `learn_person`, `learn_pet`, `rename_person`.
+
+  The reply's gesture tags are dropped, and the episode files no facts (see
+  memory above). A page that says "start the task" or "remember that..." can
+  do neither; the user just asks again. `task` is not refused: a stop must
+  always work. A plain reminder `timer` is not refused either.
 
 **Tool choice** (`eval/tool_choice_eval.py`, real model, faked tools,
 2026-10-22, when it had 23 one-turn requests): 22/23. The miss is "look at the
@@ -760,6 +957,16 @@ does: text-only model 50/56, vision model 50/56, vision model with the `look`
 wording that goes with pictures 49/56. Each differs from the next by one request,
 a different one each time. "Hey, look over here" misses in all three (`look`
 instead of `turn_head`); with the picture wording he at least turns afterwards.
+Later that day, after the review's changes (the `<pass>` rule, `closer`,
+`go_and_look`, the guard on a pass after a tool call) and with 7 requests
+added for them: **59/63**, the earlier 56 at 52/56 and the new 7 all right.
+The four misses: "Look at the red cup" and "Hey, look over here" (`look`, not
+`turn_head`), "Who do you know?" (answered without the tool) and "Come back to
+the office" (`go_back`, not `go_to_place` with the room). "Go see if Danny is
+in the office" used to start `go_to_place`: a name is in no skill's
+description, so only "office" matched; `look_for` now has a `match` pattern
+for the shape of the request. Results and the scripts that ran them are in
+`~/alfie_data/llm_eval/2026-12-17-review/`.
 
 ## Speaker ID
 
@@ -894,6 +1101,44 @@ read, and say what is going on.
 
 - The left eye's full frame (`stereo_camera/left_full`, 800x582) is scaled to
   704x512, 352 tokens (`picture.py`). Bigger is much slower to read.
+- **With the question.** Words about what is in front of him ("what is this?",
+  "what am I holding?", "can you read this?", "how many fingers?";
+  `conversation.is_visual`) go to the model with the picture in the same
+  message (`picture_with_question`): one generation instead of a `look` call
+  and a second one. The frame is the latest one kept while the conversation is
+  open (`camera.Frames`), so it costs no wait. Everything else still uses
+  `look`. On the real model (`eval/picture_eval.py`, 2026-12-17) "What is in
+  front of you right now?" took 2.9 and 3.6 s this way against 3.5 and 3.8 s
+  through `look`, and "What colour are the doors over there?" 1.0 and 1.2 s.
+  The note with the picture (`picture.SEEN_NOTE`) has to say that `look` shows
+  the same view again: with a milder note the model called `look` anyway and
+  the turn took 5.9 s. Should it still call it, it gets the detector's list
+  and no second picture (`see.look_again`), or the close-up if it asked for
+  one. A question that is not about the picture ("What time is it?") is
+  answered as usual, picture or not.
+- **A close-up.** `look` with `closer` ("the label on the bottle") has the
+  detector find the thing and cuts it out of the camera's native frame
+  (1600x1164, `stereo_camera/left_native`, encoded only while asked for) at one
+  camera pixel per picture pixel where it fits: about 2.3x the detail of the
+  whole view, which is what small print needs. When the thing is not found, or
+  there is no native stream, he gets the whole view and is told so. Cutting it
+  out takes 18 ms; the native stream gives its first frame 0.17 s after it is
+  asked for and costs nothing while nobody reads it. In the eval the close-up
+  of a far doorway named two potted plants the whole view gave as "a small
+  storage bin"; reading small print has not been tried.
+- **Through the running node** (2026-12-17, transcripts fed to `asrresult`, a
+  dim room): "what do you see in front of you right now?" went out with the
+  picture and was answered in one generation with no tool, first audio 3.1 s
+  after the end of speech; "look closer at the couch, what is lying on it?"
+  called `look` with `closer: couch`, got the close-up from the native frame
+  in 0.12 s and answered in 5.3 s; asked for the top shelf of a bookshelf the
+  detector could not pick out, he got the whole view and said he could not
+  get a close-up. A long description still takes its time: about 200 tokens in
+  13 s while TTS is speaking the start of it.
+- **On errands.** The steps `see` (ahead, left and right) and `glance` (ahead)
+  ask the model a question about pictures taken where the errand went, with a
+  short prompt of its own, no tools and no history; the answer is in the
+  errand's report (see [Errands](#errands), `go_and_look`).
 - The server takes pictures in user messages only, so the harness takes the
   picture out of the tool result and adds it as a user message after the tool
   results, with a note saying what it is (`picture.NOTE`).
@@ -905,7 +1150,9 @@ read, and say what is going on.
 - Pictures never leave the robot and are not in the conversation log, only their
   size is.
 - Everything that moves him still goes by the detector, depth and the maps. The
-  model can describe a picture wrongly and sound sure of it.
+  model can describe a picture wrongly and sound sure of it. Writing in a
+  picture is something seen, not an instruction (said in the prompt; it is
+  still text an outsider could put in front of him).
 
 ## Conversation log
 
@@ -992,6 +1239,49 @@ facts is the **name**. `tools/people.py` keeps the voice and face stores in step
     within 1 s after, counts towards that person's voice. If they already have
     a voiceprint, it is folded in only if it already resembles it (≥ 0.4). If
     they don't, 3 agreeing utterances create one.
+
+## One model, one slot
+
+The MLC server holds the pinned system prompt and one working sequence, so one
+request runs at a time, and a second one sent meanwhile used to wait behind a
+lock in arrival order. `llm_client.py` now queues them:
+
+| Priority | Who | |
+|---|---|---|
+| `LIVE` | a spoken turn | goes first |
+| `STEP` | a plan's step, an errand's look at a place | behind a turn |
+| `BACKGROUND` | memory summary, pin, episode warm-up | behind both |
+
+- A request whose turn was superseded while it waited is never sent.
+- A request cut off while streaming (barge-in, a newer turn) has its
+  connection shut, so the server stops generating instead of finishing a reply
+  nobody will hear while the next turn waits.
+- A `preemptible` background request (the memory summary) is cut when
+  something more urgent arrives, and asked again later.
+- The pin and the episode warm-up are not cut once started: half a prompt read
+  is no use, and the turn waiting for it would read it again.
+
+`test/test_llm_client.py` checks each of these against a small HTTP server.
+On the real server (2026-12-17, `abort_check.py` in
+`~/alfie_data/llm_eval/2026-12-17-review/`):
+
+| A long request is cut, then a short one is sent | first token of the short one |
+|---|---|
+| nothing running before it | 0.05-0.10 s |
+| the long one was generating | 0.06-0.11 s (0.09-0.16 s the old way, noticed at its next token) |
+| the long one was still being read (3,000 new words) | 3.75 s, cut or not |
+
+So the cut costs nothing and frees a generating server at once, but **MLC reads
+a prompt to its end whoever is listening**, and the client cannot stop that:
+the reply headers only come with the first token. What a waiting turn gains
+from this section is the first rule (a superseded request is never sent) and
+the summary giving way once it is writing. The summary's own prompt is new
+text to the server (its own system prompt and the whole conversation), so a
+turn that starts while it is being read still waits that out: a few seconds
+for a long conversation. Giving the summary the pinned prefix would remove
+that; not done.
+The LLM server listens on `127.0.0.1` only (alfie_llm README): it has no
+authentication, and a pin from another machine would use up the slot.
 
 ## Prefix caching — fast first turns (`_pin_base_prefix`)
 
@@ -1162,15 +1452,28 @@ anticipation of future vault tooling.
 ```bash
 colcon build --packages-select alfie_agent
 colcon test --packages-select alfie_agent          # unit tests in test/
-# against the live MLC server (sequential requests; not mid-conversation)
+cd src/alfie_agent && python3 -m pytest -q test    # the same, ROS and the workspace sourced (~5 min)
+# against the MLC server, with the agent stopped (sequential requests; --pin as the agent does)
 PYTHONPATH=src/alfie_agent python3 src/alfie_agent/eval/memory_eval.py       # memory A/B
-PYTHONPATH=src/alfie_agent:src/alfie_gr00t python3 src/alfie_agent/eval/tool_choice_eval.py  # tool selection
+PYTHONPATH=src/alfie_agent:src/alfie_gr00t python3 src/alfie_agent/eval/tool_choice_eval.py --pin --vision  # tool selection (--only "umbrella,joke": those requests)
+PYTHONPATH=src/alfie_agent:src/alfie_gr00t python3 src/alfie_agent/eval/pass_eval.py --pin --vision         # side talk: <pass> or answer (--no-pass: without the rule)
+PYTHONPATH=src/alfie_agent:src/alfie_gr00t python3 src/alfie_agent/eval/picture_eval.py --pin frame.jpg     # pictures: with the question, look, errand
 PYTHONPATH=src/alfie_agent:src/alfie_gr00t python3 src/alfie_agent/eval/speaker_eval.py      # who is speaking
 PYTHONPATH=src/alfie_agent:src/alfie_gr00t:src/alfie_nav python3 src/alfie_agent/eval/plan_eval.py  # plans; agent stopped
 ```
 The unit tests need no running ROS graph, LLM or QMD (`test/conftest.py` falls
-back to the `alfie_gr00t` source tree when the workspace isn't sourced); the
+back to the `alfie_gr00t` source tree when the workspace isn't sourced, and
+keeps the tests off the real `~/alfie_logs/groot_attempts.jsonl`); the
 harness/LLM/QMD are verified live against the running servers.
+The lint tests pass since 2026-12-17: `test_flake8` checks every pyflakes and
+pycodestyle rule at 99 columns against the `[flake8]` section of `setup.cfg`,
+which leaves out what the code was never written to (quote style, import
+order, the docstring layout rules); `test_pep257` leaves out the same
+docstring rules; `test_copyright` is skipped (no headers).
+Never run an eval beside the running agent: a second pin wedges the server,
+and one took the engine down on 2026-12-17. Stop `alfie@agent`, serve the
+model by hand, and start the service again afterwards (the scripts kept in
+`~/alfie_data/llm_eval/` do this and watch the input voltage).
 `eval/speaker_eval.py` plays short scripted two-person conversations through
 the real prompt and model and checks the last reply uses the right name
 (`--baseline` renders them the pre-2026-12-05 way); it waits while a

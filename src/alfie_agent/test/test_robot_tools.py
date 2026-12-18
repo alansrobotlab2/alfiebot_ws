@@ -128,6 +128,9 @@ class FakeNode:
     def create_timer(self, period, cb):
         self.timers.append(cb)
 
+    def count_subscribers(self, topic):
+        return 0                      # (no gesture player)
+
     def get_logger(self):
         import logging
         return logging.getLogger("fake")
@@ -172,6 +175,36 @@ def test_body_plays_plan_then_goes_quiet():
 def _plan(name="clean_room", **args):
     from alfie_agent.skills import SkillRegistry
     return SkillRegistry().resolve(name, args)["plan"]
+
+
+def _robot(b, node, off=None):
+    """Servos and a back that go where the start pose (cmd/*/groot) tells them,
+    less ``off`` ({servo index 0..14 or "back": how far short}). Returns the
+    RobotLowState they report and ``off``, both live."""
+    from alfie_msgs.msg import RobotLowState
+    low, off = RobotLowState(), dict(off or {})
+
+    def wire(topic, first, field):
+        pub = node.pubs[topic]
+
+        def publish(msg):
+            pub.msgs.append(msg)
+            for i, servo in enumerate(getattr(msg, field)):
+                low.servo_state[first + i].current_location = \
+                    servo.target_location + off.get(first + i, 0.0)
+            b._low_state = (time.monotonic(), low)       # (Body holds its lock here)
+        pub.publish = publish
+    wire("cmd/left_arm/groot", 0, "joint_cmd")
+    wire("cmd/right_arm/groot", 6, "joint_cmd")
+    wire("cmd/head/groot", 12, "servos")
+    back = node.pubs["cmd/back/groot"]
+
+    def publish(msg):
+        back.msgs.append(msg)
+        low.back_state.current_position = msg.position + off.get("back", 0.0)
+        b._low_state = (time.monotonic(), low)
+    back.publish = publish
+    return low, off
 
 
 def test_body_task_lifecycle_and_stop_all():
@@ -312,8 +345,9 @@ PICK_TASK, TRASH_TASK = "find the can and pick it up", "put the can in the trash
 
 
 def test_clean_room_runs_pick_then_trash_without_deactivating():
-    b, node, said = _make(pose_timeout_s=0.1)
+    b, node, said = _make(pose_timeout_s=1.0)
     _idle(node)
+    _robot(b, node)
     assert b.run_skill(_plan(rounds=1))["ok"]
     assert "already doing" in b.run_skill(_plan(rounds=1))["error"]
     client = FakeClient(node, b)
@@ -332,8 +366,9 @@ def test_clean_room_runs_pick_then_trash_without_deactivating():
 
 
 def test_stop_cancels_clean_room_at_once():
-    b, node, said = _make(pose_timeout_s=0.1)
+    b, node, said = _make(pose_timeout_s=1.0)
     _idle(node)
+    _robot(b, node)
     assert b.run_skill(_plan(rounds=3))["ok"]
     client = FakeClient(node, b, done_after=100)
     try:
@@ -369,8 +404,9 @@ def _short(plan, max_s=0.5):
 
 
 def test_clean_room_gives_up_after_pick_timeouts():
-    b, node, said = _make(pose_timeout_s=0.1)
+    b, node, said = _make(pose_timeout_s=1.0)
     _idle(node)
+    _robot(b, node)
     assert b.run_skill(_short(_plan(rounds=2)))["ok"]
     client = FakeClient(node, b, done_after=100)
     try:
@@ -391,11 +427,21 @@ def _low_state(right_gripper):
 
 
 def test_timeout_counts_when_the_gripper_already_holds_the_can():
-    b, node, said = _make(pose_timeout_s=0.1)
+    b, node, said = _make(pose_timeout_s=1.0)
     _idle(node)
     node.subs["robotlowstate"](_low_state(0.40))
     assert b._accepts_timeout(_plan()["steps"][0])       # pick: holding
     assert not b._accepts_timeout(_plan()["steps"][1])   # trash: not released
+    # The start pose opens the hand; the policy then closes it on the can.
+    low, off = _robot(b, node)
+    activate = node.pubs["groot_client/activate"]
+
+    def policy(msg):
+        activate.msgs.append(msg)
+        if msg.data:
+            off[11] = 0.40
+            low.servo_state[11].current_location = 0.40
+    activate.publish = policy
     assert b.run_skill(_short(_plan(rounds=1)))["ok"]
     client = FakeClient(node, b, done_after=100)
     try:
@@ -455,7 +501,7 @@ def test_timer_run_skill_carries_its_origin(skill_tools):
 
 def test_skill_list_tool(skill_tools):
     listed = robot.call_tool("skill_list", {})
-    assert listed["total"] == 26 and len(listed["skills"]) == 26
+    assert listed["total"] == 27 and len(listed["skills"]) == 27
     found = robot.call_tool("skill_list", {"query": "tidy up"})["skills"]
     assert len(found) == 1 and found[0].startswith("clean_room(rounds?:int)")
     robot.configure()
@@ -539,8 +585,8 @@ def test_activity_line_wording():
         "policy": {"task": "pick up the can"}, "holding": True, "head": "nod",
         "watches": [{"who": "Gracie", "place": "kitchen", "left_s": 7200}],
         "timers": [{"label": "dinner", "remaining_s": 240, "runs": "tell_everyone"}],
-        "recent": [{"ago_s": 900, "text": "too old"}] +
-                  [{"ago_s": 10 * i, "text": f"e{i}"} for i in (4, 3, 2, 1)]})
+        "recent": [{"ago_s": 900, "text": "too old"}] + [
+            {"ago_s": 10 * i, "text": f"e{i}"} for i in (4, 3, 2, 1)]})
     assert '"pick up the can"' in line and "not by a skill of yours" in line
     assert "(Moving your head: nod.)" in line
     assert "let_go" in line and "Gracie in the kitchen (2 h left)" in line
@@ -854,3 +900,386 @@ def test_look_merges_and_uses_the_broad_list():
         assert asked[-1] == ("keys", None)
     finally:
         see.configure()
+
+
+# --- stops that do not wait for a status ------------------------------------------------
+
+def test_stop_always_stands_the_policy_client_down():
+    b, node, _ = _make()
+    acts = node.pubs["groot_client/activate"].msgs
+    assert b.stop_all() == [] and [m.data for m in acts] == [False]    # never heard from it
+    _status(node, True, "pick up the can")
+    assert b.groot_active() and b.groot_maybe_active()
+    # Its status stops coming (it hangs, the link drops): no proof that it stopped.
+    b._groot = (time.monotonic() - 5.0, b._groot[1])
+    assert not b.groot_active() and b.groot_maybe_active()
+    assert b.stop_all() == ["policy"] and [m.data for m in acts] == [False, False]
+    b._groot = (time.monotonic() - 25.0, b._groot[1])
+    assert not b.groot_maybe_active()
+    assert b.stop_all() == [] and len(acts) == 3                       # told to stop all the same
+    _idle(node)
+    assert not b.groot_maybe_active() and b.stop_all() == []
+
+
+def _errand_body(tmp_path, monkeypatch=None, **kw):
+    """The real Body on test_errand's fake house; with ``monkeypatch`` the head
+    turns at once (FakeNode has no head to report)."""
+    from alfie_agent import body as body_mod
+    from alfie_nav.keepout import ZoneStore
+    from alfie_nav.places import PlaceStore
+    from test_errand import FakeWorld
+    store = PlaceStore(tmp_path / "home.places.json")
+    store.add("family room", 6.0, 0.0, 0.0)
+    store.add("kitchen", 0.0, 6.0, 0.0)
+    b, node, said = _make(**kw)
+    world = FakeWorld(store, zones=ZoneStore(tmp_path / "home.keepout.json"))
+    b.attach_navigation(world, world, detect=lambda prompt, threshold: {"detections": []})
+    if monkeypatch is not None:
+        monkeypatch.setattr(body_mod._ErrandAct, "look",
+                            lambda self, yaw, pitch, timeout_s: not self.cancelled() or None)
+    return b, node, said, world
+
+
+def _do(b, said, skill, **args):
+    """Run an errand skill to its end (its last sentence is in ``said``)."""
+    from alfie_agent.skills import SkillRegistry
+    n = len(said)
+    res = b.run_errand(SkillRegistry().resolve(skill, args)["plan"])
+    assert res.get("ok"), res
+    assert _wait(lambda: not b.task_running() and len(said) > n, 10.0)
+
+
+def test_an_errand_with_a_task_step_stands_the_client_down_when_its_status_is_gone(tmp_path):
+    b, node, said, world = _errand_body(tmp_path)
+    _idle(node)
+
+    def lost(task, task_id):
+        b._groot = None                       # activated, then nothing more from the client
+        return "the policy client stopped reporting"
+    b._errand_task = lost
+    _do(b, said, "bring_soda")
+    assert said[-1] == "I couldn't bring the soda: the policy client stopped reporting."
+    assert [m.data for m in node.pubs["groot_client/activate"].msgs] == [False]
+    # an errand with no task step, and no policy running, leaves the client alone
+    _do(b, said, "go_to_place", place="family room")
+    assert len(node.pubs["groot_client/activate"].msgs) == 1
+
+
+# --- a start pose that was not reached -----------------------------------------------------
+
+def test_a_start_pose_a_little_off_starts_and_says_so():
+    b, node, said = _make(pose_timeout_s=0.3)
+    events = []
+    b.on_event = events.append
+    _idle(node)
+    _robot(b, node, off={8: 0.08})                    # right elbow: tolerance 0.05, limit 0.15
+    assert b.run_skill(_plan("pick_up_soda_can"))["ok"]
+    assert _wait(lambda: node.pubs["groot_client/task_description"].msgs, 3.0)
+    assert events == ["started pick up soda can off its start pose "
+                      "(right elbow pitch 0.08 rad off)"]
+    assert _wait(lambda: any(m.data for m in node.pubs["groot_client/activate"].msgs), 1.0)
+    b.stop_all()
+
+
+@pytest.mark.parametrize("off, why", [
+    ({8: 0.4}, "right elbow pitch is 0.40 rad off"),
+    ({5: 0.2, 11: 0.35}, "right gripper is 0.35 rad off"),     # 0.2 would do, 0.35 does not
+    ({"back": -0.1, 8: 0.1}, "back is 0.10 m off"),
+    (None, "the arms aren't reporting their position")])
+def test_a_start_pose_not_reached_does_not_start_the_policy(off, why):
+    b, node, said = _make(pose_timeout_s=0.2)
+    _idle(node)
+    if off is not None:
+        _robot(b, node, off=off)
+    assert b.run_skill(_plan("clean_room", rounds=2))["ok"]
+    assert _wait(lambda: not b.task_running(), 3.0)
+    assert said == [f"I stopped clean the room: I couldn't get into the start pose ({why})."]
+    assert not any(m.data for m in node.pubs["groot_client/activate"].msgs)
+    assert node.pubs["groot_client/task_description"].msgs == []
+    assert b.task_status()["last"]["result"] == said[0]
+
+
+def test_a_stop_on_the_way_to_the_start_pose_is_still_silent():
+    b, node, said = _make(pose_timeout_s=0.5)
+    _idle(node)
+    _robot(b, node, off={8: 0.4})
+    assert b.run_skill(_plan("pick_up_soda_can"))["ok"]
+    time.sleep(0.45)                                  # holding the pose, not there
+    assert b.stop_all() == ["task"]
+    time.sleep(0.6)
+    assert said == [] and b.task_status()["last"]["result"] == "stopped by voice"
+
+
+def test_an_errand_task_step_fails_when_the_start_pose_is_not_reached():
+    import threading
+    b, node, _ = _make(pose_timeout_s=0.2)
+    _idle(node)
+    _robot(b, node, off={2: -0.3})
+    task = {"description": "bring a soda", "cancel": threading.Event(), "stage": ""}
+    b._task = task
+    assert b._errand_task(task, "pick_up_soda_can") == \
+        "I couldn't get into the start pose (left elbow pitch is 0.30 rad off)"
+    assert not any(m.data for m in node.pubs["groot_client/activate"].msgs)
+    assert node.pubs["groot_client/task_description"].msgs == []
+
+
+# --- the hand held out, and the hold ------------------------------------------------------
+
+def test_a_stop_while_reaching_out_freezes_the_arm():
+    b, node, _ = _make()
+    low = node.subs["robotlowstate"]
+    at, sent = [0.0, 0.12, -1.48, -0.14, 0.0, 0.0], []
+
+    def arm(msg):                                  # a slow arm: a tenth of the way each time
+        want = [s.target_location for s in msg.joint_cmd]
+        sent.append(want)
+        at[:] = [a + 0.1 * (w - a) for a, w in zip(at, want)]
+        low(_low(at))
+    node.pubs["cmd/right_arm/hold"].publish = arm
+    low(_low(at))
+    t0 = time.monotonic()
+    assert b.reach_out(lambda: time.monotonic() - t0 > 0.15) is None     # "stop", half way out
+    time.sleep(0.3)
+    assert 0.2 < at[1] < 0.75                      # between tucked (0.12) and held out (0.86)
+    assert sent[-1][:5] == pytest.approx(at[:5], abs=0.01)   # told to stay where it is
+    backs = [m.position for m in node.pubs["cmd/back/hold"].msgs]
+    assert backs[0] == pytest.approx(0.34) and backs[-1] == 0.0    # the back too (it reads 0)
+    stopped_at = list(at)
+    b.put_away()                                   # what the take step does next
+    assert not b.holding() and sent[-1][5] == 0.0
+    assert at[:5] == pytest.approx(stopped_at[:5], abs=0.01)
+
+
+def _owners(node, **owners):
+    import json
+    from std_msgs.msg import String
+    node.subs["mux/state"](String(data=json.dumps({
+        "stamp": time.time(), "estop": False,
+        "owners": {"left_arm": "hold", "right_arm": "hold", "back": "hold", **owners}})))
+
+
+def test_the_hold_follows_an_operator_and_stays_where_they_leave_it():
+    from alfie_msgs.msg import RobotLowState
+    b, node, _ = _make()
+    low = RobotLowState()
+
+    def measured(right, back, left=(0.1, 0.2, -1.0, 0.0, 0.0, 0.0)):
+        for i, v in enumerate(list(left) + list(right)):
+            low.servo_state[i].current_location = float(v)
+        low.back_state.current_position = back
+        b._low_state = (time.monotonic(), low)
+
+    def held():
+        time.sleep(0.1)
+        arms = [[s.target_location for s in pub.msgs[-1].joint_cmd] for pub in b.hold_pubs[:2]]
+        return arms[0], arms[1], b.hold_pubs[2].msgs[-1].position
+    start = [0.3, 0.8, -1.2, 0.3, 0.0, 0.4]
+    measured(start, 0.30)
+    assert b.start_hold() == "ok"
+    left0, right0, back0 = held()
+    assert right0 == pytest.approx(start[:5] + [0.55]) and back0 == pytest.approx(0.30)
+    # Nothing heard from the mux: an arm that is moved is driven back, as before.
+    moved = [0.6, 0.5, -0.9, 0.1, 0.2, 0.2]
+    measured(moved, 0.25)
+    assert held() == (left0, right0, back0)
+    # Sources below the hold never take the arm from it: they change nothing.
+    _owners(node, right_arm="gesture", back="idle", left_arm="groot")
+    assert held() == (left0, right0, back0)
+    # VR takes the right arm and the back: the hold goes where they go.
+    _owners(node, right_arm="vr", back="tool")
+    left1, right1, back1 = held()
+    assert right1 == pytest.approx(moved[:5] + [0.35]) and back1 == pytest.approx(0.25)
+    assert left1 == left0                                       # nobody took the left arm
+    # They let go. He is bumped a little: the hold keeps what the operator left.
+    _owners(node)
+    measured([0.62, 0.48, -0.9, 0.1, 0.2, 0.2], 0.24)
+    assert held() == (left1, right1, back1)
+    # A hand they opened stays open (no squeeze on nothing).
+    _owners(node, right_arm="editor")
+    measured(moved[:5] + [0.05], 0.24)
+    assert held()[1][5] == pytest.approx(0.05)
+    # Old news from the mux says nothing.
+    measured(start, 0.30)
+    b._mux = (time.monotonic() - 10.0, b._mux[1])
+    assert held()[1] == pytest.approx(moved[:5] + [0.05])
+    b._hold["stop"].set()
+
+
+# --- "come back" -----------------------------------------------------------------------------
+
+def test_come_back_is_from_the_last_errand_that_drove(tmp_path):
+    b, node, said, world = _errand_body(tmp_path)
+    _do(b, said, "go_to_place", place="kitchen")
+    assert b._last_origin[:2] == (0.0, 0.0) and world.robot[:2] == (0.0, 6.0)
+    _do(b, said, "remember_place", place="the stove")          # in the kitchen: no drive
+    _do(b, said, "keep_out", name="the oven")
+    assert said[-2:] == ["I'll remember this spot as the stove.", "OK, I won't go past here."]
+    assert b._last_origin[:2] == (0.0, 0.0)              # still where he came from
+    _do(b, said, "go_back")
+    assert world.goals[-1] == (0.0, 0.0) and said[-1] == "I'm back."
+
+
+# --- timers that run skills -------------------------------------------------------------------
+
+def test_busy_refusals_are_marked(tmp_path):
+    b, node, _, world = _errand_body(tmp_path, pose_timeout_s=0.1)
+    _idle(node)
+    assert b.run_skill(_plan("pick_up_soda_can"))["ok"]
+    assert b.run_skill(_plan("pick_up_soda_can"))["busy"] is True
+    assert b.run_errand(_plan("go_to_place", place="kitchen"))["busy"] is True
+    b.stop_all()
+    _status(node, True, "someone else's run")
+    assert b.run_errand(_plan("go_to_place", place="kitchen")) == {
+        "error": "the GR00T policy is running; stop it first", "busy": True}
+    assert b.run_skill(_plan("pick_up_soda_can"))["busy"] is True
+    # what does not pass by itself is not "busy"
+    b, node, _ = _make(estop=True)
+    _idle(node)
+    assert "busy" not in b.run_skill(_plan("pick_up_soda_can"))
+    b, node, _ = _make()
+    assert "busy" not in b.run_skill(_plan("pick_up_soda_can"))         # no policy client
+
+
+def _fire(b, node, label, late_s=1.0):
+    """Make ``label`` due ``late_s`` ago and tick; returns when it was due."""
+    due = time.monotonic() - late_s
+    b._timers[label] = due
+    _tick(node)
+    return due
+
+
+def test_a_timer_skill_waits_while_he_is_busy(tmp_path):
+    b, node, said = _make(timers_path=str(tmp_path / "timers.json"))
+    answers = [{"error": "the GR00T policy is running; stop it first", "busy": True},
+               {"ok": True, "say": "On it."}]
+    ran = []
+    b.skill_runner = lambda name, args, origin: ran.append(name) or answers[len(ran) - 1]
+    b.timer_set(600, "dinner", skill="tell_everyone", args={"message": "dinner"})
+    _fire(b, node, "dinner")
+    assert _wait(lambda: "dinner" in b._timers, 2.0) and ran == ["tell_everyone"]
+    assert b._timers["dinner"] - time.monotonic() == pytest.approx(60, abs=2) and said == []
+    _fire(b, node, "dinner")
+    assert _wait(lambda: said == ["On it."], 2.0) and b.timer_list()["timers"] == []
+
+
+def test_a_repeating_timer_keeps_its_schedule(tmp_path):
+    import json
+    path = tmp_path / "timers.json"
+    b, node, said = _make(timers_path=str(path))
+    answers, ran = [], []
+    b.skill_runner = lambda name, args, origin: ran.append(name) or answers.pop(0)
+    b.timer_set(600, "dog check", skill="look_for", args={"who": "Gracie"}, every_s=3600)
+    # noticed 20 s late: the next one is an hour after it was due, not after it ran
+    answers.append({"ok": True})
+    due = _fire(b, node, "dog check", late_s=20.0)
+    assert _wait(lambda: len(ran) == 1, 2.0)
+    assert b._timers["dog check"] == pytest.approx(due + 3600)
+    # busy: tried again in a minute, and that retry does not move the schedule
+    answers += [{"error": "already doing a task: clean the room", "busy": True}, {"ok": True}]
+    due = _fire(b, node, "dog check")
+    assert _wait(lambda: b._timer_jobs["dog check"].get("due") is not None, 2.0)
+    assert b._timers["dog check"] - time.monotonic() == pytest.approx(60, abs=2)
+    saved = {t["label"]: t for t in json.loads(path.read_text())["timers"]}["dog check"]
+    assert saved["base"] - time.time() == pytest.approx(-1.0, abs=2)     # kept over a restart
+    again, node2, _ = _make(timers_path=str(path))
+    assert again._timer_jobs["dog check"]["due"] - time.monotonic() == pytest.approx(-1.0, abs=2)
+    _fire(b, node, "dog check")                          # the retry, a minute on
+    assert _wait(lambda: len(ran) == 3, 2.0)
+    assert b._timers["dog check"] == pytest.approx(due + 3600)
+    # off the air for two and a half periods: the next slot of the same schedule
+    answers.append({"ok": True})
+    due = _fire(b, node, "dog check", late_s=2.5 * 3600)
+    assert b._timers["dog check"] == pytest.approx(due + 3 * 3600)
+    # a reminder that repeats does the same
+    b.timer_set(600, "stretch", every_s=600, remind="stretch")
+    due = _fire(b, node, "stretch", late_s=30.0)
+    assert said[-1] == "Reminder: stretch." and b._timers["stretch"] == pytest.approx(due + 600)
+
+
+def test_a_skill_that_crashes_does_not_lose_a_repeating_timer():
+    b, node, said = _make()
+
+    def crash(name, args, origin):
+        raise RuntimeError("boom")
+    b.skill_runner = crash
+    b.timer_set(600, "dog check", skill="look_for", every_s=3600)
+    b.timer_set(600, "dinner", skill="tell_everyone")
+    due = _fire(b, node, "dog check")
+    assert _wait(lambda: said, 2.0)
+    assert said == ["I couldn't do the dog check: something went wrong when I started it"]
+    assert b._timers["dog check"] == pytest.approx(due + 3600)
+    assert b._timer_jobs["dog check"]["skill"] == "look_for"
+    _fire(b, node, "dinner")                             # a one-off: said, and gone
+    assert _wait(lambda: len(said) == 2, 2.0) and list(b._timers) == ["dog check"]
+
+
+def test_a_repeating_timer_cancelled_while_it_waits_stays_cancelled():
+    import threading
+    b, node, said = _make()
+    go = threading.Event()
+    b.skill_runner = lambda *a: go.wait(2.0) and {"error": "already doing a task: x", "busy": True}
+    b.timer_set(600, "dog check", skill="look_for", every_s=3600)
+    _fire(b, node, "dog check")
+    assert b.timer_cancel("dog check")["cancelled"] == "dog check"
+    go.set()
+    time.sleep(0.2)
+    assert b.timer_list()["timers"] == [] and b._timer_jobs == {}
+
+
+def test_timer_labels_never_collide_and_cancel_prefers_the_exact_one():
+    b, node, _ = _make()
+    assert [b.timer_set(100, "tea")["label"] for _ in range(3)] == ["tea", "tea 2", "tea 3"]
+    assert b.timer_cancel("Tea 2")["cancelled"] == "tea 2"
+    b.timer_set(900, "tea 3", skill="look_for")          # (cancelled below: its job goes too)
+    assert b.timer_cancel("tea 3 2")["cancelled"] == "tea 3 2"
+    # two left ("tea", "tea 3"): a new one takes the free name, not "tea 3"
+    assert b.timer_set(500, "tea")["label"] == "tea 2"
+    assert sorted(t["label"] for t in b.timer_list()["timers"]) == ["tea", "tea 2", "tea 3"]
+    assert {t["label"]: t["remaining_s"] for t in b.timer_list()["timers"]}["tea 3"] <= 100
+    # "tea" is the one called tea, though three have it in their name
+    assert b.timer_cancel(" TEA ")["cancelled"] == "tea"
+    assert "2 timers match" in b.timer_cancel("te")["error"]
+    assert b.timer_cancel("ea 3")["cancelled"] == "tea 3"
+    assert b.timer_cancel("nothing like it")["error"].startswith("0 timers match")
+    assert b._timer_jobs == {}
+
+
+# --- errands that look ------------------------------------------------------------------------
+
+def test_go_and_look_needs_the_eyes_connected_before_he_drives(tmp_path, monkeypatch):
+    b, node, said, world = _errand_body(tmp_path, monkeypatch)
+    plan = _plan("go_and_look", place="kitchen", question="Is the stove on?")
+    assert "eyes aren't connected" in b.run_errand(plan)["error"]
+    b.picture = lambda: b"jpeg"
+    assert "eyes aren't connected" in b.run_errand(plan)["error"]       # no model to ask
+    assert world.goals == [] and not b.task_running()
+    # after a spot the detector's report stands in, so that errand runs without them
+    b.picture = None
+    world.places.add("front door", 2.0, 0.0, 0.0)
+    _do(b, said, "check_door")
+    assert said[-1] == "I'm at the front door. I don't see anyone."
+
+
+def test_go_and_look_through_the_body(tmp_path, monkeypatch):
+    b, node, said, world = _errand_body(tmp_path, monkeypatch)
+    asked = []
+
+    def vision(question, jpegs, cancelled):
+        asked.append((question, jpegs, cancelled()))
+        return "The stove is off, and the kettle is on the counter."
+    b.picture, b.vision = (lambda: b"jpeg"), vision
+    _do(b, said, "go_and_look", place="kitchen", question="Is the stove on?")
+    assert said[-1] == "The stove is off, and the kettle is on the counter."
+    (question, jpegs, cancelled), = asked
+    assert question.startswith("Is the stove on?") and jpegs == [b"jpeg"] * 3
+    assert cancelled is False                               # the errand's own stop check
+    assert world.goals == [(0.0, 6.0), (0.0, 0.0)]
+    assert b._last_origin[:2] == (0.0, 0.0)
+    # eyes that fail are no picture, not a crash
+    b.picture = lambda: 1 / 0
+    _do(b, said, "go_and_look", place="kitchen", question="Is the stove on?")
+    assert said[-1] == ("I couldn't check the kitchen: I couldn't get a look: "
+                        "there was no picture from my eyes.")
+    b.picture, b.vision = (lambda: b"jpeg"), (lambda q, j, c: 1 / 0)
+    _do(b, said, "go_and_look", place="kitchen", question="Is the stove on?")
+    assert "what I saw made no sense to me in time" in said[-1]

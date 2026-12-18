@@ -266,10 +266,13 @@ class Navigation:
 
         def ended(fut, seq=seq):
             res = fut.result()
-            ok = res is not None and res.status == GoalStatus.STATUS_SUCCEEDED
+            status = res.status if res is not None else GoalStatus.STATUS_UNKNOWN
             with self._lock:
+                # Still the latest goal, so not cancelled by stop() or replaced
+                # by a newer one: a cancel here is someone else's.
                 if seq == self._seq:
-                    self._state = 'arrived' if ok else 'failed'
+                    self._state = {GoalStatus.STATUS_SUCCEEDED: 'arrived',
+                                   GoalStatus.STATUS_CANCELED: 'stopped'}.get(status, 'failed')
 
         def keep(fut, seq=seq):
             handle = fut.result()
@@ -290,7 +293,9 @@ class Navigation:
 
     def follow_state(self):
         """How the latest go_nowait goal ended: 'arrived', 'failed' (couldn't
-        plan or drive there, or refused), or None (still going, or stopped)."""
+        plan or drive there, or refused), 'stopped' (cancelled by someone
+        else: the Map Editor's Stop, the guard), or None (still going, or
+        stopped by stop())."""
         with self._lock:
             return self._state
 
