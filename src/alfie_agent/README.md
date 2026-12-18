@@ -804,6 +804,13 @@ temperature 0; `~/alfie_data/llm_eval/2026-12-17-night/`):
 - The first pass nobody started (2026-12-18 10:20, a catch-up: the robot was
   off through the window): five jobs in 14 s, 4 requests, 3 proposals and
   the digest of the day before.
+- Again on the real model after the review fixes (2026-12-18,
+  `~/alfie_data/llm_eval/2026-12-18-night/`): the same 122 proposals and 68
+  of 74 on the labelled set, 11 of the 12 scored automatic items right. A
+  whole pass on a copy of the vault (423 facts): 57 s, 17 requests, 153
+  proposals. In armed mode on another copy: 15 facts retired, all repeats
+  (one loses "cannot feel anything" beside "cannot use his limbs"), 6 held
+  by the caps, 132 left for a person.
 
 The two prompts were kept as first written, but for one sentence in the
 digest's; what the first run changed is the unattended rule above, the
