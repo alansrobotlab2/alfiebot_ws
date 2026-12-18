@@ -265,9 +265,11 @@ then goes quiet for 5 s (the back: 25 s, since it publishes nothing while
 robot_init homes it, up to 20 s) while its `/dev/ttyAlfie<X>` is still present, the
 node USB-resets that one device (`USBDEVFS_RESET`, no sudo: the Pico udev rule
 opens `/dev/bus/usb` to vendor 2e8a). The firmware keeps running, so the
-board keeps its calibration and reconnects within about ten seconds. Retries
-back off from 10 s up to 300 s, and the node gives up after 6 resets in a row.
-Its log says when it reset a board and when the board came back.
+board keeps its calibration and reconnects within about ten seconds (the head:
+20 s). Retries back off from 30 s up to 300 s, counted from when the last
+reset finished, and the node gives up after 6 resets in a row. Its log says
+when it reset a board and when the board came back. It resets a board only
+while that board's hub is calm (**Hub first**, below).
 
 Why: on 2026-12-07 the back Pico's link wedged for 13 h. The board stayed
 enumerated, its LED showed dim blue (waiting for the agent, so its firmware
@@ -288,8 +290,9 @@ ports sat at `default`). The ReSpeaker and stereo camera on the same hub
 USB 2.0 hub carries full-speed traffic through its Transaction Translator, so
 a wedged TT strands only the Picos. Resetting the hub fixed both at once. The
 monitor learns each board's hub port and, when a port stays attached but not
-configured for 30 s, USB-resets that hub (retry after 60 s, doubling to
-600 s, at most 3 in a row; `hub_reset_enabled:=false` to log only). Empty
+configured for 10 s, USB-resets that hub (retry 60 s after the last one
+finished, doubling to 600 s, at most 3 in a row; `hub_reset_enabled:=false`
+to log only). Empty
 ports (`not attached`) never trigger it. Resetting hub 1-4.1 drops the
 ReSpeaker and stereo camera for about a second. The hub reset needs the
 214b:7250 line of `alfie_firmware/99-alfie-pico.rules` installed:
@@ -299,12 +302,39 @@ sudo cp ~/alfiebot_ws/src/alfie_firmware/99-alfie-pico.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
+**Hub first.** On 2026-12-17 at 18:24 the hub disabled the back's port
+(`usb 1-4.1-port3: disabled by hub (EMI?)`) and the head went silent in the
+same second. The monitor reset the head 6 s later. A reset sent through a
+stuck hub cannot work: it hung for 128 s, failed, and left the head as a
+second port for the kernel to retry. The kernel then took the two ports in
+turn, about 68 s each, and the hub reset waited behind that for 452 s (it
+needs the hub's lock, which the kernel holds while it retries a port). When it
+ran, everything was back within a second; 20 s later the monitor reset the
+still silent head again and the whole thing ran a second time. Since then:
+
+- A board is reset only while its hub is calm: every watched port on it
+  configured (or empty for 10 s, an unplugged board) and no other reset in
+  flight there. Otherwise the log says why it is left alone
+  (`head: silent 5.0 s, not resetting it: back's port 1-4.1.3 is not configured`).
+- Two boards of one hub that go silent together, or a board reset still in
+  the kernel after 5 s (a healthy one returns in 0.2 s), reset the hub
+  instead; after that the boards are reset one at a time.
+- A reset that is waiting in the kernel is not asked for again, not counted
+  and not given up on (`hub 1-4.1: its reset has been waiting in the kernel
+  for 120 s`); `pending` in `low/pico_links` is how long.
+
+The wait itself is the kernel's: each failing enumeration or reset takes it
+about 68 s (four descriptor reads of 15.6 s, which is three tries of
+`usbcore.initial_descriptor_timeout`, 5 s, then two short attempts), and the
+hub reset runs in the first gap.
+
 **After a re-enumeration.** A board whose USB device has just appeared anew
-(it rebooted or re-attached, or its hub was reset) needs 7 to 12 s to reach
-its agent again, so the monitor leaves it alone for `reenum_grace_sec` (20 s;
-the back 25 s). Before 2026-12-09 it reset such a board one second after a hub
-reset had brought it back, and at 08:41 that day the reset failed in the
-kernel and cost another four and a half minutes. The monitor logs every
+(it rebooted or re-attached, or its hub was reset) needs 7 to 16 s to reach
+its agent again, the head 20 s and more, so the monitor leaves it alone for
+`reenum_grace_sec` (60 s). Before 2026-12-09 it reset such a board one second
+after a hub reset had brought it back, and at 08:41 that day the reset failed
+in the kernel and cost another four and a half minutes; on 2026-12-17 the
+20 s it then had was one second too short for the head. The monitor logs every
 re-enumeration, and for the back what it came back with:
 
 ```
