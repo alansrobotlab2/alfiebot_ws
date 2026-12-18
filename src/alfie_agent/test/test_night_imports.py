@@ -102,7 +102,7 @@ def test_claims_imports_nothing_from_the_package():
     relative = [n.lineno for n in ast.walk(tree)
                 if isinstance(n, ast.ImportFrom) and n.level > 0]
     assert not got and not relative
-    assert {m for _, m, _ in _imports(path)} <= {"re"}
+    assert {m for _, m, _ in _imports(path)} <= {"re", "collections"}
 
 
 def test_night_store_imports_nothing_from_the_package():

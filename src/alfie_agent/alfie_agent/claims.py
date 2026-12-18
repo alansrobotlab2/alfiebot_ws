@@ -17,6 +17,7 @@ Not here: ``night_jobs/measure.py``'s near-duplicate count keeps its own,
 frozen word list, so the nightly series stays comparable.
 """
 import re
+from collections import Counter
 
 # --- words -------------------------------------------------------------------------
 
@@ -71,6 +72,11 @@ _VERBISH = frozenset(_TENSE) | frozenset(
 
 def _lower(text):
     text = (text or "").lower().replace("\u2019", "'")
+    # "cannot" and "can't" are "can not": as one word the negation was no
+    # word ``_MUST_AGREE`` knows, and "Alfie can walk." made the same claim as
+    # "Alfie cannot walk." (so the fact store refused the one while it held
+    # the other).
+    text = re.sub(r"\bcan(?:not|'t)\b", "can not", text)
     # "isn't" must keep its negation: lloyd's tokenizer made it "isn", "t".
     return re.sub(r"n't\b", " not", text)
 
@@ -103,6 +109,14 @@ def content_words(entity, text):
     name, pronouns and glue words (``GLUE``), plurals folded."""
     drop = {stem(w) for w in words(entity)}
     return {stem(w) for w in claim_words(text) if w not in GLUE} - drop
+
+
+def _content_counts(entity, text):
+    """How often each content word of ``text`` occurs (``content_words``)."""
+    drop = {stem(w) for w in words(entity)}
+    counts = Counter(stem(w) for w in _ALNUM.findall(_lower(text))
+                     if w not in _RESTATE_IGNORED and w not in GLUE)
+    return Counter({w: n for w, n in counts.items() if w not in drop})
 
 
 def extra_words(entity, gone, keep):
@@ -379,6 +393,12 @@ def merge_why(entity, a, b, merged):
     hedge of each and adds none, and says more than either alone (else it is
     a restatement, not a merge). Two facts that disagree, or one about
     someone of the other's subject, are not merged.
+
+    Holding every word is not enough: the model's merges on the real facts
+    (2026-12-18) included "... notes in the ledgers that may contain
+    information about the lighthouse, which may include information about the
+    lighthouse." So no content word may occur more often in the merged fact
+    than in the source that uses it most.
     """
     merged = merged or ""
     if not claim_words(merged):
@@ -408,6 +428,11 @@ def merge_why(entity, a, b, merged):
     lost = (ca | cb) - cm
     if len(lost) > MERGE_MAX_LOST:
         return f"loses {_written(lost, a, b)}"
+    na, nb, nm = (_content_counts(entity, t) for t in (a, b, merged))
+    twice = {w for w, n in nm.items() if n > max(na[w], nb[w])}
+    if twice:
+        return (f"says {_written(twice, merged)} more often than either fact does: "
+                "the two put end to end, not one sentence")
     if any(same_claim(merged, x) and cm <= cx for x, cx in ((a, ca), (b, cb))):
         return "it says no more than one of the two: that is restated, not a merge"
     return ""

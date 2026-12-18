@@ -26,6 +26,10 @@ def test_same_claim(a, b):
     ("The gripper is armed.", "The gripper is not armed."),
     ("Alan isn't tired.", "Alan is tired."),
     ("Alan is tired.", "Alan isn't tired."),
+    # "cannot" as one word hid its negation ("can" is a modal, ignored).
+    ("Alan can walk.", "Alan cannot walk."),
+    ("Alan cannot walk.", "Alan can walk."),
+    ("Alan can walk.", "Alan can't walk."),
     ("Danny no longer likes dinosaurs.", "Danny likes dinosaurs."),
     ("Danny likes dinosaurs again.", "Danny likes dinosaurs."),
     ("Alan was in Denver.", "Alan is in Denver."),
@@ -108,6 +112,10 @@ def test_adds_nothing():
 
 def test_words_keep_a_negation():
     assert claims.words("Alan isn't tired") == {"alan", "is", "not", "tired"}
+    assert claims.words("Alan cannot walk") == claims.words("Alan can't walk") == {
+        "alan", "can", "not", "walk"}
+    assert claims.same_claim("Alan cannot walk.", "Alan can't walk.")
+    assert claims.claim_differs("Alan can walk.", "Alan cannot walk.") == "only one says not"
     assert claims.claim_words("Alan isn't tired") == {"alan", "not", "tired"}
     assert claims.normalized("  Alan  LIKES tea! ") == "alan likes tea"
     assert claims.normalized("?!") == ""
@@ -222,6 +230,27 @@ SPACE, ROBOTS = "Zoe likes space and black holes.", "Zoe likes space and robots.
 ])
 def test_merge_why(merged, why):
     assert claims.merge_why("Zoe", SPACE, ROBOTS, merged) == why
+
+
+def test_a_merge_that_repeats_itself_is_refused():
+    # Every word of both, none added, and still no merge: the two put end to end.
+    a = "Zoe keeps notes in a red box that may hold old maps."
+    b = "Zoe has notes in a red box, which may hold old coins."
+    assert claims.merge_why("Zoe", a, b, (
+        "Zoe keeps and has notes in a red box that may hold old maps, which may hold old "
+        "coins.")) == ("says 'hold', 'old' more often than either fact does: "
+                       "the two put end to end, not one sentence")
+    assert claims.merge_why(
+        "Zoe", a, b, "Zoe keeps and has notes in a red box, which may hold old maps and coins."
+    ) == ""
+    # A word a source itself says twice may be said twice.
+    assert claims.merge_why(
+        "Zoe", "Zoe likes tea, green tea most.", "Zoe likes jazz.",
+        "Zoe likes jazz and tea, green tea most.") == ""
+    # ... and "cannot ... cannot" is no repeat: the negation is not a content word.
+    assert claims.merge_why(
+        "Zoe", "Zoe cannot swim.", "Zoe cannot ride a bike.",
+        "Zoe cannot swim and cannot ride a bike.") == ""
 
 
 def test_merge_why_length():
