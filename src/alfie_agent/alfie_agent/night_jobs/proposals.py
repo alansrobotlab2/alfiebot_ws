@@ -1,0 +1,181 @@
+"""
+proposals — what the night jobs would change, written down before it is done.
+
+One JSON file per night (``<state_dir>/proposals/<name>.json``) holds a list of
+items: retire this fact, move those, add an alias, drop a MEMORY.md line. The
+consolidate job appends items, ``memory_review`` (a second process) sets their
+status, and the apply job carries out the ones that may run and stamps them.
+
+Two processes change these files, so every change is one locked
+read-change-write (``flock`` on ``proposals/.lock``) and lands by rename. A
+file that cannot be parsed is never written over: it is the record of what was
+proposed and approved.
+"""
+import fcntl
+import json
+import os
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+
+STATUSES = ("pending", "approved", "rejected", "applied", "refused",
+            "undo_requested", "undone")
+KINDS = ("expire", "move_facts", "alias", "memory_md")
+
+
+class Corrupt(Exception):
+    """A proposal file exists and cannot be read. Nothing may replace it."""
+
+
+def directory(state_dir):
+    return Path(state_dir) / "proposals"
+
+
+def _path(state_dir, name):
+    return directory(state_dir) / f"{name}.json"
+
+
+@contextmanager
+def _locked(state_dir):
+    d = directory(state_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / ".lock", "w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _read(path):
+    if not path.exists():
+        return None
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise Corrupt(f"{path.name}: {e}") from e
+    if not isinstance(doc, dict) or not isinstance(doc.get("items"), list):
+        raise Corrupt(f"{path.name}: not a proposal file")
+    return doc
+
+
+def _write(path, doc):
+    tmp = path.with_name(f".{path.name}.tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=1, ensure_ascii=False)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _now():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def names(state_dir):
+    """The proposal files' names, oldest first."""
+    d = directory(state_dir)
+    if not d.is_dir():
+        return []
+    files = [p for p in d.glob("*.json") if not p.name.startswith(".")]
+    return [p.stem for p in sorted(files, key=lambda p: (p.stat().st_mtime, p.name))]
+
+
+def load(state_dir, name):
+    """One proposal file as a dict, None when there is none. Raises ``Corrupt``."""
+    return _read(_path(state_dir, name))
+
+
+def append(state_dir, name, items, source="night"):
+    """Add ``items`` (dicts without ``id``) to ``name``; returns them with ids.
+
+    Each item gets ``id`` (``<name>-NNN``), and ``status`` ``pending``,
+    ``note`` ``''`` and ``applied_at`` None unless it already says otherwise.
+    Called after every model request, so a pass cut off keeps what it found.
+    """
+    with _locked(state_dir):
+        path = _path(state_dir, name)
+        doc = _read(path) or {"name": name, "created": _now(), "source": source,
+                              "items": []}
+        n = len(doc["items"])
+        out = []
+        for item in items:
+            n += 1
+            row = {"id": f"{name}-{n:03d}", **item}
+            row.setdefault("status", "pending")
+            row.setdefault("note", "")
+            row.setdefault("applied_at", None)
+            doc["items"].append(row)
+            out.append(row)
+        if out:
+            _write(path, doc)
+        return out
+
+
+def all_items(state_dir, status=None, kind=None):
+    """``(name, item)`` for every item, oldest file first, optionally filtered.
+
+    A corrupt file is skipped here (reading must not stop the others) and is
+    named by ``corrupt()``.
+    """
+    out = []
+    for name in names(state_dir):
+        try:
+            doc = load(state_dir, name)
+        except Corrupt:
+            continue
+        for item in (doc or {}).get("items", []):
+            if status and item.get("status") != status:
+                continue
+            if kind and item.get("kind") != kind:
+                continue
+            out.append((name, item))
+    return out
+
+
+def corrupt(state_dir):
+    """Names of proposal files that cannot be read."""
+    bad = []
+    for name in names(state_dir):
+        try:
+            load(state_dir, name)
+        except Corrupt:
+            bad.append(name)
+    return bad
+
+
+def find(state_dir, item_id):
+    """``(name, item)`` for ``item_id``, or None."""
+    name = str(item_id).rsplit("-", 1)[0]
+    try:
+        doc = load(state_dir, name)
+    except Corrupt:
+        return None
+    for item in (doc or {}).get("items", []):
+        if item.get("id") == item_id:
+            return name, item
+    return None
+
+
+def update(state_dir, item_id, **fields):
+    """Set fields (``status``, ``note``, ``applied_at``, ...) on one item.
+
+    Returns the item as written, or None when there is no such item. Raises
+    ``ValueError`` for a status that is not one of ``STATUSES`` and ``Corrupt``
+    when the file cannot be read.
+    """
+    if "status" in fields and fields["status"] not in STATUSES:
+        raise ValueError(f"unknown status: {fields['status']}")
+    name = str(item_id).rsplit("-", 1)[0]
+    with _locked(state_dir):
+        path = _path(state_dir, name)
+        doc = _read(path)
+        if doc is None:
+            return None
+        for item in doc["items"]:
+            if item.get("id") == item_id:
+                item.update(fields)
+                _write(path, doc)
+                return item
+    return None
