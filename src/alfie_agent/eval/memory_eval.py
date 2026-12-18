@@ -63,7 +63,6 @@ import requests
 
 from alfie_agent import entities, harness, memory, prompt_builder, tools
 from alfie_agent.llm_client import LLMClient
-from alfie_agent.night_jobs import digest
 from alfie_agent.prefetch import Prefetcher
 from alfie_agent.tools import facts, memory_tools, vault
 
@@ -286,7 +285,7 @@ def tidy_up(root):
             raise RuntimeError(f"tidy: alias {src} -> {dst} refused")
     day = _yesterday_at(12, 0).astimezone().date()
     res = vault.write(f"{memory.DIGESTS_DIR}/{day.isoformat()}.md",
-                      digest.format_digest_note(day, YESTERDAY_DIGEST, len(YESTERDAY),
+                      memory.format_digest_note(day, YESTERDAY_DIGEST, len(YESTERDAY),
                                                 datetime.now().astimezone()))
     if "error" in res:
         raise RuntimeError(f"tidy: digest: {res['error']}")

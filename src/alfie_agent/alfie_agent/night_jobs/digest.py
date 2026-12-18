@@ -25,7 +25,7 @@ next one starts, so a pass cut off by a spoken turn resumes where it stopped.
 """
 import hashlib
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from zoneinfo import ZoneInfo
 
 from alfie_agent import memory, night
@@ -109,28 +109,6 @@ def _zone_of(now):
     return lambda ts: ts.astimezone(tz)
 
 
-def _note_ts(meta, name):
-    """The note's time: frontmatter ``ts`` (UTC ISO), else the file name's UTC
-    stamp, else None. A naive time is taken as UTC (as written)."""
-    m = _STAMP_RE.match(name)
-    for text, fmt in (((meta or {}).get("ts", ""), None),
-                      (m.group(1) + m.group(2) if m else "", "%Y-%m-%d%H%M%S")):
-        try:
-            ts = datetime.strptime(text, fmt) if fmt else datetime.fromisoformat(text)
-        except (TypeError, ValueError):
-            continue
-        return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
-    return None
-
-
-def _summary(body):
-    """The note's summary: its text less the heading and the Durable lines
-    (those are filed as facts already and would double a day's size)."""
-    lines = [line.strip() for line in body.splitlines()
-             if line.strip() and not line.lstrip().startswith(("#", "Durable:"))]
-    return " ".join(lines)
-
-
 def _episodes(ctx, first, last, local):
     """``({date: [summary]}, {date: counts}, {date: [unreadable]})`` for the
     local days ``first``..``last`` from ``memory/episodes``.
@@ -152,24 +130,23 @@ def _episodes(ctx, first, last, local):
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
-            ts = _note_ts(None, path.name)
+            ts = memory.read_episode_note(None, path.name).ts
             if ts and first <= local(ts).date() <= last:
                 broken.setdefault(local(ts).date(), []).append(path.name)
             continue
-        meta, body = memory.parse_note(text)
-        ts = _note_ts(meta, path.name)
-        if ts is None:
+        note = memory.read_episode_note(text, path.name)
+        if note.ts is None:
             continue
-        day = local(ts).date()
+        day = local(note.ts).date()
         if not first <= day <= last:
             continue
         c = counts.setdefault(day, {"notes": 0, "used": 0, "untrusted": 0, "withheld": 0})
         c["notes"] += 1
-        if (meta or {}).get("untrusted", "").lower() == "true":
+        if note.untrusted:
             c["untrusted"] += 1
             continue
-        summary = _summary(body)
-        if (not summary or summary in (memory.WITHHELD, "(no summary)")
+        summary = note.summary
+        if (not summary or summary == memory.WITHHELD
                 or memory_tools.check_injection(summary)):
             c["withheld"] += 1
             continue
@@ -309,18 +286,14 @@ def _rel(day):
     return f"{memory.DIGESTS_DIR}/{day.isoformat()}.md"
 
 
-def format_digest_note(day, body, episodes, written):
-    """The note: frontmatter (``status: complete`` last, so a torn write never
-    reads as complete), a heading for search, the body."""
-    return "\n".join([
-        "---", "kind: digest", f"day: {day.isoformat()}", f"episodes: {episodes}",
-        f"written: {written.isoformat(timespec='seconds')}", "status: complete", "---",
-        f"# {memory.day_label(day)} {day.year}", body, ""])
+# Moved to memory.py; kept for test/test_night_wiring.py, which imports it here.
+format_digest_note = memory.format_digest_note
 
 
 def _existing(ctx, day):
-    """``"complete"``, ``"ours"`` (a digest note left unfinished: rewritten),
-    ``"foreign"`` (not a digest note: left alone) or None (no file)."""
+    """``"complete"``, ``"unfinished"`` (a digest note left unfinished:
+    rewritten), ``"foreign"`` (not a digest note: left alone) or None (no
+    file); ``memory.read_digest_note`` reads the note."""
     path = ctx.vault / _rel(day)
     if not path.exists():
         return None
@@ -328,12 +301,7 @@ def _existing(ctx, day):
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return "foreign"
-    if memory.read_digest(text):
-        return "complete"
-    meta, _ = memory.parse_note(text)
-    if meta is None and text.startswith("---\n"):     # frontmatter cut short
-        meta = dict(line.partition(": ")[::2] for line in text.splitlines()[1:6])
-    return "ours" if meta and meta.get("kind") == "digest" else "foreign"
+    return memory.read_digest_note(text)[0]
 
 
 def _plural(n, word):
@@ -341,8 +309,23 @@ def _plural(n, word):
 
 
 def run(ctx):
-    """Digest the last complete local days that need it (``night.Result``)."""
+    """Digest the last complete local days that need it (``night.Result``).
+
+    A pass paused by a conversation (``night.Paused`` out of ``ctx.ask``) is
+    resumed by a later run: ``state["pass"]`` keeps the days it has asked
+    about and the digests it has written, so the 3-day cap and the report
+    cover the whole pass, not only its last run. It belongs to one night
+    (``ctx.night``) and is cleared whenever the job returns. ``outputs`` lists
+    only this run's files: the runner refuses an output written before the
+    run started.
+    """
     state = ctx.state
+    this_pass = state.get("pass")
+    if not isinstance(this_pass, dict) or this_pass.get("night") != ctx.night:
+        this_pass = {"night": ctx.night, "asked": [], "written": []}
+        state["pass"] = this_pass
+    asked = this_pass.setdefault("asked", [])
+    earlier = list(this_pass.setdefault("written", []))     # [[day, note]]
     done = state.setdefault("done", {})
     tries = state.setdefault("tries", {})
     now = ctx.now()
@@ -354,11 +337,10 @@ def run(ctx):
         del tries[d]
     by_day, counts, broken = _episodes(ctx, first, last, _zone_of(now))
 
-    written, notes, held, left = [], [], [], 0
+    written, notes, held, left = [], [n for _, n in earlier], [], 0
     # Newest first: a conversation is shown the last two days, so with a
     # backlog (the first night, a week away) those are the ones to write.
     days = sorted(set(by_day) | set(counts) | set(broken), reverse=True)
-    asked = 0
     for day in days:
         key = day.isoformat()
         if key in done:
@@ -381,10 +363,9 @@ def run(ctx):
         if not by_day.get(day):
             done[key] = "none trusted"        # every note untrusted or withheld
             continue
-        if asked >= _MAX_DAYS_PER_PASS:
+        if len(asked) >= _MAX_DAYS_PER_PASS:
             left += 1
             continue
-        asked += 1
         cache_slot = state.get("cache") or {}
         if cache_slot.get("day") != key:
             cache_slot = {"day": key, "replies": {}}
@@ -397,16 +378,20 @@ def run(ctx):
             done[key] = "nothing"
             notes.append(f"{key}: nothing to keep ({c.get('used', 0)} notes)")
         elif verdict == "ok":
-            res = vault.write(_rel(day), format_digest_note(day, text, c.get("used", 0), now))
+            res = vault.write(_rel(day),
+                              memory.format_digest_note(day, text, c.get("used", 0), now))
             if "error" in res:
+                state.pop("pass", None)
+                total = len(earlier) + len(written)
                 return night.Result(
                     status=night.FAILED, outputs=written,
                     summary="; ".join(notes + [f"{key}: write failed: {res['error']}"]),
-                    report=f"wrote {_plural(len(written), 'day digest')}" if written else "")
+                    report=f"wrote {_plural(total, 'day digest')}" if total else "")
             done[key] = "written"
             written.append(str(ctx.vault / _rel(day)))
             notes.append(f"{key}: wrote {len(text)} chars from {c.get('used', 0)} notes, "
                          f"{stats.get('requests', 0)} requests")
+            this_pass["written"].append([key, notes[-1]])
         else:
             tries[key] = tries.get(key, 0) + 1
             what = f"{key}: digest held back, {text}"
@@ -414,14 +399,17 @@ def run(ctx):
                 done[key] = "given up"
                 what += " (given up)"
             held.append(what)
+        asked.append(key)
         state.pop("cache", None)
 
+    state.pop("pass", None)
+    total = len(earlier) + len(written)
     summary = "; ".join(notes + held) or "no day needed a digest"
     if left:
         summary += f"; {left} more days wait for the next pass"
-    if written:
+    if total:
         return night.Result(status=night.OK, summary=summary, outputs=written,
-                            report=f"wrote {_plural(len(written), 'day digest')}",
+                            report=f"wrote {_plural(total, 'day digest')}",
                             partial=bool(left))
     if held:
         return night.Result(status=night.FAILED, summary=summary, partial=bool(left))

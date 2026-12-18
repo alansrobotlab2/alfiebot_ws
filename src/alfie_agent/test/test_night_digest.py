@@ -186,7 +186,7 @@ def test_a_complete_digest_is_not_redone_and_a_foreign_file_is_left_alone(tmp_pa
     _note(tmp_path, _utc(16, 18), "Danny asked Alfie about the trash.")
     folder = tmp_path / "memory" / "digests"
     folder.mkdir(parents=True)
-    done = digest.format_digest_note(datetime(2026, 12, 15).date(), BODY, 1,
+    done = memory.format_digest_note(datetime(2026, 12, 15).date(), BODY, 1,
                                      datetime(2026, 12, 16, 2, tzinfo=LA))
     (folder / "2026-12-15.md").write_text(done)
     (folder / "2026-12-16.md").write_text("my own notes about the day\n")
@@ -298,6 +298,61 @@ def test_a_pass_cut_off_keeps_what_it_finished_and_resumes(tmp_path):
     assert sent_before == 3 and "cache" not in state
 
 
+def _pause_on(n, then=BODY):
+    """A model that answers ``then`` but raises Paused on its ``n``-th request."""
+    calls = []
+
+    def answer(messages, max_tokens=512):
+        calls.append(messages)
+        if len(calls) == n:
+            raise night.Paused()
+        return then
+    return answer
+
+
+def test_a_resumed_pass_reports_every_day_it_wrote_and_keeps_the_cap(tmp_path):
+    for day in (13, 14, 15, 16):
+        _note(tmp_path, _utc(day, 20), f"Alan asked Alfie about the plants on the {day}th.")
+    state = {}
+    with pytest.raises(night.Paused):       # the 16th written, paused on the 15th
+        digest.run(_ctx(tmp_path, _pause_on(2), datetime(2026, 12, 17, 3, 0, tzinfo=LA),
+                        state))
+    assert state["pass"]["written"][0][0] == "2026-12-16"
+    model = FakeModel()
+    res = digest.run(_ctx(tmp_path, model, datetime(2026, 12, 17, 3, 5, tzinfo=LA), state))
+    assert res.status == night.OK and res.partial       # three a pass: the 13th waits
+    assert res.report == "wrote 3 day digests"
+    assert "2026-12-16: wrote" in res.summary and "1 more days wait" in res.summary
+    # Only this run's files: the runner refuses an output older than the run.
+    assert res.outputs == [str(_digest_file(tmp_path, d)) for d in ("2026-12-15", "2026-12-14")]
+    assert len(model.sent) == 2 and not _digest_file(tmp_path, "2026-12-13").exists()
+    assert "pass" not in state
+
+
+def test_a_resume_that_writes_nothing_more_still_reports_the_day_written(tmp_path):
+    _note(tmp_path, _utc(15, 20), "Alan asked Alfie about the plants.")
+    _note(tmp_path, _utc(16, 20), "Danny asked Alfie about the trash can.")
+    state = {}
+    with pytest.raises(night.Paused):
+        digest.run(_ctx(tmp_path, _pause_on(2), datetime(2026, 12, 17, 3, 0, tzinfo=LA),
+                        state))
+    res = digest.run(_ctx(tmp_path, FakeModel("NOTHING"),
+                          datetime(2026, 12, 17, 3, 5, tzinfo=LA), state))
+    assert res.status == night.OK and res.report == "wrote 1 day digest"
+    assert res.outputs == [] and "2026-12-16: wrote" in res.summary
+    assert "2026-12-15: nothing to keep" in res.summary and "pass" not in state
+
+
+def test_a_pass_left_from_another_night_is_dropped(tmp_path):
+    _note(tmp_path, _utc(16, 20), "Danny asked Alfie about the trash can.")
+    state = {"pass": {"night": "2026-12-15", "asked": ["2026-12-12", "2026-12-11", "2026-12-10"],
+                      "written": [["2026-12-12", "2026-12-12: wrote 80 chars"]]}}
+    res = digest.run(_ctx(tmp_path, FakeModel(), datetime(2026, 12, 17, 3, 0, tzinfo=LA),
+                          state))
+    assert res.status == night.OK and res.report == "wrote 1 day digest"
+    assert "2026-12-12" not in res.summary and "pass" not in state
+
+
 @pytest.mark.parametrize("exc", [night.Unavailable, night.OutOfTime])
 def test_unavailable_and_out_of_time_propagate(tmp_path, exc):
     _note(tmp_path, _utc(16, 18), "Alan asked Alfie about dinner.")
@@ -358,7 +413,7 @@ def test_parse_reply_drops_a_sentence_cut_off_by_the_token_cap():
 def _write_digest(tmp_path, day, body, status="complete"):
     path = _digest_file(tmp_path, day.isoformat())
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = digest.format_digest_note(day, body, 3, datetime(2026, 12, 17, 2, tzinfo=LA))
+    text = memory.format_digest_note(day, body, 3, datetime(2026, 12, 17, 2, tzinfo=LA))
     path.write_text(text.replace("status: complete", f"status: {status}"))
 
 

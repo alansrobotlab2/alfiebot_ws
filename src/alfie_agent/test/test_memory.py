@@ -224,6 +224,46 @@ def test_parse_note_without_frontmatter():
     assert memory.parse_note("---\nts: x\nno end") == (None, "---\nts: x\nno end")
 
 
+def test_an_episode_note_reads_back_what_was_written():
+    name = "2026-07-12-143000.md"
+    note = memory.format_episode_note(_dt(14, 32), " Added milk. ", ["keeps a list"],
+                                      untrusted=True)
+    assert memory.read_episode_note(note, name) == (_dt(14, 32), "Added milk.", True)
+    plain = memory.format_episode_note(_dt(14, 32), "", [{"entity": "Alan", "fact": "x"}])
+    assert memory.read_episode_note(plain, name) == (_dt(14, 32), "", False)
+
+
+def test_an_episode_note_falls_back_to_its_name_for_the_time():
+    stamped = datetime(2026, 7, 12, 14, 30, tzinfo=timezone.utc)
+    name = "2026-07-12-143000.md"
+    assert memory.read_episode_note(None, name) == (stamped, "", False)
+    assert memory.read_episode_note("---\nts: garbage\n---\nHi.\n", name).ts == stamped
+    assert memory.read_episode_note("no frontmatter\n# head\nHi.\n", name) == \
+        (stamped, "no frontmatter Hi.", False)
+    naive = memory.read_episode_note("---\nts: 2026-07-12T14:32:00\n---\nHi.\n", "odd.md")
+    assert naive.ts == _dt(14, 32)
+    assert memory.read_episode_note("---\n---\nHi.\n", "odd.md").ts is None
+
+
+def test_a_digest_note_reads_back_as_complete_unfinished_or_foreign():
+    day = datetime(2026, 12, 15).date()
+    note = memory.format_digest_note(day, "Alan came home.", 2,
+                                     datetime(2026, 12, 16, 2, 0, 0, 1, tzinfo=timezone.utc))
+    assert note == ("---\nkind: digest\nday: 2026-12-15\nepisodes: 2\n"
+                    "written: 2026-12-16T02:00:00+00:00\nstatus: complete\n---\n"
+                    "# Tuesday 15 December 2026\nAlan came home.\n")
+    assert memory.read_digest_note(note) == ("complete", "Alan came home.")
+    assert memory.read_digest(note) == "Alan came home."
+    torn = note[:note.index("status")]
+    assert memory.read_digest_note(torn) == ("unfinished", None)
+    assert memory.read_digest_note(torn[:20]) == ("unfinished", None)
+    no_body = note.replace("Alan came home.\n", "")
+    assert memory.read_digest_note(no_body) == ("unfinished", None)
+    assert memory.read_digest(no_body) is None
+    assert memory.read_digest_note("my own notes\n") == ("foreign", None)
+    assert memory.read_digest_note("---\nkind: episode\n---\nx\n") == ("foreign", None)
+
+
 def test_cut_at_sentence():
     assert memory.cut_at_sentence("One. Two.", 600) == "One. Two."
     assert memory.cut_at_sentence("One two. Three four five.", 12) == "One two."

@@ -34,6 +34,7 @@ what carries a day forward. lloyd's typed graph edges are not built here.
 """
 import json
 import re
+from collections import namedtuple
 from datetime import datetime, timedelta, timezone
 
 from alfie_agent.tools import facts as fact_store
@@ -61,6 +62,19 @@ def fact_line(fact):
     return str(fact)
 
 
+# The episode note's format: written by ``format_episode_note``, read back
+# only by ``read_episode_note`` (the night jobs read notes through it).
+_EPISODE_TS = "ts"
+_EPISODE_UNTRUSTED = "untrusted"
+_NO_SUMMARY = "(no summary)"
+_DURABLE = "Durable:"
+# A note's file name: its UTC time, ``<_EPISODE_STAMP>.md``.
+_EPISODE_STAMP = "%Y-%m-%d-%H%M%S"
+
+EpisodeNote = namedtuple("EpisodeNote", "ts summary untrusted")
+EpisodeNote.__doc__ = """One episode note as read back (``read_episode_note``)."""
+
+
 def format_episode_note(ts, summary, facts, untrusted=False):
     """Render a permanent, QMD-indexable episode note.
 
@@ -70,13 +84,48 @@ def format_episode_note(ts, summary, facts, untrusted=False):
     trusted.
     """
     human = ts.strftime("%Y-%m-%d %H:%M")
-    head = ["---", f"ts: {ts.isoformat()}", "kind: episode"]
+    head = ["---", f"{_EPISODE_TS}: {ts.isoformat()}", "kind: episode"]
     if untrusted:
-        head.append("untrusted: true")
-    lines = head + ["---", f"# {human}", summary.strip() or "(no summary)"]
+        head.append(f"{_EPISODE_UNTRUSTED}: true")
+    lines = head + ["---", f"# {human}", summary.strip() or _NO_SUMMARY]
     for fact in facts:
-        lines.append(f"Durable: {fact_line(fact)}")
+        lines.append(f"{_DURABLE} {fact_line(fact)}")
     return "\n".join(lines) + "\n"
+
+
+def _stamp_time(name):
+    """The UTC time in an episode note's file name, or None."""
+    try:
+        return datetime.strptime(name.removesuffix(".md")[:17], _EPISODE_STAMP).replace(
+            tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def read_episode_note(text, name):
+    """``EpisodeNote(ts, summary, untrusted)`` of the note ``text`` in the file
+    ``name``.
+
+    ``ts``: the frontmatter's ``ts`` (a naive time is taken as UTC, as
+    written), else the time stamped in the file name, else None.
+    ``summary``: the note's text less its heading and ``Durable:`` lines
+    (those are filed as facts already); "" when the note has none.
+    ``untrusted``: the frontmatter says ``untrusted: true``.
+    ``text`` None: the file could not be read; only the name's time is known.
+    """
+    if text is None:
+        return EpisodeNote(_stamp_time(name), "", False)
+    meta, body = parse_note(text)
+    meta = meta or {}
+    try:
+        ts = datetime.fromisoformat(meta.get(_EPISODE_TS, ""))
+        ts = ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        ts = _stamp_time(name)
+    summary = " ".join(line.strip() for line in body.splitlines()
+                       if line.strip() and not line.lstrip().startswith(("#", _DURABLE)))
+    return EpisodeNote(ts, "" if summary == _NO_SUMMARY else summary,
+                       meta.get(_EPISODE_UNTRUSTED, "").lower() == "true")
 
 
 def render_profile(entries):
@@ -176,20 +225,49 @@ def cut_at_sentence(text, limit):
     return word + "..." if word else ""
 
 
+# The day digest note's format: written by ``format_digest_note``, read back
+# only by ``read_digest_note``.
+_DIGEST_KIND = "digest"
+_DIGEST_COMPLETE = "complete"
+
+
+def format_digest_note(day, body, episodes, written):
+    """The digest note for ``day``: frontmatter (``status: complete`` last, so
+    a torn write never reads as complete), a heading for search, the body."""
+    return "\n".join([
+        "---", f"kind: {_DIGEST_KIND}", f"day: {day.isoformat()}", f"episodes: {episodes}",
+        f"written: {written.isoformat(timespec='seconds')}", f"status: {_DIGEST_COMPLETE}",
+        "---", f"# {day_label(day)} {day.year}", body, ""])
+
+
+def read_digest_note(text):
+    """``(state, body)`` of a digest note's text.
+
+    ``("complete", body)``: the frontmatter parses, says ``kind: digest`` and
+    ``status: complete``, and the body (less its heading) has text.
+    ``("unfinished", None)``: a digest note that is not complete, its
+    frontmatter cut short included (the night job was cut off writing it).
+    ``("foreign", None)``: not a digest note (a person's own file).
+    """
+    meta, body = parse_note(text)
+    if (meta and meta.get("kind") == _DIGEST_KIND
+            and meta.get("status") == _DIGEST_COMPLETE):
+        body = " ".join(line.strip() for line in body.splitlines()
+                        if line.strip() and not line.lstrip().startswith("#"))
+        if body:
+            return _DIGEST_COMPLETE, body
+    if meta is None and (text or "").startswith("---\n"):     # frontmatter cut short
+        meta = dict(line.partition(": ")[::2] for line in text.splitlines()[1:6])
+    return ("unfinished" if meta and meta.get("kind") == _DIGEST_KIND else "foreign"), None
+
+
 def read_digest(text):
     """The body of a complete digest note, or None.
 
-    Complete = the frontmatter parses, says ``kind: digest`` and
-    ``status: complete``, and the body (less its heading) has text. A note
-    the night job was cut off writing, or one a person broke by hand, is not
-    read into a prompt.
+    A note the night job was cut off writing, or one a person broke by hand,
+    is not read into a prompt (``read_digest_note``).
     """
-    meta, body = parse_note(text)
-    if not meta or meta.get("kind") != "digest" or meta.get("status") != "complete":
-        return None
-    body = " ".join(line.strip() for line in body.splitlines()
-                    if line.strip() and not line.lstrip().startswith("#"))
-    return body or None
+    return read_digest_note(text)[1]
 
 
 def render_digests(today, digests, max_chars=900, overnight=""):

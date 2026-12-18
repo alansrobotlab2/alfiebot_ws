@@ -20,11 +20,11 @@ import itertools
 import json
 import os
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
 import yaml
 
-from alfie_agent import night
+from alfie_agent import memory, night
 from alfie_agent.tools.facts import FACTS_DIR, PLACEHOLDERS
 
 MEASURE_FILE = "measure.jsonl"
@@ -52,7 +52,6 @@ _STOP = frozenset(
     "has have had its it this that into onto".split())
 _WORD = re.compile(r"[a-z0-9]+")
 _FRONT_RE = re.compile(r"^---\n(.*?)\n---\n", re.DOTALL)
-_EPISODE_STAMP = "%Y-%m-%d-%H%M%S"
 
 
 class Unreadable(Exception):
@@ -196,24 +195,16 @@ def memory_md(vault):
 
 
 def episode_time(path):
-    """When an episode note was written (UTC), from its name or its ``ts:``."""
+    """When an episode note was written (UTC): the time stamped in its name,
+    else, read through ``memory.read_episode_note``, the note's own ``ts``."""
+    ts = memory.read_episode_note(None, path.name).ts
+    if ts is not None:
+        return ts
     try:
-        return datetime.strptime(path.stem[:17], _EPISODE_STAMP).replace(tzinfo=timezone.utc)
-    except ValueError:
-        pass
-    try:
-        with open(path, encoding="utf-8") as f:
-            head = f.read(400)
+        text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
-    m = re.search(r"^ts:\s*(\S+)", head, re.MULTILINE)
-    if not m:
-        return None
-    try:
-        ts = datetime.fromisoformat(m.group(1))
-    except ValueError:
-        return None
-    return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+    return memory.read_episode_note(text, path.name).ts
 
 
 def episode_counts(vault, day, tz):
