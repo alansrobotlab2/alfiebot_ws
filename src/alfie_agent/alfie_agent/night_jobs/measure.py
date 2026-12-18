@@ -19,6 +19,10 @@ fact file in it) skips the job: no row, and no failure that would turn the job
 off. A fact tree that cannot be read fails it. Neither writes a row of zeros,
 which would read as "consolidation retired everything".
 Conversation fields are null, not zero, when there is no conversation log.
+
+``returned_covered`` / ``returned_passing``: retired facts whose claim was
+filed again in the last 14 days (``facts.returned``), the signal that
+unattended retirement is going wrong.
 """
 import itertools
 import json
@@ -64,14 +68,17 @@ def metric_words(text):
     return frozenset(w for w in _WORD.findall(str(text or "").lower()) if w not in _STOP)
 
 
-def near_duplicate_pairs(texts):
-    """Pairs of ``texts`` whose content-word sets have Jaccard >= 0.6."""
+def near_duplicates(texts):
+    """The index pairs ``(i, j)``, i < j, of ``texts`` whose content-word sets
+    have Jaccard >= 0.6."""
     sets = [metric_words(t) for t in texts]
-    n = 0
-    for a, b in itertools.combinations(sets, 2):
-        if a and b and len(a & b) / len(a | b) >= NEAR_DUP_JACCARD:
-            n += 1
-    return n
+    return [(i, j) for (i, a), (j, b) in itertools.combinations(enumerate(sets), 2)
+            if a and b and len(a & b) / len(a | b) >= NEAR_DUP_JACCARD]
+
+
+def near_duplicate_pairs(texts):
+    """How many pairs of ``texts`` are near duplicates (``near_duplicates``)."""
+    return len(near_duplicates(texts))
 
 
 def fact_counts(folders):
@@ -91,6 +98,21 @@ def fact_counts(folders):
     return {"facts_current": current, "facts_retired": retired,
             "entities": entities, "placeholder_folders": placeholders,
             "near_duplicate_pairs": pairs}
+
+
+# How far back the safety net counts retired facts filed again.
+RETURNED_DAYS = 14
+
+
+def returned_counts(tree, now):
+    """Retired facts filed again whose newest return is in the last
+    ``RETURNED_DAYS`` days (``facts.returned``): ``returned_covered``, retired
+    because another fact said it, and then filed as new, which the write gate
+    would have refused had that fact still covered it (a wrong retirement);
+    ``returned_passing``, retired as a passing moment and filed again."""
+    back = facts.returned(since=now - timedelta(days=RETURNED_DAYS), tree=tree)
+    return {"returned_covered": sum(r["reason"] in facts.COVERED_REASONS for r in back),
+            "returned_passing": sum(r["reason"] in facts.PASSING_REASONS for r in back)}
 
 
 # --- the rest of the vault ---
@@ -253,6 +275,7 @@ def measure(ctx):
     row = {"t": now.isoformat(timespec="seconds"), "night": ctx.night, "day": day.isoformat()}
     row.update(fact_counts(folders))
     row["fact_files_unreadable"] = len(bad_files)
+    row.update(returned_counts(ctx.vault / facts.FACTS_DIR, now))
     row["candidates"] = candidate_count(ctx.vault)
     row.update({"memory_md_bytes": md_bytes, "memory_md_entries": md_entries,
                 "episodes_total": ep_total, "episodes_day": ep_day,
@@ -280,6 +303,10 @@ def run(ctx):
                f"{row['entities']} entities, {row['near_duplicate_pairs']} near-duplicate pairs")
     if row["turns_day"] is not None:
         summary += f"; {row['turns_day']} turns on {row['day']}"
+    for key, what in (("returned_covered", "retired as covered"),
+                      ("returned_passing", "retired as passing")):
+        if row[key]:
+            summary += f"; {row[key]} {what} filed again in {RETURNED_DAYS} days"
     if bad_files:
         summary += f"; unreadable fact files: {', '.join(bad_files[:5])}"
         ctx.log(f"measure: unreadable fact files {bad_files}")

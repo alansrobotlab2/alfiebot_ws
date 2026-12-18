@@ -303,18 +303,51 @@ def unattended_why(entity, reason, gone, keep):
     lost = too_much_extra(entity, gone, keep)
     if lost:
         return lost
-    # Either way round: a survivor about someone of the retired fact's
-    # subject would stand for a claim it does not make, and a retired fact
-    # about someone of the survivor's subject ("Danny's friend Max is in
-    # second grade." for "Danny is in second grade.") would be lost.
+    shift = _subject_why(gone, keep)
+    return f"{shift}; a person decides" if shift else ""
+
+
+def _subject_why(gone, keep):
+    """'' unless one of two facts is about someone or something of the
+    other's subject, else a note naming the heads.
+
+    Either way round: a survivor about someone of the retired fact's subject
+    would stand for a claim it does not make, and a retired fact about
+    someone of the survivor's subject ("Danny's friend Max is in second
+    grade." for "Danny is in second grade.") would be lost.
+    """
     shift = subject_shift(gone, keep)
     if shift:
-        return f"{shift}; a person decides"
+        return shift
     back = _subject_heads(gone) - words(keep)
     if back:
-        return (f"it is about another subject than its survivor "
-                f"({', '.join(sorted(back))}); a person decides")
+        return f"it is about another subject than its survivor ({', '.join(sorted(back))})"
     return ""
+
+
+def agreed_why(reason, gone, keep):
+    """'' when the model's retirement of text ``gone`` (for text ``keep``,
+    '' for none), which the second look (night_jobs/verify.py) agreed with,
+    may run with nobody involved, else a note saying why not.
+
+    Two agreeing answers from the model replace ``unattended_why``'s word
+    counts; its hard vetoes stay. All six wrong calls on the gold set (171
+    real facts, 2026-12-17) named a survivor that did not say what the
+    retired fact said: the second look asks exactly that, and a number, a
+    negation, a hedge or a change of subject is checked here, not trusted to it.
+    That the survivor of a superseded fact is the newer is ``apply``'s check,
+    from the dates.
+    """
+    if reason == "not_durable":
+        return ""
+    if reason not in ("restated", "superseded"):
+        return f"{reason}: a person decides"
+    if not (keep or "").strip():
+        return f"{reason} without the fact that takes over; a person decides"
+    if reason == "superseded":
+        return ""
+    differs = claim_differs(gone, keep) or _subject_why(gone, keep)
+    return f"{differs}; a person decides" if differs else ""
 
 
 def too_much_extra(entity, gone, keep):
@@ -329,3 +362,78 @@ def too_much_extra(entity, gone, keep):
     shown = sorted(written.get(w, w) for w in extra)
     return (f"holds {len(extra)} words its survivor lacks ({', '.join(shown)});"
             " a person decides")
+
+
+# --- one fact for two --------------------------------------------------------------
+
+# A merged fact is one short sentence: longer, it is a paragraph the prefetch
+# offers whole for any of its words.
+MERGE_MAX_CHARS = 300
+# Content words (``content_words``) the merged fact may hold that neither
+# source has: anything it adds was made up.
+MERGE_MAX_NEW = 0
+# Content words of the two sources the merged fact may leave out. Written
+# for ten real near-duplicate pairs (2026-12-18), the careful merges lost
+# none, and four of the ten that dropped a detail lost exactly one word ("is
+# the secondary user" became "is a user"): at 1 those four passed.
+MERGE_MAX_LOST = 0
+
+
+def _marks(text):
+    """The words of ``text`` a claim turns on: numbers, negation and update
+    words (``_MUST_AGREE``) and hedges."""
+    raw = words(text)
+    return {w for w in raw if _DIGIT.match(w)} | (raw & _MUST_AGREE) | (raw & _HEDGES)
+
+
+def _written(stems, *texts):
+    """``stems`` as the texts spell them, quoted, in order."""
+    spelled = {}
+    for text in texts:
+        for w in sorted(claim_words(text)):
+            spelled.setdefault(stem(w), w)
+    return ", ".join(f"'{spelled.get(w, w)}'" for w in sorted(stems))
+
+
+def merge_why(entity, a, b, merged):
+    """'' when text ``merged`` may replace both fact ``a`` and fact ``b``
+    (facts about ``entity``) with nobody involved, else a note saying why not.
+
+    Every word that carries the claim is checked from the texts: the merged
+    fact holds every content word of the two (at most ``MERGE_MAX_LOST``
+    missing), adds none (``MERGE_MAX_NEW``), keeps every number, negation and
+    hedge of each and adds none, and says more than either alone (else it is
+    a restatement, not a merge). Two facts that disagree, or one about
+    someone of the other's subject, are not merged.
+    """
+    merged = merged or ""
+    if not claim_words(merged):
+        return "the merged fact is empty"
+    if "\n" in merged.strip() or "\r" in merged:
+        return "the merged fact is more than one line"
+    if len(merged.strip()) > MERGE_MAX_CHARS:
+        return f"the merged fact is {len(merged.strip())} characters (at most {MERGE_MAX_CHARS})"
+    differs = claim_differs(a, b)
+    if differs:
+        return f"the two facts disagree: {differs}"
+    heads = (_subject_heads(a) - words(b)) | (_subject_heads(b) - words(a))
+    if heads:
+        return f"one is about another subject ({', '.join(sorted(heads))})"
+    need, have = _marks(a) | _marks(b), _marks(merged)
+    digits = sorted(w for w in need ^ have if _DIGIT.match(w))
+    if digits:
+        return f"the numbers differ ({', '.join(digits)})"
+    if need - have:
+        return f"loses {_written(need - have, a, b)}"
+    if have - need:
+        return f"adds {_written(have - need, merged)}"
+    cm, ca, cb = (content_words(entity, t) for t in (merged, a, b))
+    new = cm - ca - cb
+    if len(new) > MERGE_MAX_NEW:
+        return f"adds {_written(new, merged)}"
+    lost = (ca | cb) - cm
+    if len(lost) > MERGE_MAX_LOST:
+        return f"loses {_written(lost, a, b)}"
+    if any(same_claim(merged, x) and cm <= cx for x, cx in ((a, ca), (b, cb))):
+        return "it says no more than one of the two: that is restated, not a merge"
+    return ""

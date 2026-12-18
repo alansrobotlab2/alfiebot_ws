@@ -30,10 +30,13 @@ cheap half of lloyd's pipeline lives here: one name per entity
 (``claims.adds_nothing``) and the bitemporal fields. Deciding which of two
 facts is stale is the night job's (night_jobs/consolidate.py), as a proposal.
 
-A fact is addressed by (entity, category, id); ids repeat across category
-files. It is never deleted: retiring it stamps ``expired_at``,
-``expired_reason`` and ``superseded_by`` (``expire_fact``), which
-``restore_fact`` clears. ``move_facts`` copies and then retires.
+A fact is addressed by (entity, category, id), or within its entity by the
+handle "<category>/<id>"; ids repeat across category files. It is never
+deleted: retiring it stamps ``expired_at``, ``expired_reason`` and
+``superseded_by`` (``expire_fact``), which ``restore_fact`` clears.
+``move_facts`` copies and then retires; ``merge_facts`` files one fact for
+several and retires them. A retired fact whose claim is filed again is
+stamped ``returned_at`` / ``returned_as`` (``add_facts``, read by ``returned``).
 
 Writes go through the audited ``vault`` tools; reads go straight to disk (the
 prefetch facts leg must stay ~ms, see prefetch.py).
@@ -69,6 +72,17 @@ _ALIASES = {"preferences": "preference", "likes": "preference",
             "events": "event", "goals": "goal", "skills": "skill",
             "config": "configuration", "status": "state", "fact": "general",
             "facts": "general", "info": "general"}
+
+# Why the night retired a fact (``expired_reason``). Covered: another fact
+# says it (restated, superseded, merged into one that says both). Passing:
+# a moment not worth knowing. Either kind filed again as new is stamped
+# (``add_facts``): a covered one would have been refused had a fact still
+# covered it, so its return is the sign the retirement was wrong.
+COVERED_REASONS = ("restated", "superseded", "merged")
+PASSING_REASONS = ("not_durable",)
+RETURN_REASONS = COVERED_REASONS + PASSING_REASONS
+# A fact's ``returned_at`` keeps the newest of its returns.
+RETURNS_KEPT = 5
 
 # Entity names become directory names: keep letters, digits, space, - and _.
 _ENTITY_BAD = re.compile(r"[^\w \-]")
@@ -200,6 +214,13 @@ def _parsed_file(path):
     return data
 
 
+def _as_list(value):
+    """A list field as a list, whatever a hand edit left in it."""
+    if isinstance(value, list):
+        return value
+    return [] if value in (None, "") else [value]
+
+
 def _status(f):
     if f.get("invalid_at"):
         return "invalid"
@@ -223,6 +244,12 @@ def render_fact_file(entity, category, facts, now):
             if f.get("superseded_by"):
                 why = f"{why} (by {f['superseded_by']})".strip()
             lines.append(f"**Retired:** {why}" if why else "**Retired:** yes")
+        # Lines only a merged or returned fact has: other files render as before.
+        if f.get("merged_from"):
+            lines.append(f"**Merged from:** {', '.join(map(str, _as_list(f['merged_from'])))}")
+        if f.get("returned_at"):
+            again = f"**Filed again:** {_as_list(f['returned_at'])[-1]}"
+            lines.append(f"{again} (as {f['returned_as']})" if f.get("returned_as") else again)
         lines.append("")
     return ("---\n" + yaml.safe_dump(front, default_flow_style=False,
                                      sort_keys=False, allow_unicode=True)
@@ -363,6 +390,10 @@ def add_facts(entity, category, texts, *, source_doc=None, confidence=0.8):
     A text that says more is filed. A name nothing matched is noted as a
     candidate for the night job. A table that cannot be read or written never
     costs the fact: it is filed under the name as given.
+
+    A filed text that makes the claim of a fact the night retired as covered
+    or passing (``RETURN_REASONS``, ``claims.same_claim``) stamps that fact
+    ``returned_at`` and ``returned_as``; nothing is refused or restored.
     """
     category = normalize_category(category)
     name, how = _resolve(entity)
@@ -370,7 +401,10 @@ def add_facts(entity, category, texts, *, source_doc=None, confidence=0.8):
         return 0
     with _LOCK:
         entity = folder(name) or name
-        held = [f.get("fact") for f in all_facts(entity)]
+        mine = all_facts(entity, include_invalid=True)
+        held = [f.get("fact") for f in mine if not retired(f)]
+        gone = [f for f in mine
+                if f.get("expired_at") and f.get("expired_reason") in RETURN_REASONS]
         try:
             rel, facts = _load(entity, category)
         except _Unreadable as e:
@@ -378,6 +412,7 @@ def add_facts(entity, category, texts, *, source_doc=None, confidence=0.8):
             return 0
         now = _now()
         added = 0
+        returns = {}        # (category, id) of a retired fact -> the new fact's handle
         for text in texts:
             text = " ".join(str(text or "").split())
             if not claims.normalized(text) or claims.adds_nothing(text, held):
@@ -391,9 +426,22 @@ def add_facts(entity, category, texts, *, source_doc=None, confidence=0.8):
                 fact["source_doc"] = source_doc
             facts.append(fact)
             added += 1
+            for g in gone:
+                if claims.same_claim(text, str(g.get("fact") or "")):
+                    key = (normalize_category(g.get("category")), str(g.get("id")))
+                    returns[key] = f"{category}/{fact['id']}"
         if not added:
             return 0
+        _mark_returned(facts, category, returns, now)
         vault.write(rel, render_fact_file(entity, category, facts, now))
+        for cat in sorted({c for c, _ in returns} - {category}):
+            try:
+                _, other = _load(entity, cat)
+            except _Unreadable as e:
+                _log.warning("not stamping a return in an unreadable fact file: %s", e)
+                continue
+            if _mark_returned(other, cat, returns, now):
+                _save(entity, cat, other, now)
         if moved_to(entity):
             # A fact filed after a move must not be hidden with the old ones.
             vault.write(f"{FACTS_DIR}/{entity}/{MOVED_MARK}", "")
@@ -403,6 +451,19 @@ def add_facts(entity, category, texts, *, source_doc=None, confidence=0.8):
         except Exception as e:  # noqa: BLE001 - the fact is filed already
             _log.warning("could not note candidate %r: %s", entity, e)
     return added
+
+
+def _mark_returned(facts, category, returns, when):
+    """Stamp the retired facts of one ``category`` file's ``facts`` that
+    ``returns`` names; True when one was stamped."""
+    hit = False
+    for f in facts:
+        handle = returns.get((category, str(f.get("id"))))
+        if handle and f.get("expired_at"):
+            f["returned_at"] = (_as_list(f.get("returned_at")) + [when])[-RETURNS_KEPT:]
+            f["returned_as"] = handle
+            hit = True
+    return hit
 
 
 # --- lifecycle (the night jobs' write path) -----------------------------------
@@ -536,6 +597,112 @@ def move_facts(src, dst, fact_ids=None, *, now=None):
     return result
 
 
+class Refused(Exception):
+    """A merge that is not carried out; the message says why."""
+
+
+def _handles(sources):
+    """``sources`` as distinct "<category>/<id>" handles, categories normalized."""
+    out = []
+    for h in sources or ():
+        cat, sep, fid = str(h).partition("/")
+        if not sep or not cat or not fid:
+            raise Refused(f"{h!r} is not a <category>/<id> handle")
+        handle = f"{normalize_category(cat)}/{fid}"
+        if handle not in out:
+            out.append(handle)
+    return out
+
+
+def _confidence(facts):
+    """The highest confidence of ``facts``; 0.8, ``add_facts``'s, when none has one."""
+    got = []
+    for f in facts:
+        try:
+            got.append(float(f.get("confidence")))
+        except (TypeError, ValueError):
+            pass
+    return max(got) if got else 0.8
+
+
+def merge_facts(entity, sources, category, text, *, now=None):
+    """Replace two or more active facts of ``entity`` by one; returns its handle.
+
+    ``sources`` are handles ("<category>/<id>"). Under the lock: every source
+    must be active; ``text`` is filed in ``category`` with provenance
+    ``ALFIE_NIGHT``, ``merged_from`` the sources, the highest of their
+    confidences and ``created_at`` ``now``. It is filed though it repeats its
+    sources (they are retired next), but not when a third active fact already
+    says all of it (``claims.adds_nothing``). Then each source is retired as
+    "merged", superseded by it.
+
+    Safe to call again with the same arguments and ``now`` after a crash at
+    any point: the fact with this ``merged_from`` and ``created_at`` is found,
+    not filed twice, and a source it already retired is left. Undoing is the
+    caller's: ``restore_fact`` each source, ``expire_fact`` the merged one.
+    Raises ``Refused`` naming what is wrong; checks come before any change.
+    """
+    name = folder(entity)
+    if name is None:
+        raise Refused(f"no facts on file for {entity}")
+    category = normalize_category(category)
+    text = " ".join(str(text or "").split())
+    if not claims.claim_words(text):
+        raise Refused("the merged text is empty")
+    handles = _handles(sources)
+    if len(handles) < 2:
+        raise Refused("a merge needs two or more different facts")
+    stamp = _stamp(now)
+    when = _when(stamp)
+    if when is None:
+        raise Refused(f"{stamp!r} is not a time")
+    with _LOCK:
+        held = {f"{normalize_category(f.get('category'))}/{f.get('id')}": f
+                for f in all_facts(name, include_invalid=True)}
+        done = next((h for h, f in held.items()
+                     if _when(f.get("created_at")) == when
+                     and sorted(map(str, _as_list(f.get("merged_from")))) == sorted(handles)),
+                    None)
+        if done and retired(held[done]):
+            raise Refused(f"{done}, filed by this merge, was retired since")
+        picked = []
+        for h in handles:
+            cat, _, fid = h.partition("/")
+            try:
+                f = get(name, cat, fid)
+            except Unaddressable as e:
+                raise Refused(f"{h}: {e}") from e
+            if f is None:
+                raise Refused(f"{h} is not on file")
+            if not retired(f):
+                picked.append((h, f))
+            elif not (done and f.get("expired_reason") == "merged"
+                      and f.get("superseded_by") == done):
+                raise Refused(f"{h} is not active")
+        if done is None:
+            for h, f in held.items():
+                if (h not in handles and not retired(f)
+                        and claims.adds_nothing(text, [str(f.get("fact") or "")])):
+                    raise Refused(f"{h} already says it")
+            try:
+                _, facts = _load(name, category)
+            except _Unreadable as e:
+                raise Refused(str(e)) from e
+            fact = {"id": _next_id(facts, category), "fact": text,
+                    "confidence": _confidence(f for _, f in picked), "created_at": stamp,
+                    "provenance": "ALFIE_NIGHT", "merged_from": handles,
+                    "expired_at": None, "invalid_at": None}
+            facts.append(fact)
+            if not _save(name, category, facts, stamp):
+                raise Refused(f"could not write {_rel(name, category)}")
+            done = f"{category}/{fact['id']}"
+        for h, _ in picked:
+            cat, _, fid = h.partition("/")
+            if not expire_fact(name, cat, fid, reason="merged", by=done, now=stamp):
+                raise Refused(f"{h} could not be retired")
+    return done
+
+
 def _when(value):
     if isinstance(value, datetime):
         dt = value
@@ -629,6 +796,50 @@ def read_tree(tree):
     if files == len(bad):
         raise TreeUnreadable(f"none of the {files} fact files in {tree} parse")
     return folders, bad
+
+
+def returned(since=None, tree=None):
+    """Every retired fact that has come back (``add_facts`` stamped it), newest return first:
+    ``{"entity", "handle", "reason", "expired_at", "returned_at", "returned_as"}``,
+    ``returned_at`` the newest return.
+
+    A return counts only after the fact's retirement (a fact restored and
+    retired again starts afresh). ``since`` (an aware datetime or ISO string)
+    keeps those whose newest return is at or after it. ``tree`` is a fact tree
+    to read (a snapshot), default the configured vault's. Read-only; what
+    cannot be read is skipped, never raised: it feeds a nightly safety check.
+    """
+    tree = Path(tree) if tree is not None else root()
+    floor = _when(since) if since is not None else None
+    out = []
+    try:
+        files = sorted(tree.glob("*/*.md")) if tree is not None else []
+    except OSError:
+        return []
+    for p in files:
+        try:
+            data = _front(p.read_text(encoding="utf-8")) or {}
+        except (OSError, UnicodeDecodeError):
+            continue
+        items = data.get("facts")
+        if not isinstance(items, list):
+            continue
+        cat = normalize_category(data.get("category"))
+        for f in items:
+            if not isinstance(f, dict) or not f.get("expired_at") or not f.get("returned_at"):
+                continue
+            back = [t for t in map(_when, _as_list(f["returned_at"])) if t is not None]
+            gone = _when(f["expired_at"])
+            if not back or gone is None or max(back) < gone:
+                continue
+            if floor is not None and max(back) < floor:
+                continue
+            out.append({"entity": p.parent.name, "handle": f"{cat}/{f.get('id')}",
+                        "reason": f.get("expired_reason"), "expired_at": str(f["expired_at"]),
+                        "returned_at": max(back).astimezone(timezone.utc).isoformat(),
+                        "returned_as": f.get("returned_as")})
+    out.sort(key=lambda r: r["returned_at"], reverse=True)
+    return out
 
 
 # --- reads (direct disk; fast path for prefetch) ------------------------------

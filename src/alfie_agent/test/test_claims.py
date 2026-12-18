@@ -198,3 +198,103 @@ def test_unattended_refuses_a_subject_shift_either_way_round():
     assert claims.unattended_why(
         "Alan", "restated", "Alan's wife likes green tea.",
         "Alan's wife likes green tea a lot.") == ""
+
+
+# --- after a second look: agreed_why ---------------------------------------------------
+
+@pytest.mark.parametrize("reason,gone,keep,why", [
+    ("not_durable", "Bob waved at Alfie.", "", ""),
+    ("not_durable", "Bob waved at Alfie.", None, ""),
+    ("superseded", "Bob's kite is red.", "Bob's kite is blue.", ""),
+    ("superseded", "Bob's kite is red.", "",
+     "superseded without the fact that takes over; a person decides"),
+    ("restated", "Bob likes kites.", None,
+     "restated without the fact that takes over; a person decides"),
+    # The word counts of unattended_why do not apply: the two answers stand for them.
+    ("restated", "Bob flies kites on the beach.", "Bob enjoys flying a kite.", ""),
+    ("restated", "Bob likes kites, boats, trains and planes.", "Bob likes kites.", ""),
+    # ... its hard vetoes do.
+    ("restated", "Bob is 6.", "Bob is 7.", "the numbers differ (6, 7); a person decides"),
+    ("restated", "Bob likes kites.", "Bob does not like kites.",
+     "only one says not; a person decides"),
+    ("restated", "Bob likes kites.", "Bob probably likes kites.",
+     "only one is hedged (probably); a person decides"),
+    ("restated", "Bob is in second grade.", "Bob's friend Max is in second grade.",
+     "its survivor is about another subject (friend); a person decides"),
+    ("restated", "Bob's friend Max is in second grade.", "Bob is in second grade.",
+     "it is about another subject than its survivor (friend); a person decides"),
+    ("placeholder", "He is tall.", "", "placeholder: a person decides"),
+    ("moved", "Bob is tall.", "Bob is tall.", "moved: a person decides"),
+])
+def test_agreed_why(reason, gone, keep, why):
+    assert claims.agreed_why(reason, gone, keep) == why
+
+
+def test_unattended_why_is_unchanged_by_the_second_look():
+    assert claims.unattended_why("Bob", "not_durable", "Bob waved.", "") == (
+        "not_durable: a person decides")
+    assert claims.unattended_why("Bob", "superseded", "Bob's kite is red.",
+                                 "Bob's kite is blue.") == "superseded: a person decides"
+
+
+# --- one fact for two: merge_why -------------------------------------------------------
+
+SPACE, ROBOTS = "Zoe likes space and black holes.", "Zoe likes space and robots."
+
+
+@pytest.mark.parametrize("merged,why", [
+    ("Zoe likes space, black holes and robots.", ""),
+    ("Zoe likes robots, space and black holes", ""),
+    # Drops a detail: even one word ("black holes" is not "holes").
+    ("Zoe likes space and robots and holes.", "loses 'black'"),
+    ("Zoe likes space.", "loses 'black', 'holes', 'robots'"),
+    # Invents one.
+    ("Zoe likes space, black holes, robots and telescopes.", "adds 'telescopes'"),
+    ("Zoe probably likes space, black holes and robots.", "adds 'probably'"),
+    ("Zoe likes space, black holes and robots but not math.", "adds 'not'"),
+    ("Zoe likes space, black holes and 2 robots.", "the numbers differ (2)"),
+    ("Zoe likes space and black holes.", "loses 'robots'"),
+    ("", "the merged fact is empty"),
+    ("the a is", "the merged fact is empty"),
+    ("Zoe likes space and black holes.\nZoe likes robots.",
+     "the merged fact is more than one line"),
+])
+def test_merge_why(merged, why):
+    assert claims.merge_why("Zoe", SPACE, ROBOTS, merged) == why
+
+
+def test_merge_why_length():
+    many = ", ".join(f"kite{i}" for i in range(60))
+    a, b = f"Zoe likes {many}.", "Zoe likes boats."
+    merged = f"Zoe likes {many} and boats."
+    assert len(merged) > claims.MERGE_MAX_CHARS
+    assert claims.merge_why("Zoe", a, b, merged) == (
+        f"the merged fact is {len(merged)} characters (at most {claims.MERGE_MAX_CHARS})")
+
+
+@pytest.mark.parametrize("a,b,merged,why", [
+    ("Zoe is 6 years old.", "Zoe is 7 years old.", "Zoe is 6 or 7 years old.",
+     "the two facts disagree: the numbers differ (6, 7)"),
+    ("Zoe likes kites.", "Zoe does not like kites.", "Zoe likes and does not like kites.",
+     "the two facts disagree: only one says not"),
+    ("Zoe is in second grade.", "Zoe's friend Max is in second grade.",
+     "Zoe and her friend Max are in second grade.",
+     "one is about another subject (friend)"),
+    # A number, negation or hedge both share must stay.
+    ("Zoe has 2 cats.", "Zoe has 2 cats named Tom and Pip.", "Zoe has cats named Tom and Pip.",
+     "the numbers differ (2)"),
+    ("Zoe never eats fish.", "Zoe never eats fish or eggs.", "Zoe eats fish or eggs.",
+     "loses 'never'"),
+    ("Zoe probably likes tea.", "Zoe probably likes green tea at night.",
+     "Zoe likes green tea at night.", "loses 'probably'"),
+    ("Zoe has 2 cats.", "Zoe has 2 cats and a dog.", "Zoe has 2 cats and a dog.",
+     "it says no more than one of the two: that is restated, not a merge"),
+])
+def test_merge_why_keeps_what_a_claim_turns_on(a, b, merged, why):
+    assert claims.merge_why("Zoe", a, b, merged) == why
+
+
+def test_merge_thresholds():
+    # Measured on ten real near-duplicate pairs (2026-12-18): a careful merge
+    # added and lost nothing; four of the ten detail-dropping merges lost one word.
+    assert (claims.MERGE_MAX_NEW, claims.MERGE_MAX_LOST, claims.MERGE_MAX_CHARS) == (0, 0, 300)

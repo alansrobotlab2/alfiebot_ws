@@ -298,3 +298,57 @@ def test_an_emptied_moved_marker_counts_the_folder_again(tmp_path):
     (root / "Bob" / ".moved").write_text("")
     folders, _ = facts.read_tree(root)
     assert folders["Bob"]["moved"] is False
+
+
+# --- retired facts filed again ------------------------------------------------------------
+
+def _gone(i, text, reason, returned):
+    f = _fact(i, text, retired=True)
+    f.update({"expired_reason": reason, "returned_at": returned, "returned_as": "state/stat-001"})
+    return f
+
+
+def test_returned_counts_by_kind_in_the_last_fourteen_days(tmp_path):
+    vault = _vault(tmp_path)
+    recent, old = ["2026-12-15T00:00:00+00:00"], ["2026-11-20T00:00:00+00:00"]
+    _fact_file(vault, "Lisa", "state", [
+        _gone(1, "Lisa is in the hall.", "restated", recent),
+        _gone(2, "Lisa is in the den.", "superseded", ["2026-11-01T00:00:00+00:00"] + recent),
+        _gone(3, "Lisa is in the yard.", "merged", recent),
+        _gone(4, "Lisa waved.", "not_durable", recent),
+        _gone(5, "Lisa sat down.", "not_durable", old),               # too long ago
+        _gone(6, "Lisa is at the door.", "moved to Lise", recent),    # not the night's call
+    ])
+    res = measure.run(_ctx(tmp_path, vault))
+    assert res.status == night.OK
+    [row] = _rows(tmp_path)
+    assert row["returned_covered"] == 3 and row["returned_passing"] == 1
+    assert "3 retired as covered filed again in 14 days" in res.summary
+    assert "1 retired as passing filed again in 14 days" in res.summary
+    assert row["facts_retired"] == 9 and row["facts_current"] == 7     # nothing else moved
+
+
+def test_no_returns_are_zeros_and_not_in_the_summary(tmp_path):
+    res = measure.run(_ctx(tmp_path, _vault(tmp_path)))
+    [row] = _rows(tmp_path)
+    assert row["returned_covered"] == 0 and row["returned_passing"] == 0
+    assert "filed again" not in res.summary
+
+
+def test_returns_are_read_from_the_jobs_vault(tmp_path, monkeypatch):
+    """Not from the vault the tools are configured on."""
+    from alfie_agent.tools import vault as vault_tools
+    elsewhere = _vault(tmp_path / "other")
+    _fact_file(elsewhere, "Lisa", "state", [
+        _gone(1, "Lisa waved.", "not_durable", ["2026-12-15T00:00:00+00:00"])])
+    monkeypatch.setattr(vault_tools, "_VAULT", elsewhere)
+    measure.run(_ctx(tmp_path, _vault(tmp_path)))
+    [row] = _rows(tmp_path)
+    assert row["returned_passing"] == 0
+
+
+def test_near_duplicates_names_the_pairs():
+    texts = ["Lisa is located in the media room.", "Lisa plays the piano.",
+             "Lisa is likely located in or associated with the media room."]
+    assert measure.near_duplicates(texts) == [(0, 2)]
+    assert measure.near_duplicate_pairs(texts) == 1

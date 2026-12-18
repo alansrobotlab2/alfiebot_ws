@@ -1,4 +1,7 @@
 """Unit tests for the lloyd-format fact store and fact_get on a tmp vault."""
+import shutil
+from datetime import datetime, timezone
+
 import pytest
 
 from alfie_agent.tools import facts, vault
@@ -324,3 +327,232 @@ def test_read_tree_reads_a_given_tree_whatever_is_configured(v, tmp_path_factory
     (other / "Empty").mkdir()
     with pytest.raises(facts.TreeUnreadable, match="holds no fact files"):
         facts.read_tree(other / "Empty")
+
+
+# --- merge_facts: one fact for several ---------------------------------------------------
+
+T1 = "2026-12-19T02:00:00+00:00"
+T0 = "2026-12-01T02:00:00+00:00"
+
+
+def _zoe(v):
+    facts.add_facts("Zoe", "preference", ["Zoe likes space and black holes.",
+                                          "Zoe likes kites."])
+    facts.add_facts("Zoe", "general", ["Zoe likes space and robots."])
+    path = v / "memory/facts/Zoe/Zoe-preference.md"
+    data = facts.parse_fact_file(path.read_text())
+    data["facts"][0]["confidence"] = 0.9
+    path.write_text(facts.render_fact_file("Zoe", "preference", data["facts"], "now"))
+
+
+def test_merge_files_one_fact_and_retires_its_sources(v, ent):
+    _zoe(v)
+    new = facts.merge_facts("zoe", ["preference/pref-001", "general/fact-001"], "preference",
+                            "Zoe likes space, black holes  and robots.", now=T1)
+    assert new == "preference/pref-003"
+    merged = facts.get("Zoe", "preference", "pref-003")
+    assert merged["fact"] == "Zoe likes space, black holes and robots."
+    assert merged["provenance"] == "ALFIE_NIGHT"
+    assert merged["merged_from"] == ["preference/pref-001", "general/fact-001"]
+    assert merged["confidence"] == 0.9 and merged["created_at"] == T1
+    for cat, fid in (("preference", "pref-001"), ("general", "fact-001")):
+        gone = facts.get("Zoe", cat, fid)
+        assert gone["expired_reason"] == "merged" and gone["superseded_by"] == new
+        assert gone["expired_at"] == T1
+    assert sorted(f["fact"] for f in facts.all_facts("Zoe")) == [
+        "Zoe likes kites.", "Zoe likes space, black holes and robots."]
+    text = (v / "memory/facts/Zoe/Zoe-preference.md").read_text()
+    assert "**Merged from:** preference/pref-001, general/fact-001" in text
+    assert "**Retired:** merged (by preference/pref-003)" in text
+
+
+@pytest.mark.parametrize("sources,why", [
+    (["preference/pref-001"], "two or more different facts"),
+    (["preference/pref-001", "preferences/pref-001"], "two or more different facts"),
+    (["preference/pref-001", "pref-002"], "not a <category>/<id> handle"),
+    (["preference/pref-001", "general/fact-009"], "general/fact-009 is not on file"),
+])
+def test_merge_refuses_bad_sources(v, ent, sources, why):
+    _zoe(v)
+    before = facts.rows("Zoe")
+    with pytest.raises(facts.Refused, match=why):
+        facts.merge_facts("Zoe", sources, "preference", "Zoe likes space.", now=T1)
+    assert facts.rows("Zoe") == before
+
+
+def test_merge_refuses_a_retired_source_and_an_unknown_entity(v, ent):
+    _zoe(v)
+    facts.expire_fact("Zoe", "preference", "pref-002", reason="not_durable")
+    with pytest.raises(facts.Refused, match="preference/pref-002 is not active"):
+        facts.merge_facts("Zoe", ["preference/pref-001", "preference/pref-002"], "general",
+                          "Zoe likes space, black holes and kites.", now=T1)
+    with pytest.raises(facts.Refused, match="no facts on file for Nobody"):
+        facts.merge_facts("Nobody", ["general/fact-001", "general/fact-002"], "general",
+                          "x", now=T1)
+    with pytest.raises(facts.Refused, match="empty"):
+        facts.merge_facts("Zoe", ["preference/pref-001", "general/fact-001"], "general",
+                          " the ", now=T1)
+
+
+def test_merge_refuses_what_a_third_fact_already_says(v, ent):
+    _zoe(v)
+    facts.add_facts("Zoe", "goal", ["Zoe likes space, black holes, robots and kites."])
+    before = facts.rows("Zoe")
+    with pytest.raises(facts.Refused, match="goal/goal-001 already says it"):
+        facts.merge_facts("Zoe", ["preference/pref-001", "general/fact-001"], "preference",
+                          "Zoe likes space, black holes and robots.", now=T1)
+    assert facts.rows("Zoe") == before
+
+
+def test_merge_again_after_a_crash_finishes_it_once(v, ent, monkeypatch):
+    _zoe(v)
+    args = (["preference/pref-001", "general/fact-001"], "preference",
+            "Zoe likes space, black holes and robots.")
+    real = facts.expire_fact
+    calls = []
+
+    def crash_on_second(*a, **k):
+        calls.append(a)
+        return real(*a, **k) if len(calls) == 1 else False
+    monkeypatch.setattr(facts, "expire_fact", crash_on_second)
+    with pytest.raises(facts.Refused, match="general/fact-001 could not be retired"):
+        facts.merge_facts("Zoe", *args, now=T1)
+    monkeypatch.setattr(facts, "expire_fact", real)
+    assert facts.merge_facts("Zoe", *args, now=T1) == "preference/pref-003"
+    assert facts.merge_facts("Zoe", *args, now=T1) == "preference/pref-003"
+    merged = [f for f in facts.rows("Zoe") if f.get("merged_from")]
+    assert len(merged) == 1
+    assert {f["expired_reason"] for f in facts.rows("Zoe") if facts.retired(f)} == {"merged"}
+
+
+def test_merge_again_after_filing_before_any_retirement(v, ent, monkeypatch):
+    _zoe(v)
+    args = (["preference/pref-001", "general/fact-001"], "preference",
+            "Zoe likes space, black holes and robots.")
+    monkeypatch.setattr(facts, "expire_fact", lambda *a, **k: False)
+    with pytest.raises(facts.Refused):
+        facts.merge_facts("Zoe", *args, now=T1)
+    monkeypatch.undo()
+    # The merged fact on file is not "a third fact that already says it".
+    assert facts.merge_facts("Zoe", *args, now=T1) == "preference/pref-003"
+    assert len(facts.all_facts("Zoe")) == 2
+
+
+def test_undo_a_merge(v, ent):
+    _zoe(v)
+    args = (["preference/pref-001", "general/fact-001"], "preference",
+            "Zoe likes space, black holes and robots.")
+    new = facts.merge_facts("Zoe", *args, now=T1)
+    # The caller's composition: restore each source, retire the merged fact.
+    assert facts.restore_fact("Zoe", "preference", "pref-001")
+    assert facts.restore_fact("Zoe", "general", "fact-001")
+    assert facts.expire_fact("Zoe", "preference", "pref-003", reason="undone")
+    back = facts.get("Zoe", "general", "fact-001")
+    assert back["expired_at"] is None
+    assert "expired_reason" not in back and "superseded_by" not in back
+    assert sorted(f["fact"] for f in facts.all_facts("Zoe")) == [
+        "Zoe likes kites.", "Zoe likes space and black holes.", "Zoe likes space and robots."]
+    assert facts.get("Zoe", "preference", "pref-003")["expired_reason"] == "undone"
+    # The same merge again is not done twice over the undo.
+    with pytest.raises(facts.Refused, match=f"{new}, filed by this merge, was retired since"):
+        facts.merge_facts("Zoe", *args, now=T1)
+    # A new decision (another time) may merge them again.
+    assert facts.merge_facts("Zoe", *args, now="2026-12-20T02:00:00+00:00") == (
+        "preference/pref-004")
+
+
+# --- the file format: new keys round-trip, old files render as before ----------------------
+
+def test_a_plain_fact_file_renders_as_before(v):
+    plain = [{"id": "fact-001", "fact": "Zoe likes kites.", "confidence": 0.8,
+              "created_at": "2026-12-01T00:00:00+00:00", "provenance": "ALFIE_VOICE",
+              "expired_at": "2026-12-02T00:00:00+00:00", "invalid_at": None,
+              "expired_reason": "restated", "superseded_by": "general/fact-002"}]
+    assert facts.render_fact_file("Zoe", "general", plain, "now") == (
+        "---\ntype: facts\nentity: Zoe\ncategory: general\nfacts:\n- id: fact-001\n"
+        "  fact: Zoe likes kites.\n  confidence: 0.8\n"
+        "  created_at: '2026-12-01T00:00:00+00:00'\n  provenance: ALFIE_VOICE\n"
+        "  expired_at: '2026-12-02T00:00:00+00:00'\n  invalid_at: null\n"
+        "  expired_reason: restated\n  superseded_by: general/fact-002\n"
+        "last_extracted: now\nlast_updated: now\n---\n\n"
+        "# Zoe - General\n\n**Entity:** Zoe\n**Category:** general\n"
+        "**Fact Count:** 0 current, 1 total\n\n## Facts\n\n### fact-001\n\n"
+        "**Fact:** Zoe likes kites.\n**Confidence:** 0.8\n**Status:** expired\n"
+        "**Retired:** restated (by general/fact-002)\n")
+
+
+def test_the_new_keys_round_trip(v):
+    rows = [{"id": "fact-001", "fact": "Zoe likes kites.", "expired_at": T1,
+             "expired_reason": "merged", "superseded_by": "general/fact-003",
+             "returned_at": ["2026-12-20T01:00:00+00:00", "2026-12-21T01:00:00+00:00"],
+             "returned_as": "general/fact-004"},
+            {"id": "fact-003", "fact": "Zoe likes kites and boats.", "expired_at": None,
+             "provenance": "ALFIE_NIGHT", "merged_from": ["general/fact-001", "general/fact-002"]}]
+    text = facts.render_fact_file("Zoe", "general", rows, "now")
+    assert facts.parse_fact_file(text)["facts"] == rows
+    assert facts.render_fact_file("Zoe", "general", facts.parse_fact_file(text)["facts"],
+                                  "now") == text
+    assert "**Filed again:** 2026-12-21T01:00:00+00:00 (as general/fact-004)" in text
+    assert "**Merged from:** general/fact-001, general/fact-002" in text
+
+
+# --- a retired fact that comes back -------------------------------------------------------
+
+def test_a_retired_claim_filed_again_is_stamped(v, ent):
+    facts.add_facts("Zoe", "preference", ["Zoe likes green kites.", "Zoe likes kites a lot."])
+    facts.expire_fact("Zoe", "preference", "pref-001", reason="restated",
+                      by="preference/pref-002", now=T1)
+    facts.expire_fact("Zoe", "preference", "pref-002", reason="moved to Zed", now=T1)
+    assert facts.add_facts("Zoe", "general", ["Zoe likes green kites."]) == 1
+    gone = facts.get("Zoe", "preference", "pref-001")
+    assert gone["returned_as"] == "general/fact-001" and len(gone["returned_at"]) == 1
+    assert facts.retired(gone)                      # only recorded, never restored
+    # A reason the night did not give is no return.
+    assert "returned_at" not in facts.get("Zoe", "preference", "pref-002")
+    # A text an active fact already says is refused, and stamps nothing.
+    assert facts.add_facts("Zoe", "state", ["Zoe likes green kites."]) == 0
+    assert len(facts.get("Zoe", "preference", "pref-001")["returned_at"]) == 1
+
+
+def test_a_return_in_the_same_file_and_the_newest_five(v, ent):
+    facts.add_facts("Zoe", "general", ["Zoe waved at Alfie."])
+    facts.expire_fact("Zoe", "general", "fact-001", reason="not_durable", now=T1)
+    for i in range(7):
+        assert facts.add_facts("Zoe", "general", ["Zoe waved at Alfie."]) == 1
+        facts.expire_fact("Zoe", "general", f"fact-{i + 2:03d}", reason="undone", now=T1)
+    first = facts.get("Zoe", "general", "fact-001")
+    assert len(first["returned_at"]) == facts.RETURNS_KEPT
+    assert first["returned_as"] == "general/fact-008"
+    assert first["returned_at"] == sorted(first["returned_at"])
+
+
+def test_returned(v, ent, tmp_path_factory):
+    facts.add_facts("Zoe", "general", ["Zoe waved at Alfie.", "Zoe likes kites."])
+    facts.add_facts("Bob", "general", ["Bob fixed the sink today."])
+    facts.expire_fact("Zoe", "general", "fact-001", reason="not_durable", now=T0)
+    facts.expire_fact("Zoe", "general", "fact-002", reason="merged", by="general/fact-009",
+                      now=T0)
+    facts.expire_fact("Bob", "general", "fact-001", reason="superseded", by="general/x",
+                      now=T0)
+    assert facts.returned() == []
+    facts.add_facts("Zoe", "state", ["Zoe waved at Alfie."])
+    facts.add_facts("Bob", "state", ["Bob fixed the sink today."])
+    got = facts.returned()
+    assert [(r["entity"], r["handle"], r["reason"], r["returned_as"]) for r in got] == [
+        ("Bob", "general/fact-001", "superseded", "state/stat-001"),
+        ("Zoe", "general/fact-001", "not_durable", "state/stat-001")]
+    assert got[0]["returned_at"] >= got[1]["returned_at"]
+    assert got[0]["expired_at"] == T0
+    assert facts.returned(since="2999-01-01T00:00:00+00:00") == []
+    assert len(facts.returned(since=datetime(2000, 1, 1, tzinfo=timezone.utc))) == 2
+    # Another tree (a snapshot): a damaged file is skipped, not raised.
+    snap = tmp_path_factory.mktemp("snap") / "facts"
+    shutil.copytree(v / "memory/facts", snap)
+    (snap / "Bob" / "Bob-general.md").write_text("---\nfacts: [\n---\n")
+    assert [r["entity"] for r in facts.returned(tree=snap)] == ["Zoe"]
+    assert facts.returned(tree=snap / "missing") == []
+    # A return from before a later retirement does not count again.
+    assert facts.restore_fact("Zoe", "general", "fact-001")
+    assert facts.expire_fact("Zoe", "general", "fact-001", reason="not_durable",
+                             now="2999-01-01T00:00:00+00:00")
+    assert [r["entity"] for r in facts.returned()] == ["Bob"]
