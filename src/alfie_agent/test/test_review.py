@@ -159,6 +159,22 @@ def test_migrate_rerun_leaves_out_what_was_decided(world, capsys):
     assert len(_items(world["state"])) == 6
 
 
+def test_migrate_leaves_out_what_a_night_file_holds(world, capsys):
+    """A night pass proposes the same retirements; a no there is a no here."""
+    night = [{"kind": "expire", "auto": False, "entity": "Someone", "category": cat,
+              "fact_id": fid, "fact": text, "reason": "not_durable"}
+             for cat, fid, text in (("event", "evnt-001", "Someone said thirty heads."),
+                                    ("general", "fact-001", "Someone did not wash their stuff."))]
+    rows = proposals.append(world["state"], "2026-12-17", night)
+    proposals.update(world["state"], rows[0]["id"], status="rejected")
+    assert world["run"]("migrate") == 0
+    out = capsys.readouterr().out
+    assert "Left out, decided before: 1 item." in out
+    assert "Left out, already waiting for you in a night pass's file: 1 item." in out
+    mine = [i for i in _items(world["state"]) if i["id"].startswith("migrate-")]
+    assert mine and not [i for i in mine if i.get("entity") == "Someone"]
+
+
 def test_migrate_skips_folders_already_moved(world):
     world["run"]("migrate")
     assert not any(i.get("src") == "Old" or i.get("entity") == "Old"

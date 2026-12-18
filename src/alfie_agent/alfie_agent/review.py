@@ -927,9 +927,14 @@ def cmd_migrate(args, out):
                  f"memory_review show {added[0]['id']}")
         return OK
     items, notes = _plan(table)
-    done = _decided([(n, i) for n, i in rows if n.startswith("migrate-")])
+    # Whatever file it was decided in: a night pass proposes these retirements
+    # and moves too, and a person's no there is a no here.
+    done = _decided(rows)
+    waiting = {_key(i) for n, i in rows
+               if i.get("status") == "pending" and not n.startswith("migrate-")}
     left_out = [i for i in items if _key(i) in done]
-    items = [i for i in items if _key(i) not in done]
+    asked = [i for i in items if _key(i) in waiting and _key(i) not in done]
+    items = [i for i in items if _key(i) not in done and _key(i) not in waiting]
     if user_item is not None:
         items.append(user_item)
     n_folders = len(_folders())
@@ -941,8 +946,10 @@ def cmd_migrate(args, out):
         out.line(f"The whole User folder -> {user_item['dst']}: "
                  f"{_plural(len(user_item['fact_ids']), 'fact')}, as one item for you to approve.")
     if left_out:
-        out.line(f"Left out, decided before in an earlier migrate file: "
-                 f"{_plural(len(left_out), 'item')}.")
+        out.line(f"Left out, decided before: {_plural(len(left_out), 'item')}.")
+    if asked:
+        out.line(f"Left out, already waiting for you in a night pass's file: "
+                 f"{_plural(len(asked), 'item')}.")
     _print_user_note(out, notes, user_item)
     out.line("")
     name = f"migrate-{datetime.now().astimezone().date().isoformat()}"
