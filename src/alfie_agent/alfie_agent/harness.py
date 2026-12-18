@@ -478,7 +478,7 @@ def _names_note(names):
 
 
 def summarize(turns, llm, *, max_tokens=512, speakers=(), names=(), is_current=None,
-              **llm_kwargs):
+              system=None, **llm_kwargs):
     """
     Summarize an episode's turns into ``{"summary", "facts"}`` via the LLM.
 
@@ -491,11 +491,13 @@ def summarize(turns, llm, *, max_tokens=512, speakers=(), names=(), is_current=N
     as it was.
 
     ``max_tokens``: 256 cut 2 of 186 logged summaries off inside the JSON.
+    ``system``: another system prompt in place of ``_SUMMARIZER_SYS``, for
+    ``eval/summarizer_eval.py`` to measure a candidate on logged conversations.
     ``llm_kwargs`` go to ``stream_completion`` (priority, preemptible).
     """
     convo, labelled = _transcript(turns)
     messages = [
-        {"role": "system", "content": _SUMMARIZER_SYS},
+        {"role": "system", "content": _SUMMARIZER_SYS if system is None else system},
         {"role": "user", "content": convo + "\n\n"
          + _speakers_note(speakers, labelled) + _names_note(names) + _SUMMARIZER_INSTR},
     ]

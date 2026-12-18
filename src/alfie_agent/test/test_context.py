@@ -158,3 +158,18 @@ def test_summarize_passes_priority_to_the_client_and_asks_for_room():
                             priority=2, preemptible=True)
     assert out == {"summary": "s", "facts": []}
     assert seen == {"priority": 2, "preemptible": True, "max_tokens": 512}
+
+
+def test_summarize_takes_another_system_prompt_and_nothing_else_changes():
+    seen = []
+
+    class LLM:
+        def stream_completion(self, messages, *, is_current, max_tokens=None, **kw):
+            seen.append(messages)
+            return '{"summary": "s", "facts": []}'
+    turns = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
+    harness.summarize(turns, LLM(), names=["Maya"])
+    harness.summarize(turns, LLM(), names=["Maya"], system="CANDIDATE /no_think")
+    assert seen[0][0]["content"] == harness._SUMMARIZER_SYS
+    assert seen[1][0]["content"] == "CANDIDATE /no_think"
+    assert seen[0][1:] == seen[1][1:]
