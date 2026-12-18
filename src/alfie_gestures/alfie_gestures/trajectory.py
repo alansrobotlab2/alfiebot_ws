@@ -1,17 +1,25 @@
 """
 trajectory — turn a clip into the joint commands the robot follows, and
 check them. No ROS here: the editor's preview, its play-on-robot and the
-runtime gesture node all go through ``build`` and ``check``, so what the
-editor shows is what runs.
+runtime gesture node all go through ``plan`` (``build`` + ``check``), so what
+the editor shows is what runs.
 
 A plan has three parts on one clock:
 
     lead-in  every track moves from where the robot is to the clip's first
-             key (minimum-jerk, at LEAD_SPEED)
+             key
     clip     the keys, interpolated (see clip.py for the eases)
     return   arms go to their end posture, head and back back to where they
-             started (minimum-jerk, at RETURN_SPEED). Eyes don't return:
-             the gesture node stops publishing them and the idle glow resumes.
+             started. Eyes don't return: the gesture node stops publishing
+             them and the idle glow resumes.
+
+In the lead-in and the return an arm's wrist travels on a straight line
+(handpath.py), so a hand raised from hanging rises along the body instead of
+swinging out in front. How straight, and how the move speeds up and slows
+down, are the two settings in config/planner.yaml (``settings``). A move is
+timed by its joint travel: it takes the clip's ``lead`` / ``return`` or, if
+the joints can't do that, as long as their top speed needs (at LEAD_SPEED /
+RETURN_SPEED when the clip gives no time).
 
 Values are clamped to the joint limits; ``check`` reports every place the
 clip asked for more (limits, speed, collisions, floor), as time intervals.
@@ -23,6 +31,7 @@ import numpy as np
 import yaml
 
 from alfie_gestures import clip as C
+from alfie_gestures import handpath as HP
 from alfie_gestures import model as M
 
 DT = 0.02                       # s, = command_mux forward rate (50 Hz)
@@ -31,6 +40,12 @@ RETURN_SPEED = {'left_arm': 1.2, 'right_arm': 1.2, 'head': 1.2, 'back': 0.04, 'e
 MIN_LEAD_S = 0.3
 MIN_RETURN_S = 0.4
 MJ_PEAK = 1.875                 # peak / mean speed of a minimum-jerk move
+BRISK_RAMP = 0.25               # share of a brisk move spent speeding up (and slowing down)
+# How a lead-in or return speeds up and slows down, and its peak / mean speed:
+# the higher the peak, the longer a move the joints' top speed limits takes
+PROFILE_PEAK = {'smooth': MJ_PEAK, 'brisk': 1.0 / (1.0 - BRISK_RAMP)}
+PROFILES = tuple(PROFILE_PEAK)
+SETTINGS = {'hand_line': 1.0, 'profile': 'smooth'}      # without config/planner.yaml
 
 
 def default_postures_path():
@@ -43,6 +58,55 @@ def default_postures_path():
         return os.path.join(get_package_share_directory('alfie_gestures'), 'config', 'postures.yaml')
     except Exception:
         raise FileNotFoundError('alfie_gestures config/postures.yaml not found')
+
+
+def default_planner_path():
+    """config/planner.yaml: the source tree's (the nodes read it again when it
+    changes, like the clips), else the installed copy; None without either."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for d in (os.path.join(here, '..', 'config'),
+              os.path.expanduser('~/alfiebot_ws/src/alfie_gestures/config')):
+        p = os.path.normpath(os.path.join(d, 'planner.yaml'))
+        if os.path.isfile(p):
+            return p
+    try:
+        from ament_index_python.packages import get_package_share_directory
+        p = os.path.join(get_package_share_directory('alfie_gestures'), 'config', 'planner.yaml')
+        return p if os.path.isfile(p) else None
+    except Exception:
+        return None
+
+
+_settings = {'path': False, 'mtime': None, 'values': dict(SETTINGS)}
+
+
+def settings():
+    """{'hand_line': 0..1, 'profile': one of PROFILES} from config/planner.yaml,
+    read again when the file changes. A missing file, an unknown profile or a
+    value that is not a number leaves the default."""
+    st = _settings
+    if st['path'] is False:
+        st['path'] = default_planner_path()
+    if st['path'] is None:
+        return st['values']
+    try:
+        mtime = os.path.getmtime(st['path'])
+    except OSError:
+        return st['values']
+    if mtime != st['mtime']:
+        values = dict(SETTINGS)
+        try:
+            with open(st['path']) as f:
+                cfg = yaml.safe_load(f) or {}
+            if isinstance(cfg, dict):
+                if cfg.get('profile') in PROFILES:
+                    values['profile'] = cfg['profile']
+                if isinstance(cfg.get('hand_line'), (int, float)):
+                    values['hand_line'] = float(min(1.0, max(0.0, cfg['hand_line'])))
+        except (OSError, yaml.YAMLError):
+            pass
+        st['values'], st['mtime'] = values, mtime
+    return st['values']
 
 
 class Postures:
@@ -102,9 +166,38 @@ def _min_jerk(s):
     return s * s * s * (10.0 + s * (-15.0 + 6.0 * s))
 
 
+def _progress(tau, profile='smooth'):
+    """How far along a lead-in or return is (0..1) at ``tau`` (0..1) of its time.
+    smooth: minimum-jerk. brisk: speeds up over BRISK_RAMP of the time, holds
+    its top speed, slows down over the same: quicker for the same top speed."""
+    tau = np.clip(tau, 0.0, 1.0)
+    if profile != 'brisk':
+        return _min_jerk(tau)
+    r, top = BRISK_RAMP, PROFILE_PEAK['brisk']
+    x, y = tau / r, (1.0 - tau) / r
+    return np.where(tau < r, top * r * (x ** 3 - 0.5 * x ** 4),
+                    np.where(tau > 1.0 - r, 1.0 - top * r * (y ** 3 - 0.5 * y ** 4),
+                             top * (tau - 0.5 * r)))
+
+
 def mj_time(delta, vmax, minimum):
     d = float(np.max(np.abs(delta))) if np.size(delta) else 0.0
     return max(minimum, MJ_PEAK * d / vmax) if vmax < 1e8 else 0.0
+
+
+def _move_time(dist, vmax, minimum, profile):
+    """Seconds a move of ``dist`` (the busiest joint's travel) needs to stay
+    under ``vmax`` with ``profile``; ``minimum`` at least."""
+    return max(minimum, PROFILE_PEAK[profile] * dist / vmax) if vmax < 1e8 else 0.0
+
+
+def _strengths(hand_line, default):
+    """(lead-in, return) hand-line strengths from None (the setting), one
+    number or a pair."""
+    if hand_line is None:
+        hand_line = default
+    pair = tuple(hand_line) if isinstance(hand_line, (tuple, list)) else (hand_line, hand_line)
+    return tuple(float(min(1.0, max(0.0, v))) for v in pair)
 
 
 def _tangents(t, V, eases):
@@ -174,6 +267,10 @@ class Plan:
         self.end_postures = {}  # arm -> posture name
         self.issues = []
         self.name = ''
+        # How straight the arms' wrists travel in each part (0: joint by joint,
+        # also when no arm's path needed straightening), and the speed profile
+        self.hand_line = {'lead': 0.0, 'return': 0.0}
+        self.profile = 'smooth'
 
     def sample(self, t):
         """Commands at plan time ``t`` (s), linear between samples."""
@@ -195,6 +292,7 @@ class Plan:
             'lead': self.lead, 'clip_end': self.clip_end, 'duration': self.duration,
             'key_times': self.key_times, 'end_postures': self.end_postures,
             'issues': self.issues,
+            'hand_line': self.hand_line, 'profile': self.profile,
         }
 
 
@@ -208,7 +306,7 @@ def _arm_end(clip, track, start_q, postures, back_end, end_override):
 
 
 def build(clip, start, robot, postures, speed=1.0, amplitude=1.0, end=None, dt=DT,
-          only_return=False, base=None):
+          only_return=False, base=None, hand_line=None, profile=None):
     """Plan ``clip`` from the measured pose ``start`` (track -> values; must
     hold both arms and the back, and every track the clip uses).
 
@@ -217,12 +315,18 @@ def build(clip, start, robot, postures, speed=1.0, amplitude=1.0, end=None, dt=D
     ``only_return``: skip the keys, just go to rest (a stop).
     ``base`` (track -> values): what the relative keys are offsets from and
     where head / back return to, instead of ``start`` (the gesture node puts
-    the back's rest height here: the lead-in then takes the back there)."""
+    the back's rest height here: the lead-in then takes the back there).
+    ``hand_line`` (0..1, or a (lead-in, return) pair) and ``profile`` override
+    config/planner.yaml (``settings``)."""
     clip = C.normalize(clip)
     speed = max(0.2, min(3.0, float(speed)))
+    cfg = settings()
+    profile = profile if profile in PROFILES else cfg['profile']
+    line = dict(zip(('lead', 'return'), _strengths(hand_line, cfg['hand_line'])))
     p = Plan()
     p.dt = dt
     p.name = clip['name']
+    p.profile = profile
     start = {k: np.asarray(v, float).reshape(-1) for k, v in start.items()}
     base = dict(start, **{k: np.asarray(v, float).reshape(-1) for k, v in (base or {}).items()})
     tracks = dict(clip['tracks'])
@@ -236,14 +340,28 @@ def build(clip, start, robot, postures, speed=1.0, amplitude=1.0, end=None, dt=D
             V = base[track] + amplitude * V
         keyed[track] = (np.array([k['t'] for k in spec['keys']]) / speed, V,
                         [k['ease'] for k in spec['keys']])
+
+    def move(part, track, q0, q1):
+        """The way from q0 to q1 and its joint travel: an arm's wrist on a
+        line (handpath), anything else straight there. (path or None, travel)"""
+        if track not in M.ARMS:
+            return None, (float(np.max(np.abs(q1 - q0))) if np.size(q1) else 0.0)
+        path, on_line = HP.arm_path(HP.plane_for(robot, track), q0, q1, line[part])
+        if on_line:
+            p.hand_line[part] = line[part]
+        cum = HP.travel(path)
+        return (path, cum), float(cum[-1])
+
     # Lead-in: the clip's own time if it gives one (never faster than the
     # joints' top speed), else at LEAD_SPEED
     lead = 0.0
+    lead_path = {}
     for track, (tk, V, _) in keyed.items():
+        lead_path[track], dist = move('lead', track, start[track], V[0])
         if clip['lead'] is not None:
-            need = max(clip['lead'] / speed, mj_time(V[0] - start[track], M.MAX_SPEED[track], 0.0))
+            need = max(clip['lead'] / speed, _move_time(dist, M.MAX_SPEED[track], 0.0, profile))
         else:
-            need = mj_time(V[0] - start[track], LEAD_SPEED[track], MIN_LEAD_S)
+            need = _move_time(dist, LEAD_SPEED[track], MIN_LEAD_S, profile)
         lead = max(lead, need)
     clip_len = max((tk[-1] for tk, _, _ in keyed.values()), default=0.0)
     # Return targets: arms the clip moves (or all arms for only_return /
@@ -261,12 +379,14 @@ def build(clip, start, robot, postures, speed=1.0, amplitude=1.0, end=None, dt=D
         if track in keyed:
             ret[track] = base[track].copy()
     ret_len = 0.0
+    ret_path = {}
     for track, target in ret.items():
         last = keyed[track][1][-1] if track in keyed else start[track]
+        ret_path[track], dist = move('return', track, last, target)
         if clip['return'] is not None and not only_return:
-            need = max(clip['return'] / speed, mj_time(target - last, M.MAX_SPEED[track], 0.0))
+            need = max(clip['return'] / speed, _move_time(dist, M.MAX_SPEED[track], 0.0, profile))
         else:
-            need = mj_time(target - last, RETURN_SPEED[track], MIN_RETURN_S)
+            need = _move_time(dist, RETURN_SPEED[track], MIN_RETURN_S, profile)
         ret_len = max(ret_len, need)
     if not keyed and not ret:
         return p
@@ -285,8 +405,11 @@ def build(clip, start, robot, postures, speed=1.0, amplitude=1.0, end=None, dt=D
             p.key_times[track] = (tk + lead).round(4).tolist()
             body = interpolate(tk + lead, V, eases, t)
             # lead-in: from start to the first key
-            a = _min_jerk(t / lead)[:, None] if lead > 0 else np.ones((n, 1))
-            lead_part = s0 + a * (V[0] - s0)
+            a = _progress(t / lead, profile) if lead > 0 else np.ones(n)
+            if lead_path[track] is not None:
+                lead_part = HP.along(*lead_path[track], a)
+            else:
+                lead_part = s0 + a[:, None] * (V[0] - s0)
             out[:] = np.where((t < lead)[:, None], lead_part, body)
             last = V[-1]
         else:
@@ -294,8 +417,11 @@ def build(clip, start, robot, postures, speed=1.0, amplitude=1.0, end=None, dt=D
             last = s0
         if track in ret and ret_len > 0:
             r0 = lead + clip_len
-            a = _min_jerk((t - r0) / ret_len)[:, None]
-            back_part = last + a * (ret[track] - last)
+            a = _progress((t - r0) / ret_len, profile)
+            if ret_path[track] is not None:
+                back_part = HP.along(*ret_path[track], a)
+            else:
+                back_part = last + a[:, None] * (ret[track] - last)
             out[:] = np.where((t >= r0)[:, None], back_part, out)
         p.raw[track] = out
         p.tracks[track] = robot.clamp(track, out)
@@ -362,6 +488,29 @@ def check(plan, robot, collider, start, stride=2):
     issues.sort(key=lambda i: (i['t0'], i['kind']))
     plan.issues = issues
     return issues
+
+
+def plan(clip, start, robot, postures, collider, stride=2, hand_line=None, **kw):
+    """``build`` and ``check`` in one: what the gesture node and the editor
+    play. A straightened lead-in or return that collides (a line from near
+    the body to the head passes through it) is planned again at half the
+    strength, then joint by joint, each part on its own, so a clip is refused
+    only if it collides however the arms get there."""
+    lead, ret = _strengths(hand_line, settings()['hand_line'])
+    while True:
+        p = build(clip, start, robot, postures, hand_line=(lead, ret), **kw)
+        bad = blocking(check(p, robot, collider, start, stride=stride))
+        again = False
+        if p.hand_line['lead'] > 0 and any(i['t0'] < p.lead for i in bad):
+            lead, again = _weaker(lead), True
+        if p.hand_line['return'] > 0 and any(i['t1'] > p.clip_end for i in bad):
+            ret, again = _weaker(ret), True
+        if not again:
+            return p
+
+
+def _weaker(strength):
+    return 0.5 * strength if strength > 0.5 else 0.0
 
 
 def blocking(issues):

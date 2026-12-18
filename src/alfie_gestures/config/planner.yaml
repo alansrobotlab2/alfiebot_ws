@@ -1,0 +1,23 @@
+# How the arms get to a clip's first key (the lead-in) and back to rest (the
+# return). The gesture node and the editor both read this file again whenever
+# it changes: no rebuild, no restart.
+
+# How straight the hand travels, 0 to 1.
+#   1    the wrist moves on a straight line: a hand raised from hanging rises
+#        along the body, the elbow going back first. About twice the joint
+#        travel of 0, so a hand to the head takes about twice as long.
+#   0.5  half the swing, for about half the extra time.
+#   0    each joint eases on its own: quickest, but from hanging the hand
+#        sweeps 0.2-0.4 m out in front on the way up.
+# Only moves that swing are changed: those whose hand would go more than 4 cm
+# farther out than where it starts or ends. A point or a handshake reaches out
+# anyway, and nothing from the folded posture swings. A straightened move that
+# would collide is tried at half the strength, then at 0.
+hand_line: 1.0
+
+# How a lead-in or return speeds up and slows down.
+#   smooth  minimum-jerk: the top speed is 1.9x the average.
+#   brisk   speeds up over the first quarter, holds its top speed, slows down
+#           over the last quarter: the top speed is 1.3x the average, so a
+#           move the joints' top speed limits (4 rad/s) takes 0.7x as long.
+profile: smooth
