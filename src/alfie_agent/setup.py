@@ -31,6 +31,8 @@ setup(
     entry_points={
         'console_scripts': [
             'agent_node = alfie_agent.agent_node:main',
+            # Read and decide the night jobs' proposals (README "Night jobs").
+            'memory_review = alfie_agent.review:main',
         ],
     },
 )

@@ -459,7 +459,20 @@ def _transcript(turns):
     return "\n".join(lines), labelled
 
 
-def summarize(turns, llm, *, max_tokens=512, speakers=(), is_current=None,
+def _names_note(names):
+    """The names Alfie already files facts under, so the summarizer spells a
+    person one way. The speech recognizer hears one person several ways: on
+    2026-12-17 the vault had 20 fact folders for 414 facts, among them
+    ``User``, ``UserAlan`` and case variants of the same names."""
+    names = [str(n).strip() for n in names or () if str(n).strip()]
+    if not names:
+        return ""
+    return (f"People and things Alfie already knows by name: {', '.join(names)}. "
+            "Use exactly these spellings; a name that sounds like one of them is "
+            "that one. ")
+
+
+def summarize(turns, llm, *, max_tokens=512, speakers=(), names=(), is_current=None,
               **llm_kwargs):
     """
     Summarize an episode's turns into ``{"summary", "facts"}`` via the LLM.
@@ -468,7 +481,9 @@ def summarize(turns, llm, *, max_tokens=512, speakers=(), is_current=None,
     summary if the call is cancelled or yields nothing. Lines are attributed to
     whoever said them when the turns say so; otherwise ``speakers`` (the
     people identified in the episode) is all the summarizer is told, so facts
-    are filed under the person rather than ``User``.
+    are filed under the person rather than ``User``. ``names``: the names
+    already on file (``entities.names_for_prompt``); with none the prompt is
+    as it was.
 
     ``max_tokens``: 256 cut 2 of 186 logged summaries off inside the JSON.
     ``llm_kwargs`` go to ``stream_completion`` (priority, preemptible).
@@ -477,7 +492,7 @@ def summarize(turns, llm, *, max_tokens=512, speakers=(), is_current=None,
     messages = [
         {"role": "system", "content": _SUMMARIZER_SYS},
         {"role": "user", "content": convo + "\n\n"
-         + _speakers_note(speakers, labelled) + _SUMMARIZER_INSTR},
+         + _speakers_note(speakers, labelled) + _names_note(names) + _SUMMARIZER_INSTR},
     ]
     raw = llm.stream_completion(messages, is_current=is_current or (lambda: True),
                                 max_tokens=max_tokens, **llm_kwargs)

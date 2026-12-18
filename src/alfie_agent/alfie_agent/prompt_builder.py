@@ -10,9 +10,10 @@ Ported (minimal slice) from lloyd's prompt_builder.py. Assembles, in order:
 
 Kept prefix-cache friendly like lloyd's: no per-turn timestamps or other volatile
 content, so the served model can reuse the KV cache for the whole system prompt
-across turns. The optional curated-memory profile and recent-memory window are
-appended *last*, so the static sections ahead of them stay byte-identical and
-cached; they only change when a new conversation (episode) starts. SOUL is loaded from
+across turns. The optional curated-memory profile, the earlier-days digests
+and the recent-memory window are appended *last*, so the static sections ahead
+of them stay byte-identical and cached; they only change when a new
+conversation (episode) starts. SOUL is loaded from
 ``<vault_root>/alfie/SOUL.md`` if present, else the bundled
 ``prompts/SOUL.default.md`` — so the agent runs even against an empty placeholder
 vault.
@@ -146,6 +147,11 @@ def _render_profile(profile):
     return "# Memory\n\n" + profile.strip()
 
 
+def _render_earlier(earlier_days):
+    """Render the day digests (``memory.digest_preamble``)."""
+    return "# Earlier days\n\n" + earlier_days.strip()
+
+
 def _gesture_rules(names):
     """How the reply may move the arms: <g:NAME> tags (alfie_gestures clips
     marked spoken). The agent strips them and the gesture node plays each as
@@ -161,15 +167,18 @@ def _gesture_rules(names):
 
 
 def build_system_prompt(soul_text, tools=None, recent_memory=None, profile=None,
-                        gestures=None, passing=False):
+                        gestures=None, passing=False, earlier_days=None):
     """
     Assemble the full system prompt from the SOUL text and tool specs.
 
     ``gestures``: body gestures a reply may carry as <g:NAME> tags.
     ``passing``: he may answer <pass> to talk that is not for him.
-    ``profile`` (curated memory) and ``recent_memory``, if given, are appended as
-    trailing sections so the static sections ahead of them keep a cacheable
-    prefix (see module docstring). The profile goes first: it changes less often.
+    ``profile`` (curated memory), ``earlier_days`` (the day digests) and
+    ``recent_memory``, if given, are appended as trailing sections so the
+    static sections ahead of them keep a cacheable prefix (see module
+    docstring). They go in the order they change: the profile least often,
+    the digests once a day, the recent window with every conversation, so the
+    most recent comes last.
     """
     sections = [_ANTI_COMPLIANCE, soul_text.strip()]
     tool_block = _render_tools(tools or [])
@@ -181,6 +190,8 @@ def build_system_prompt(soul_text, tools=None, recent_memory=None, profile=None,
     sections.append(_SPOKEN_RULES)
     if profile and profile.strip():
         sections.append(_render_profile(profile))
+    if earlier_days and earlier_days.strip():
+        sections.append(_render_earlier(earlier_days))
     if recent_memory and recent_memory.strip():
         sections.append(_render_memory(recent_memory))
     return "\n\n".join(s for s in sections if s)

@@ -79,7 +79,12 @@ def test_late_vault_leg_carries_to_next_turn(v):
 
 
 def test_earlier_leg_only_on_temporal_cue(v):
-    old = (datetime.now(timezone.utc) - timedelta(hours=20)).isoformat()
+    # Noon of yesterday's local date: "yesterday" is the local calendar day
+    # before today (test_earlier_leg_yesterday_means_yesterday), so a fixed
+    # "20 hours ago" was today after 20:00.
+    now = datetime.now(timezone.utc).astimezone()
+    old = (now - timedelta(days=1)).replace(hour=12, minute=0, second=0,
+                                            microsecond=0).isoformat()
     (v / "memory").mkdir()
     (v / "memory/recent.jsonl").write_text(
         json.dumps({"ts": old, "summary": "We fixed the gripper."}) + "\n")

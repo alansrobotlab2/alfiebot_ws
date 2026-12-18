@@ -15,7 +15,7 @@ What he can do, and where it is described:
 |---|---|
 | Talk | wake word or his name, follow-ups without it, interruptions, end words, staying out of talk that is not for him ([Voice behaviour](#voice-behaviour), [Ending a conversation](#ending-a-conversation)) |
 | See | the camera picture goes to the same model: with a question about what is in front of him, on `look`, as a close-up of one thing, and from the places an errand goes to ([What he sees](#what-he-sees)) |
-| Remember | facts about people, a short list he curates, summaries of earlier conversations, notes in the vault ([Context management & memory](#context-management--memory)) |
+| Remember | facts about people, a short list he curates, summaries of earlier conversations and days, notes in the vault; tidied at night ([Context management & memory](#context-management--memory), [Night jobs](#night-jobs)) |
 | Know who is there | voices, faces, pets, who said what ([Speaker ID](#speaker-id), [Face ID](#face-id), [Who is speaking](#who-is-speaking), [People](#people), [Pets](#pets)) |
 | Move | head, gestures, holding and handing things over, the trained GR00T tasks, calibrating his own back ([Body tools](#body-tools), [Skills](#skills), [Errands](#errands)) |
 | Go places | rooms and people on the house map: fetch someone, carry a message, check a door, go and look at something, follow, patrol ([Errands](#errands), [Plans](#plans)) |
@@ -28,11 +28,12 @@ What he can do, and where it is described:
 ```
 asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─▶ harness.run_turn ──▶ MLC-LLM (localhost:8000)
                 │  ▲          └─ facts / qmd lex / earlier episodes (150 ms budget)     │
-                │  │(MEMORY.md + recent memory)                                     └─▶ tools/ ── vault_read / vault_write
+                │  │(MEMORY.md + earlier days + recent memory)                      └─▶ tools/ ── vault_read / vault_write
                 │  │                                                                          ├── vault_search ──▶ QMD fork (localhost:8181)
                 │  │                                                                          ├── memory_add / _replace / _remove
                 │  │                                                                          └── fact_get
                 │  └─ memory.py ◀── idle: summarize ▶ memory/episodes/*.md + recent.jsonl + memory/facts/
+                │  └─ night.py ◀── 01:00-05:00, idle: snapshot, measure, consolidate ▶ proposals, apply, digest ▶ memory/digests/
                 └─▶ speechrequest (TTS),  generating (thinking LED)
 ```
 
@@ -73,6 +74,14 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
   (`<vault_root>/alfie/SOUL.md`) if present, else the bundled
   `prompts/SOUL.default.md`.
 - **`memory.py`** — the memory subsystem (context management; see below).
+- **`entities.py`** — one name per person, place or thing facts are filed
+  under: `memory/entities.yaml` (declared names, their aliases, and
+  candidates heard once).
+- **`night.py`** / **`night_jobs/`** / **`night_wiring.py`** — the night jobs:
+  the runner, the jobs in pass order (`night_jobs/jobs.py`) and what the node
+  hands them (see [Night jobs](#night-jobs)).
+- **`review.py`** — `memory_review`, the command that shows and decides the
+  night jobs' proposals.
 - **`prefetch.py`** — per-turn automatic context injection (lloyd's
   "subliminal", slimmed down; see below).
 - **`activity.py`** — words `Body.activity()` (what the body is doing, who or
@@ -183,6 +192,9 @@ scans; param `nanoowl_service`), `estop_reset`, `asr/enroll_speaker`,
 `asr/rename_speaker`, `asr/list_speakers`, `face/enroll`, `face/rename`,
 `face/list`, `pet/enroll`, `pet/rename`, `pet/list`.
 
+Services (with `night_enabled`): `night/run` and `night/status`
+(`std_srvs/Trigger`), see [Night jobs](#night-jobs).
+
 ### ROS parameters (declared with defaults)
 
 The node is the package's only entry point (`agent_node`). Bringup runs it in
@@ -216,6 +228,16 @@ prompt.
 | `recent_window_min` | `30` | how far back the injected recent-memory window reaches (minutes) |
 | `recent_max_items` | `5` | max recent-interaction summaries injected at episode start |
 | `compaction_enabled` | `true` | write episode summaries into memory on idle |
+| `digest_days` / `digest_max_chars` | `2` / `900` | day digests read into the `# Earlier days` section of every conversation, and its size cap ([Night jobs](#night-jobs)) |
+| `night_enabled` | `true` | the night jobs; `false`: no runner, no services, no `# Earlier days` |
+| `night_state_dir` | `~/.alfie_agent/night` | the night jobs' run records, proposals and snapshots (outside the vault) |
+| `night_window_start_hour` / `night_window_end_hour` | `1` / `5` | local hours a pass may start in |
+| `night_idle_s` | `1200.0` | idle time before a pass starts in the window |
+| `night_catchup_idle_s` | `1800.0` | after the window, a missed night runs after this much idle time |
+| `night_resume_idle_s` | `300.0` | a pass that gave way goes on after this much idle time, any hour |
+| `night_consolidate_mode` | `plan` | `plan`: proposals only, applied when approved; `armed`: the automatic ones are applied too, capped |
+| `night_max_requests` | `20` | model requests the consolidation job may send in a pass |
+| `night_snapshots_keep` | `14` | nightly snapshots of the memory files kept |
 | `memory_max_bytes` | `1500` | byte cap on `alfie/MEMORY.md` (injected every episode); adds past it are refused |
 | `prefetch_enabled` | `true` | per-turn `<context>` prefetch (`prefetch.py`) |
 | `prefetch_budget_ms` | `150` | hard wall for the prefetch legs; late legs are abandoned (a late vault hit rides the next turn) |
@@ -466,9 +488,14 @@ Alfie has no "new chat" button, so context is managed automatically as
   - `<vault>/memory/facts/<Entity>/<Entity>-<category>.md` — one file per entity
     and category in **lloyd's fact-file format** (same frontmatter, category
     vocabulary, `<prefix>-NNN` ids and bitemporal `expired_at`/`invalid_at`
-    fields; `provenance: ALFIE_VOICE`). Exact duplicates are refused. Entity
-    resolution, contradiction handling and graph edges are lloyd's nightly job
-    and are not done on the Orin.
+    fields; `provenance: ALFIE_VOICE`). Exact duplicates and paraphrases of a
+    fact the person already has are refused (`facts.same_claim`). A name goes
+    through the entity table first (`entities.resolve`): an alias, a declared
+    name, a known voice, face or pet name, or an existing folder in another
+    case all file under the one spelling; a name that matches nothing is
+    filed as heard and noted as a candidate for the night job to ask about.
+    Which of two facts is stale is the night job's question ([Night
+    jobs](#night-jobs)); lloyd's typed graph edges are not built.
 
   What is kept is checked on the way in (`memory.record_episode`):
   - A summary the model wrote badly (unclosed JSON, text around it, a fence)
@@ -486,16 +513,28 @@ Alfie has no "new chat" button, so context is managed automatically as
   - The summary request runs in the background and gives way to a turn or a
     plan's step (it is asked again afterwards), so a conversation that starts
     while the last one is being summarized no longer waits for it.
+  - The summarizer is told the names already on file
+    (`entities.names_for_prompt`: declared names, known voices, faces and
+    pets, then the fact folders with the most facts) and to use exactly those
+    spellings. On 2026-12-17 the vault held 414 facts in 20 folders, among
+    them `User`, `UserAlan`, `Someone` and `he`, and none had ever been
+    retired. The voice, face and pet names come from a cache in the node,
+    refreshed hourly and after a learn, forget or rename: the summary and
+    night threads must not make the ROS service calls behind them.
 - **Curated memory — `alfie/MEMORY.md`.** A short list the model edits itself with
   `memory_add` / `memory_replace` / `memory_remove` (lloyd's memory tools). Capped
   at `memory_max_bytes`; writes matching lloyd's prompt-injection shapes ("ignore
   previous instructions", "you are now a", ...) are refused — anyone in the room
   can talk to Alfie.
-- **Episode-start injection.** A fresh wake folds `MEMORY.md` (`# Memory`) and a
-  time+size-windowed view of `recent.jsonl` (`# Recent context`,
-  `recent_window_min` / `recent_max_items`) into the system prompt as trailing
-  sections, after the pinned base prompt (MLC only accepts a system message at
-  position 0), so the pinned prefix is never invalidated.
+- **Episode-start injection.** A fresh wake folds `MEMORY.md` (`# Memory`),
+  the last `digest_days` day digests (`# Earlier days`, at most
+  `digest_max_chars`, with last night's counts line) and a time+size-windowed
+  view of `recent.jsonl` (`# Recent context`, `recent_window_min` /
+  `recent_max_items`) into the system prompt as trailing sections in that
+  order, the most recent last, after the pinned base prompt (MLC only accepts
+  a system message at position 0), so the pinned prefix is never invalidated
+  (`test/test_night_wiring.py` compares the bytes). Without the digests a
+  conversation heard about the last 30 minutes only.
 - **Per-turn prefetch (`prefetch.py`).** Before each turn, three CPU-only legs run
   in parallel under `prefetch_budget_ms`, and what finishes is rendered into a
   `<context>` block (≤ `prefetch_max_chars`) prepended to the *model's copy* of
@@ -504,7 +543,12 @@ Alfie has no "new chat" button, so context is managed automatically as
   - **facts** — entities named in the message (`Alfie` for "you/your"; the
     speaker, else `primary_user`, + `User` for "I/my"; none of the speaker's
     when the voice was not recognized), plus entities still in the episode's
-    focus → up to 2 entities × 3 facts;
+    focus → up to 2 entities × 3 facts. A name that is an alias in the entity
+    table finds the facts of the name it means (`facts.resolve_entity`, as
+    `fact_get` does). The table is parsed only when its file changes (one
+    `stat` a lookup): on 2026-12-17 the logged prefetch took a median of 79 ms
+    and p90 161 ms a turn before the fact files were cached, against its
+    150 ms budget;
   - **vault** — one OR-mode BM25 qmd query over the message's content words plus
     the episode's decaying focus keywords; a hit is kept only if it shares ≥ 2 of
     the message's own (stemmed) keywords — qmd's fused score is rank-relative and
@@ -538,6 +582,118 @@ vault, real MLC server, 2026-10-22):
 
 The prefetch arm is the fastest as well as the most accurate: an injected fact
 replaces a `fact_get` / `vault_search` round trip (~0.5–1 s each).
+
+## Night jobs
+
+Facts pile up: on 2026-12-17 there were 414 of them in 20 folders and none
+had ever been retired, so "Alfie's cameras are broken" from October was
+still offered after the fix, and one person's favourite dinosaur was on file
+three ways. Once a night, while nobody is about, a pass of five jobs keeps
+the memory in order and leaves a few sentences per day for the next
+conversations. It runs inside `agent_node`, on its own thread
+(`night.Runner`), because the model's one slot and its queue live in this
+process: a second process sending requests took the engine down on
+2026-12-16. Nothing in it speaks, moves him or calls a tool: a job gets a
+`night.Ctx` (the vault, its own state, a model request) and nothing else.
+
+| Job | Model | Cap | What it does |
+|---|---|---|---|
+| `housekeeping` | no | 120 s | copies `memory/facts`, `memory/entities.yaml` and `alfie/MEMORY.md` to `snapshots/<night>/` before anything else of the pass runs (keeps `night_snapshots_keep`, 14); checks the search daemon answers; drops `runs.jsonl` rows older than 90 days |
+| `measure` | no | 120 s | one row a night in `measure.jsonl`: current and retired facts, entities, candidates, near-duplicate pairs, `MEMORY.md` size, the day's conversations and turns, how often each prefetch leg found something, proposals waiting |
+| `consolidate` | yes | 900 s | for each entity touched since the last good pass, then the backlog oldest first: which of its facts are restated by, or superseded by, another, or not worth keeping; one question per candidate name (a mishearing of a known name?) and one over `MEMORY.md`. Writes proposals only; at most `night_max_requests` (20) requests a pass |
+| `apply` | no | 120 s | the one job that changes facts, from proposals: what a person approved, and in `armed` mode the automatic ones; undo requests. A fact that changed since it was proposed is refused, not retired |
+| `digest` | yes | 600 s | one note per finished local day (`memory/digests/<day>.md`, at most 600 characters, injection-screened), the last 7 days, 3 a pass; a day of greetings gets none |
+
+A cap bites at the job's next model request; what it wrote before stands, and
+it goes on from its place the next night.
+
+**When.** Between `night_window_start_hour` and `night_window_end_hour`
+(01:00 to 05:00 local) once Alfie has been idle `night_idle_s` (20 min). A
+night missed (switched off, busy all night) runs after the window, in the
+first `night_catchup_idle_s` (30 min) idle stretch of the day. One finished
+pass per local date. Idle counts from the last transcript that opened or went
+on with a conversation (a false wake too; talk he was not woken for, a TV,
+does not count), the last thing he said, and the last thing his body did (a
+task, a plan, a head motion, a GR00T run, a hold, a reflex gesture). A pass
+starts or goes on only while he is free: the model ready, no conversation
+window open, nothing being generated or said, the last conversation's summary
+written (it goes first: it is about what was just said), no GR00T run, skill,
+errand, plan, head motion, gesture or hold.
+
+**Giving way.** Every night request is `BACKGROUND` and preemptible, like the
+conversation summary (about 15 a day): a spoken turn or a plan's step cuts it
+at once, and it is asked again later. A conversation opening, a plan or an
+errand starting stops the pass, and a check on the node's 10 Hz tick stops it
+within a tick of anything else making him busy (a timer starting a skill, an
+`ab_trial` run). It pauses at the job it was in and goes on from there after
+`night_resume_idle_s` (5 min) idle, at any hour. The client cannot stop MLC
+reading a prompt, so each request stays under about 1,500 prompt tokens (the
+busiest real day digests in requests of at most about 1,450): that read is
+the most a person waits behind one. With the model not ready (start-up, a
+restart of the model server) nothing is sent; a pass that finds it gone waits
+30 minutes, and that is not counted against the job. A job that fails three
+passes in a row is turned off, with a warning in the log, until its
+`failures` is set back to 0 in `state.json`.
+
+**Plan and armed.** `night_consolidate_mode: plan` (the default): the
+consolidation proposes, and `apply` carries out only what a person approved
+with `memory_review`. `armed`: `apply` also carries out the automatic
+proposals (a restated or superseded fact; of a restated pair the older goes),
+at most 5 per entity and 25 a pass. Dropping a fact as not worth keeping,
+aliases, moving facts to another name and `MEMORY.md` edits always wait for a
+person. Nothing is deleted: retiring a fact stamps `expired_at`,
+`expired_reason` and `superseded_by`, and an undo clears them.
+
+**Where things are.** `night_state_dir` (`~/.alfie_agent/night/`), outside the
+vault and the search index: `state.json` (the pass, each job's stamps and
+place), `runs.jsonl` (a row per job run), `overnight.json` (the counts line),
+`lock`, `measure.jsonl`, `snapshots/<night>/`, `proposals/<name>.json`,
+`applied.jsonl`. In the vault, under `memory/` (which the model's
+`vault_write` refuses): `memory/entities.yaml` and `memory/digests/`.
+
+**What a conversation sees.** The `# Earlier days` section: the last
+`digest_days` (2) digests, oldest first, and a counts-only line about last
+night's work ("retired 12 facts; 4 items wait for review"), at most
+`digest_max_chars` (900) in all (see
+[Context management & memory](#context-management--memory)). The pinned base
+prompt does not change.
+
+**Reviewing.** `memory_review` (`ros2 run alfie_agent memory_review ...`)
+shows and decides proposals. It writes only proposal files, never the vault,
+so the agent stays the one writer of facts:
+
+```bash
+memory_review list                       # what waits (--all, --kind, --entity, --file)
+memory_review show <id>
+memory_review approve <id>...            # or --file <night> / --entity <name>
+memory_review reject <id>...
+memory_review undo <id>...               # or --file <night>: reversed by the next pass
+memory_review migrate [--dry-run]        # the one-time cleanup of placeholder, User and case folders
+memory_review status                     # how the last pass went
+```
+
+**By hand.** The two services, under the node's namespace:
+
+```bash
+ros2 service call /alfie/night/run std_srvs/srv/Trigger      # a pass now
+ros2 service call /alfie/night/status std_srvs/srv/Trigger   # JSON: the pass, each job, idle time, why not free
+```
+
+`night/run` answers at once and runs the pass on its own thread, ignoring the
+hour, the idle time and the one-pass-a-night rule; it refuses, saying why,
+while Alfie is busy or a pass runs, and the pass still gives way to a
+conversation. Approved items and undos are carried out by its `apply`.
+
+**Undoing.** One item or one night: `memory_review undo`, then the next pass
+(or `night/run`). Everything: `snapshots/<night>/` holds the fact tree,
+`entities.yaml` and `MEMORY.md` as they were before that pass; copy them back
+with the agent stopped (`alfie stop agent`). To turn it all off, `night_enabled: false`: no
+runner, no services, no `# Earlier days`, and the conversation path is as it
+was.
+
+The runner, the jobs and the wiring are tested on fakes
+(`test/test_night*.py`); the consolidation and digest prompts are to be tuned
+against the real model with the agent stopped, like every eval.
 
 ## Body tools
 
@@ -1296,14 +1452,14 @@ lock in arrival order. `llm_client.py` now queues them:
 |---|---|---|
 | `LIVE` | a spoken turn | goes first |
 | `STEP` | a plan's step, an errand's look at a place | behind a turn |
-| `BACKGROUND` | memory summary, pin, episode warm-up | behind both |
+| `BACKGROUND` | memory summary, night jobs, pin, episode warm-up | behind both |
 
 - A request whose turn was superseded while it waited is never sent.
 - A request cut off while streaming (barge-in, a newer turn) has its
   connection shut, so the server stops generating instead of finishing a reply
   nobody will hear while the next turn waits.
-- A `preemptible` background request (the memory summary) is cut when
-  something more urgent arrives, and asked again later.
+- A `preemptible` background request (the memory summary, a night job's
+  request) is cut when something more urgent arrives, and asked again later.
 - The pin and the episode warm-up are not cut once started: half a prompt read
   is no use, and the turn waiting for it would read it again.
 
@@ -1501,6 +1657,7 @@ colcon test --packages-select alfie_agent          # unit tests in test/
 cd src/alfie_agent && python3 -m pytest -q test    # the same, ROS and the workspace sourced (~5 min)
 # against the MLC server, with the agent stopped (sequential requests; --pin as the agent does)
 PYTHONPATH=src/alfie_agent python3 src/alfie_agent/eval/memory_eval.py       # memory A/B
+PYTHONPATH=src/alfie_agent python3 src/alfie_agent/eval/consolidate_eval.py  # night consolidation vs the gold set (--fake: no requests)
 PYTHONPATH=src/alfie_agent:src/alfie_gr00t python3 src/alfie_agent/eval/tool_choice_eval.py --pin --vision  # tool selection (--only "umbrella,joke": those requests)
 PYTHONPATH=src/alfie_agent:src/alfie_gr00t python3 src/alfie_agent/eval/pass_eval.py --pin --vision         # side talk: <pass> or answer (--no-pass: without the rule)
 PYTHONPATH=src/alfie_agent:src/alfie_gr00t python3 src/alfie_agent/eval/picture_eval.py --pin frame.jpg     # pictures: with the question, look, errand
@@ -1526,14 +1683,16 @@ the real prompt and model and checks the last reply uses the right name
 conversation is open on the robot.
 
 ## Deferred (not in this iteration)
-Still deferred: recent-buffer consolidation and daily digests; lloyd's heavier
-fact pipeline (entity resolution, contradiction handling, typed graph edges) and
-read access to lloyd's `kg.sqlite` — that needs the vault shared between the two
-machines (it is not today: `~/obsidian` here is Alfie's own), and a WAL-mode
-SQLite file should arrive as a backup-API snapshot, not a file-sync copy; plus
-autonomy/workers, and inner voice (email, calendar and Discord go
-through `ask_lloyd`). Body: base motion outside Nav2 (the mux has no `agent`
-source on the base; errands drive through Nav2), stereo distance for `look`. A separate scene-describing vision model was tried on
-2026-12-15 (0.8B, 4.7 GB) and left out; since 2026-12-17 the LLM itself can see
-([What he sees](#what-he-sees)). The tool-module
-interface is kept MCP-shaped so these can be added incrementally.
+Still deferred: lloyd's typed graph edges and read access to lloyd's
+`kg.sqlite` — that needs the vault shared between the two machines (it is not
+today: `~/obsidian` here is Alfie's own), and a WAL-mode SQLite file should
+arrive as a backup-API snapshot, not a file-sync copy; a vector leg in the
+prefetch; lloyd's self-improvement code, model observer, worker pool and skill
+mining; a Foxglove panel for `memory_review`; plus autonomy/workers, and inner
+voice (email, calendar and Discord go through `ask_lloyd`). Nothing the night
+jobs do is ever said aloud. Body: base motion outside Nav2 (the mux has no
+`agent` source on the base; errands drive through Nav2), stereo distance for
+`look`. A separate scene-describing vision model was tried on 2026-12-15
+(0.8B, 4.7 GB) and left out; since 2026-12-17 the LLM itself can see
+([What he sees](#what-he-sees)). The tool-module interface is kept MCP-shaped
+so these can be added incrementally.

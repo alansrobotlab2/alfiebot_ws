@@ -636,11 +636,33 @@ def all_facts(entity, category=None, include_invalid=False):
 
 
 def resolve_entity(name):
-    """Case-insensitive match of ``name`` to a known entity, or None."""
+    """The fact folder ``name`` means, or None: a folder of that name in any
+    case, else the folder of the name it is an alias of in the entity table
+    (``Allen`` -> ``Alan`` once the alias exists).
+
+    On the per-turn prefetch path: the table is read through
+    ``entities.load``, which parses the YAML only when the file's mtime or
+    size changed (one stat per call otherwise). An unreadable table is
+    skipped, never an error here.
+    """
     want = normalize_entity(name).lower()
-    for e in entities():
+    if not want or want in PLACEHOLDERS:
+        return None
+    known = entities()
+    for e in known:
         if e.lower() == want:
             return e
+    try:
+        table = _entity_table().load()
+    except Exception:  # noqa: BLE001 - a bad table must not break a turn
+        return None
+    for canon, info in (table.get("entities") or {}).items():
+        if not any(str(a).lower() == want for a in info.get("aliases") or ()):
+            continue
+        for e in known:
+            if e.lower() == str(canon).lower():
+                return e
+        return None
     return None
 
 

@@ -27,7 +27,10 @@ per local day that the night job ``night_jobs/digest.py`` writes from that
 day's episode notes, and ``digest_preamble`` reads back at the start of every
 conversation (the recent window above only reaches 30 minutes back).
 
-(Still deferred: recent-buffer consolidation and lloyd's graph edges.)
+Facts are tidied by the night jobs (night.py, ``night_jobs/``): repeated and
+stale ones are proposed for retirement, and retired only from a proposal.
+``recent.jsonl`` itself is only trimmed (``_RECENT_KEEP``); the digests are
+what carries a day forward. lloyd's typed graph edges are not built here.
 """
 import json
 import re
