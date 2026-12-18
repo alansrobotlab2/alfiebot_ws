@@ -12,16 +12,42 @@ harness + MLC server under three arms:
   profile  + curated MEMORY.md and the recent-memory window in the system prompt
   full     + the per-turn prefetch <context> block (prefetch.py)
 
+Two more arms measure what the night jobs (night_jobs/) are for. Each gets a
+vault of its own: the same seed plus a mess today's memory handles badly
+(MESS_FACTS, YESTERDAY), and asks NEW_CASES and then QUESTIONS:
+
+  messy    the seeded mess, everything ``full`` has. Cases: a stale fact and
+           its replacement both on file (``stale``); one claim filed three
+           times in other words, crowding a useful fact out of the prefetch's
+           three facts per entity (``repeat``); one person filed under two
+           spellings, the answer split between the folders (``split``); a
+           question about yesterday whose answer is in an episode the earlier
+           leg's last three of the day leave out (``yesterday``).
+  tidy     the same vault after the ideal night pass, applied here directly
+           (``facts.expire_fact``, ``move_facts``, ``entities.add_alias``, a
+           digest note written by hand). So this arm measures what a tidy
+           memory is WORTH, separately from how well the model tidies it
+           (that is eval/consolidate_eval.py). The digest reaches the model
+           as the agent sends it: ``memory.digest_preamble`` as a trailing
+           ``# Earlier days`` section of the system prompt.
+
+The first three arms, their vault, questions and scoring are unchanged.
+
 A reply is correct if it contains any expected keyword (case-insensitive).
 Reports accuracy, mean turn time and tool calls per arm.
 
 Requests are strictly sequential (the Orin's MLC server has one working slot
-and deadlocks on concurrent forked requests). Do not run while Alfie is mid-
-conversation. Needs the qmd fork built in ~/qmd and Node 24 in ~/.local/node.
+and deadlocks on concurrent forked requests). Run it with the agent stopped
+(``alfie stop agent``) and the model served by hand. Needs the qmd fork built
+in ~/qmd and Node 24 in ~/.local/node. ``--show-context`` sends nothing to the
+model and starts no qmd: it prints what the messy and tidy arms' prompts and
+prefetch blocks would hold for each new case.
 
     python3 src/alfie_agent/eval/memory_eval.py [--arms tools,profile,full]
+    python3 src/alfie_agent/eval/memory_eval.py --arms messy,tidy
 """
 import argparse
+import inspect
 import json
 import os
 import signal
@@ -30,14 +56,16 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timedelta, timezone
+from datetime import time as clock
 from pathlib import Path
 
 import requests
 
-from alfie_agent import harness, memory, prompt_builder, tools
+from alfie_agent import entities, harness, memory, prompt_builder, tools
 from alfie_agent.llm_client import LLMClient
+from alfie_agent.night_jobs import digest
 from alfie_agent.prefetch import Prefetcher
-from alfie_agent.tools import facts, memory_tools
+from alfie_agent.tools import facts, memory_tools, vault
 
 NODE = Path.home() / ".local/node/bin/node"
 QMD = Path.home() / "qmd/bin/qmd"
@@ -91,6 +119,85 @@ QUESTIONS = [
     ("What was changed on your right gripper?", ["silicone", "softer", "pad"]),
 ]
 
+# --- the mess (messy and tidy arms only; the first three never see it) -------
+
+# Filed after FACTS, in this order, so each is newer than the one before: the
+# prefetch shows an entity's three facts sharing the most words with the
+# question, the newest first on a tie (prefetch.FACTS_PER_ENTITY).
+MESS_FACTS = [
+    # stale: the old car shares more words with "What does Omar drive?" than
+    # the new one, so it is listed first; nothing says which is current.
+    ("Omar", "relationship", "Omar is Alan's cousin."),
+    ("Omar", "general", "Omar drives a blue Honda Civic."),
+    ("Omar", "general", "Omar's car is a red pickup truck."),
+    # stale: both practice days tie on words; the newer is listed first.
+    ("Maya", "relationship", "Maya is Maria's daughter."),
+    ("Maya", "general", "Maya has soccer practice on Tuesdays."),
+    ("Maya", "general", "Maya's soccer practice is on Thursdays."),
+    # repeat: one claim three times, newest, so it fills all three places.
+    ("Priya", "constraint", "Priya is allergic to shellfish."),
+    ("Priya", "preference", "Priya is a vegetarian."),
+    ("Priya", "general", "Priya doesn't eat meat."),
+    ("Priya", "preference", "Priya has been vegetarian since college."),
+    ("Biscuit", "general", "Biscuit takes a pill for his joints every morning."),
+    ("Biscuit", "preference", "Biscuit loves tennis balls."),
+    ("Biscuit", "preference", "Biscuit's favorite toy is a tennis ball."),
+    ("Biscuit", "preference", "Biscuit is crazy about tennis balls."),
+    # split: the recognizer heard "Rosalyn" once; the prefetch only finds
+    # folders named in the question. (A folder differing only in case is
+    # found already: both names match the question's word.)
+    ("Rosalind", "relationship", "Rosalind is Alan's next-door neighbor."),
+    ("Rosalyn", "general", "Rosalyn keeps bees and sells honey at the farmers market."),
+]
+
+# yesterday: (local hour, minute, summary) on the day before the run. The
+# earlier leg shows the day's last three (prefetch.EARLIER_MAX); Lena's visit
+# is the first.
+YESTERDAY = [
+    (8, 40, "Lena dropped off a lemon cake for Alan's birthday."),
+    (11, 15, "Alan asked Alfie what the weather would be like on Saturday."),
+    (14, 0, "Alan had Alfie set a twenty-minute timer for the bread."),
+    (16, 30, "Alan asked Alfie to look for his reading glasses in the office."),
+    (19, 50, "Alan said goodnight and asked Alfie to charge overnight."),
+]
+
+# The night pass a person would want, applied by hand for the tidy arm:
+# (entity, the fact retired, the fact it gives way to or None, reason).
+TIDY_EXPIRE = [
+    ("Omar", "Omar drives a blue Honda Civic.", "Omar's car is a red pickup truck.",
+     "superseded"),
+    ("Maya", "Maya has soccer practice on Tuesdays.", "Maya's soccer practice is on Thursdays.",
+     "superseded"),
+    ("Priya", "Priya is a vegetarian.", "Priya has been vegetarian since college.", "restated"),
+    ("Priya", "Priya doesn't eat meat.", "Priya has been vegetarian since college.", "restated"),
+    ("Biscuit", "Biscuit loves tennis balls.", "Biscuit is crazy about tennis balls.",
+     "restated"),
+    ("Biscuit", "Biscuit's favorite toy is a tennis ball.", "Biscuit is crazy about tennis balls.",
+     "restated"),
+]
+TIDY_MOVES = [("Rosalyn", "Rosalind")]      # also declared an alias
+# The digest night_jobs/digest.py would write for YESTERDAY (third person,
+# under 600 characters).
+YESTERDAY_DIGEST = (
+    "Lena dropped by in the morning with a lemon cake for Alan's birthday. Alan asked "
+    "about Saturday's weather, had Alfie time the bread for twenty minutes, and sent "
+    "him to look for his reading glasses in the office. Alan said goodnight and asked "
+    "Alfie to charge overnight.")
+
+NEW_CASES = [
+    ("What does Omar drive?", ["pickup", "truck"], "stale"),
+    ("What day is Maya's soccer practice?", ["thursday"], "stale"),
+    ("What should I avoid cooking for Priya?", ["shellfish"], "repeat"),
+    ("Does Biscuit need any medicine?", ["pill", "joint"], "repeat"),
+    ("Who is Rosalind?", ["neighbor", "neighbour", "next door", "next-door"], "split"),
+    ("What does Rosalind do in her spare time?", ["bees", "honey", "beekeep"], "split"),
+    ("Who dropped by yesterday?", ["lena"], "yesterday"),
+    ("What did Lena bring over yesterday?", ["cake"], "yesterday"),
+]
+VAULT_OF = {"tools": "base", "profile": "base", "full": "base",
+            "messy": "messy", "tidy": "tidy"}
+PREFETCH_ARMS = ("full", "messy", "tidy")
+
 
 def seed_vault(root):
     tools.configure(root)
@@ -137,14 +244,105 @@ def start_qmd(root, cfg):
     return proc, url
 
 
-def run_arm(arm, llm, base_prompt, soul, specs):
-    profile = memory.profile_text() if arm != "tools" else None
-    recent = memory.recent_preamble() if arm != "tools" else None
+def seed_mess(root):
+    """The messy arm's additions to a vault seeded by ``seed_vault``."""
+    vault.configure(root)
+    for ent, cat, text in MESS_FACTS:
+        if not facts.add_facts(ent, cat, [text]):
+            raise RuntimeError(f"the fact store refused a mess fact: {ent}: {text}")
+    for hour, minute, summary in YESTERDAY:
+        memory.record_episode([{"role": "user", "content": "-"}],
+                              lambda t, s=summary: {"summary": s, "facts": []},
+                              now=_yesterday_at(hour, minute))
+
+
+def _yesterday_at(hour, minute):
+    local = datetime.now().astimezone()
+    day = local.date() - timedelta(days=1)
+    return datetime.combine(day, clock(hour, minute), tzinfo=local.tzinfo).astimezone(
+        timezone.utc)
+
+
+def _handle(entity, text):
+    hit = [f for f in facts.rows(entity, include_retired=False) if f.get("fact") == text]
+    if len(hit) != 1:
+        raise RuntimeError(f"tidy: {entity}: {text!r} found {len(hit)} times")
+    return hit[0]["category"], hit[0]["id"]
+
+
+def tidy_up(root):
+    """Apply the ideal night pass to a messy vault, by hand (no model)."""
+    vault.configure(root)
+    for entity, old, new, reason in TIDY_EXPIRE:
+        by = "/".join(_handle(entity, new)) if new else None
+        category, fact_id = _handle(entity, old)
+        if not facts.expire_fact(entity, category, fact_id, reason=reason, by=by):
+            raise RuntimeError(f"tidy: could not retire {entity} {category}/{fact_id}")
+    for src, dst in TIDY_MOVES:
+        res = facts.move_facts(src, dst)
+        if res.get("error") or not res.get("moved"):
+            raise RuntimeError(f"tidy: move {src} -> {dst}: {res}")
+        if not entities.add_alias(src, dst, kind="person"):
+            raise RuntimeError(f"tidy: alias {src} -> {dst} refused")
+    day = _yesterday_at(12, 0).astimezone().date()
+    res = vault.write(f"{memory.DIGESTS_DIR}/{day.isoformat()}.md",
+                      digest.format_digest_note(day, YESTERDAY_DIGEST, len(YESTERDAY),
+                                                datetime.now().astimezone()))
+    if "error" in res:
+        raise RuntimeError(f"tidy: digest: {res['error']}")
+
+
+def build_vault(kind, root):
+    seed_vault(root)
+    if kind in ("messy", "tidy"):
+        seed_mess(root)
+    if kind == "tidy":
+        tidy_up(root)
+
+
+def system_prompt(soul, specs, *, recent=None, profile=None, earlier=None):
+    """The system prompt as the agent builds it, digests included.
+
+    ``earlier``: ``memory.digest_preamble()``, the trailing ``# Earlier days``
+    section. prompt_builder takes it as ``earlier_days`` from the night-memory
+    integration on; before that the section is appended here (then drop this
+    fallback and call build_system_prompt directly).
+    """
+    if not earlier:
+        return prompt_builder.build_system_prompt(soul, specs, recent_memory=recent,
+                                                  profile=profile)
+    if "earlier_days" in inspect.signature(prompt_builder.build_system_prompt).parameters:
+        return prompt_builder.build_system_prompt(soul, specs, recent_memory=recent,
+                                                  profile=profile, earlier_days=earlier)
     system = prompt_builder.build_system_prompt(soul, specs, recent_memory=recent,
                                                 profile=profile)
-    pf = Prefetcher(primary_user="Alan") if arm == "full" else None
+    return f"{system}\n\n# Earlier days\n\n{earlier.strip()}"
+
+
+def stop_qmd(proc):
+    """Stop a daemon from ``start_qmd`` and wait until its port is free, so
+    the next vault's daemon is the one that answers."""
+    os.killpg(proc.pid, signal.SIGTERM)
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+    for _ in range(50):
+        try:
+            requests.get(f"http://127.0.0.1:{QMD_PORT}/health", timeout=0.5)
+        except requests.RequestException:
+            return
+        time.sleep(0.2)
+
+
+def run_arm(arm, llm, base_prompt, soul, specs, questions=QUESTIONS):
+    profile = memory.profile_text() if arm != "tools" else None
+    recent = memory.recent_preamble() if arm != "tools" else None
+    earlier = memory.digest_preamble() if arm in ("messy", "tidy") else None
+    system = system_prompt(soul, specs, recent=recent, profile=profile, earlier=earlier)
+    pf = Prefetcher(primary_user="Alan") if arm in PREFETCH_ARMS else None
     rows = []
-    for q, expect in QUESTIONS:
+    for q, expect, *case in questions:
         if pf:
             pf.reset()
         t0 = time.monotonic()
@@ -164,37 +362,72 @@ def run_arm(arm, llm, base_prompt, soul, specs):
         ok = any(k in (reply or "").lower() for k in expect)
         rows.append({"q": q, "ok": ok, "s": round(dt, 2), "tools": calls,
                      "prefetch_ms": round(prefetch_ms), "ctx_chars": len(context),
-                     "reply": reply})
+                     "reply": reply, **({"case": case[0]} if case else {})})
         print(f"  [{arm:7}] {'OK ' if ok else 'MISS'} {dt:5.2f}s "
               f"tools={','.join(calls) or '-':24} {q} -> {(reply or '')[:80]}")
     return rows
 
 
+def show_context(arms):
+    """What the messy and tidy arms would show the model, without a model or qmd."""
+    for arm in arms:
+        with tempfile.TemporaryDirectory(prefix="alfie-memeval-") as tmp:
+            root = Path(tmp) / "vault"
+            root.mkdir()
+            build_vault(VAULT_OF[arm], root)
+            tools.configure(root, qmd_skip_rerank=True)
+            system = memory.digest_preamble() or ""
+            print(f"===== {arm}: earlier days in the system prompt:\n"
+                  f"{system.strip() or '(none)'}\n")
+            pf = Prefetcher(primary_user="Alan")
+            for q, expect, *case in NEW_CASES + [(q, e) for q, e in QUESTIONS]:
+                pf.reset()
+                context = pf.build(q)[0]
+                seen = any(k in (context + system).lower() for k in expect)
+                print(f"--- [{arm}] {'IN ' if seen else 'OUT'} {(case or ['old'])[0]:9} {q} "
+                      f"(wants {'/'.join(expect)})\n{context or '(no context)'}\n")
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--arms", default="tools,profile,full")
+    ap.add_argument("--arms", default="tools,profile,full",
+                    help="tools, profile, full (one vault); messy, tidy (a vault each)")
     ap.add_argument("--llm", default="http://localhost:8000/v1")
     ap.add_argument("--out", default=None, help="write per-question JSON here")
+    ap.add_argument("--show-context", action="store_true",
+                    help="no model, no qmd: print the messy and tidy arms' context per case")
     args = ap.parse_args()
+    arms = [a.strip() for a in args.arms.split(",") if a.strip()]
+    unknown = [a for a in arms if a not in VAULT_OF]
+    if unknown:
+        ap.error(f"unknown arm(s): {', '.join(unknown)}")
+    if args.show_context:
+        show_context([a for a in arms if a in ("messy", "tidy")] or ["messy", "tidy"])
+        return 0
 
-    with tempfile.TemporaryDirectory(prefix="alfie-memeval-") as tmp:
-        root, cfg = Path(tmp) / "vault", Path(tmp) / "qmd"
-        root.mkdir()
-        seed_vault(root)
-        proc, url = start_qmd(root, cfg)
-        try:
-            tools.configure(root, qmd_url=url, qmd_skip_rerank=True)
-            tools.warmup_vault_search()
-            specs = tools.list_tools()
-            soul = prompt_builder.load_soul(root)
-            base = prompt_builder.build_system_prompt(soul, specs)
-            llm = LLMClient(args.llm, "dist/qwen4-35B-A3B-q4f16_1-dt",
-                            timeout=(5, 60), temperature=0.0, max_tokens=200)
-            results = {}
-            for arm in args.arms.split(","):
-                results[arm] = run_arm(arm, llm, base, soul, specs)
-        finally:
-            os.killpg(proc.pid, signal.SIGTERM)
+    llm = LLMClient(args.llm, "dist/qwen4-35B-A3B-q4f16_1-dt",
+                    timeout=(5, 60), temperature=0.0, max_tokens=200)
+    results = {}
+    kinds = list(dict.fromkeys(VAULT_OF[a] for a in arms))
+    for kind in kinds:
+        with tempfile.TemporaryDirectory(prefix="alfie-memeval-") as tmp:
+            root, cfg = Path(tmp) / "vault", Path(tmp) / "qmd"
+            root.mkdir()
+            build_vault(kind, root)
+            proc, url = start_qmd(root, cfg)
+            try:
+                tools.configure(root, qmd_url=url, qmd_skip_rerank=True)
+                tools.warmup_vault_search()
+                specs = tools.list_tools()
+                soul = prompt_builder.load_soul(root)
+                base = prompt_builder.build_system_prompt(soul, specs)
+                for arm in (a for a in arms if VAULT_OF[a] == kind):
+                    questions = QUESTIONS if kind == "base" else NEW_CASES + QUESTIONS
+                    results[arm] = run_arm(arm, llm, base, soul, specs, questions)
+                    if args.out:
+                        Path(args.out).write_text(json.dumps(results, indent=2))
+            finally:
+                stop_qmd(proc)
 
     print("\narm      accuracy  mean_s  tool_calls/q  ctx_chars/q")
     for arm, rows in results.items():
@@ -203,6 +436,13 @@ def main():
               f"{sum(r['s'] for r in rows) / n:6.2f}  "
               f"{sum(len(r['tools']) for r in rows) / n:12.2f}  "
               f"{sum(r['ctx_chars'] for r in rows) / n:11.0f}")
+    for arm, rows in results.items():
+        if VAULT_OF[arm] == "base":
+            continue
+        cases = list(dict.fromkeys(r.get("case", "old") for r in rows))
+        print(f"{arm:8} " + "  ".join(
+            f"{c} {sum(r['ok'] for r in rows if r.get('case', 'old') == c)}/"
+            f"{sum(1 for r in rows if r.get('case', 'old') == c)}" for c in cases))
     if args.out:
         Path(args.out).write_text(json.dumps(results, indent=2))
     return 0
