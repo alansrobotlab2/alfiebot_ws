@@ -114,13 +114,18 @@ def test_armed_applies_automatic_retirements(v):
     assert rows[0]["undo"]["fact_id"] == "pref-001"
 
 
+COLOURS = ["red", "blue", "green", "yellow", "black", "white", "pink", "brown"]
+
+
 def test_armed_caps_per_entity_and_per_day(v):
+    # Words, not numbers: a number on one side only is never unattended.
     for n in range(8):
         put(f"Person{n}", "general",
-            [(f"fact-{i:03d}", f"Person{n} owns thing number {i}.", f"12-{i:02d}")
+            [(f"fact-{i:03d}", f"Person{n} owns a {COLOURS[i - 1]} thing.", f"12-{i:02d}")
              for i in range(1, 9)] + [("fact-020", f"Person{n} owns many things.", "12-20")])
     for n in range(8):
-        propose(v, *[expire(f"fact-{i:03d}", f"Person{n} owns thing number {i}.", "restated",
+        propose(v, *[expire(f"fact-{i:03d}", f"Person{n} owns a {COLOURS[i - 1]} thing.",
+                            "restated",
                             "general/fact-020", f"Person{n} owns many things.",
                             entity=f"Person{n}", category="general") for i in range(1, 9)])
     res = apply.run(ctx(v, "armed"))
@@ -289,10 +294,39 @@ def test_undo_refuses_a_fact_retired_again_since(v):
     facts.restore_fact("Danny", "preference", "pref-001")
     facts.expire_fact("Danny", "preference", "pref-001", reason="by hand")
     proposals.update(v / "state", item_id, status="undo_requested")
-    apply.run(ctx(v))
-    assert item(v, item_id)["status"] == "refused"
+    res = apply.run(ctx(v))
+    # Back to applied, so memory_review undo can ask again once it is fixed.
+    assert item(v, item_id)["status"] == "applied"
+    assert "undo stopped" in item(v, item_id)["note"]
     assert "retired again" in item(v, item_id)["note"]
+    assert "1 undo stopped part-way" in res.report
     assert facts.retired(fact("Danny", "preference", "pref-001"))
+
+
+def test_a_stopped_undo_completes_when_asked_again(v):
+    put("User", "general", [("fact-001", "The user likes Diet Coke.", "11-01"),
+                            ("fact-002", "The user builds robots.", "11-02")])
+    put("Alan", "general", [("fact-001", "Alan flies kites.", "11-03")])
+    item_id = propose(v, {"kind": "move_facts", "auto": False, "src": "User", "dst": "Alan",
+                          "fact_ids": None}, status="approved")[0]
+    apply.run(ctx(v))
+    # Someone retires one moved-out original by hand: the undo restores the
+    # other, then stops there.
+    facts.restore_fact("User", "general", "fact-002")
+    facts.expire_fact("User", "general", "fact-002", reason="by hand")
+    proposals.update(v / "state", item_id, status="undo_requested")
+    apply.run(ctx(v))
+    assert item(v, item_id)["status"] == "applied"
+    assert not facts.retired(fact("User", "general", "fact-001"))
+    # Put right, and asked again: the undo finishes.
+    facts.restore_fact("User", "general", "fact-002")
+    proposals.update(v / "state", item_id, status="undo_requested")
+    apply.run(ctx(v))
+    assert item(v, item_id)["status"] == "undone"
+    assert [f["fact"] for f in facts.rows("Alan", include_retired=False)] == [
+        "Alan flies kites."]
+    assert sorted(f["id"] for f in facts.rows("User", include_retired=False)) == [
+        "fact-001", "fact-002"]
 
 
 def test_undo_of_something_never_applied_is_refused(v):
@@ -349,14 +383,31 @@ def test_a_refused_move_changes_nothing(v):
     assert not facts.retired(fact("User", "general", "fact-001"))
 
 
-def test_a_move_of_a_fact_no_longer_there_is_refused(v):
+def test_a_move_leaves_out_a_fact_retired_since_and_moves_the_rest(v):
+    put("User", "general", [("fact-001", "The user likes Diet Coke.", "11-01"),
+                            ("fact-002", "The user builds robots.", "11-02")])
+    put("Alan", "general", [("fact-001", "Alan flies kites.", "11-03")])
+    item_id = propose(v, {"kind": "move_facts", "auto": False, "src": "User", "dst": "Alan",
+                          "fact_ids": ["general/fact-001", "general/fact-002"]},
+                      status="approved")[0]
+    facts.expire_fact("User", "general", "fact-002", reason="by hand")
+    apply.run(ctx(v))
+    got = item(v, item_id)
+    assert got["status"] == "applied"
+    assert got["note"] == "1 fact no longer active in User left out: general/fact-002"
+    alan = sorted(f["fact"] for f in facts.rows("Alan", include_retired=False))
+    assert alan == ["Alan flies kites.", "The user likes Diet Coke."]
+    assert fact("User", "general", "fact-002")["expired_reason"] == "by hand"
+
+
+def test_a_move_of_facts_none_still_there_is_refused(v):
     put("User", "general", [("fact-001", "The user likes Diet Coke.", "11-01")])
     put("Alan", "general", [("fact-001", "Alan builds robots.", "11-03")])
     item_id = propose(v, {"kind": "move_facts", "auto": False, "src": "User", "dst": "Alan",
-                          "fact_ids": ["general/fact-001", "general/fact-007"]},
-                      status="approved")[0]
+                          "fact_ids": ["general/fact-007"]}, status="approved")[0]
     apply.run(ctx(v))
-    assert "fact-007" in item(v, item_id)["note"]
+    assert item(v, item_id)["status"] == "refused"
+    assert "none of its facts" in item(v, item_id)["note"]
     assert not facts.retired(fact("User", "general", "fact-001"))
 
 
@@ -551,6 +602,12 @@ def test_a_restated_fact_holding_two_words_more_runs(v):
     ({"reason": "restated", "text": ALLERGY[0][1], "by_fact": ALLERGY[1][1],
       "entity": "Alan"}, "shares 0 content words"),
     ({"reason": "restated"}, ""),
+    ({"reason": "restated", "text": "Alan is allergic to tree nuts.",
+      "by_fact": "Alan is not allergic to tree nuts.", "entity": "Alan"}, "only one says not"),
+    ({"reason": "restated", "text": "Danny is 6 years old.",
+      "by_fact": "Danny is 7 years old."}, "the numbers differ"),
+    ({"reason": "restated", "text": "The user's name is Alan.",
+      "by_fact": "The user's name is probably Alan.", "entity": "User"}, "only one is hedged"),
 ])
 def test_unattended_ok_judges_from_the_texts(change, why):
     got = apply.unattended_ok(expire(**change))
@@ -674,6 +731,92 @@ def test_a_move_cut_off_after_its_copies_leaves_no_duplicates(v, monkeypatch):
     assert item(v, item_id)["status"] == "applied"
     alan = [f["fact"] for f in facts.rows("Alan", include_retired=False)]
     assert sorted(alan) == ["Alan builds robots.", "The user likes Diet Coke."]
+
+
+def test_a_move_cut_off_while_retiring_is_finished(v, monkeypatch):
+    put("User", "general", [("fact-001", "The user likes Diet Coke.", "11-01"),
+                            ("fact-002", "The user builds robots.", "11-02"),
+                            ("fact-003", "The user flies kites.", "11-03")])
+    put("Alan", "general", [("fact-001", "Alan plays chess.", "11-04")])
+    item_id = propose(v, {"kind": "move_facts", "auto": False, "src": "User", "dst": "Alan",
+                          "fact_ids": None}, status="approved")[0]
+    real = facts.expire_fact
+    calls = []
+
+    def cut_after_one(*a, **k):
+        calls.append(a)
+        if len(calls) > 1:
+            raise PowerCut()              # one original retired, two still active
+        return real(*a, **k)
+    with monkeypatch.context() as m:
+        m.setattr(facts, "expire_fact", cut_after_one)
+        with pytest.raises(PowerCut):
+            apply.run(ctx(v))
+    assert len(facts.rows("User", include_retired=False)) == 2
+    facts.add_facts("User", "general", ["The user moved here later."])   # not in the move
+    apply.run(ctx(v))
+    got = item(v, item_id)
+    assert got["status"] == "applied" and got["note"] == "found applied"
+    alan = sorted(f["fact"] for f in facts.rows("Alan", include_retired=False))
+    assert alan == ["Alan plays chess.", "The user builds robots.", "The user flies kites.",
+                    "The user likes Diet Coke."]          # one copy each
+    assert [f["fact"] for f in facts.rows("User", include_retired=False)] == [
+        "The user moved here later."]
+    undo = applied_rows(v)[0]["undo"]
+    assert len(undo["originals"]) == 3 and len(undo["copies"]) == 3
+    # The undo puts all three back and takes the three copies away.
+    proposals.update(v / "state", item_id, status="undo_requested")
+    apply.run(ctx(v))
+    assert item(v, item_id)["status"] == "undone"
+    assert len(facts.rows("User", include_retired=False)) == 4
+    assert [f["fact"] for f in facts.rows("Alan", include_retired=False)] == [
+        "Alan plays chess."]
+
+
+def test_a_whole_move_cut_off_before_its_marker_is_finished(v, monkeypatch):
+    put("User", "general", [("fact-001", "The user likes Diet Coke.", "11-01")])
+    put("Alan", "general", [("fact-001", "Alan plays chess.", "11-04")])
+    item_id = propose(v, {"kind": "move_facts", "auto": False, "src": "User", "dst": "Alan",
+                          "fact_ids": None}, status="approved")[0]
+    real = vault.write
+
+    def no_marker(rel, *a, **k):
+        if str(rel).endswith(".moved"):
+            raise PowerCut()
+        return real(rel, *a, **k)
+    with monkeypatch.context() as m:
+        m.setattr(vault, "write", no_marker)
+        with pytest.raises(PowerCut):
+            apply.run(ctx(v))
+    assert "User" in facts.entities()
+    apply.run(ctx(v))
+    assert item(v, item_id)["status"] == "applied"
+    assert "User" not in facts.entities() and facts.moved_to("User") == "Alan"
+
+
+# --- review: the snapshot and the change are on one tree ------------------------------------
+
+def test_a_job_on_another_vault_than_the_tools_changes_nothing(v, tmp_path_factory):
+    put("Danny", "preference", DINO)
+    item_id = propose(v, expire(auto=False), status="approved")[0]
+    other = tmp_path_factory.mktemp("other")
+    c = ctx(v)
+    c.vault = other
+    res = apply.run(c)
+    assert res.status == night.FAILED and str(other) in res.summary
+    assert item(v, item_id)["status"] == "approved"
+    assert not facts.retired(fact("Danny", "preference", "pref-001")) and not journal(v)
+
+
+def test_no_configured_vault_changes_nothing(v, monkeypatch):
+    put("Danny", "preference", DINO)
+    item_id = propose(v, expire(auto=False), status="approved")[0]
+    monkeypatch.setattr(vault, "_VAULT", None)
+    res = apply.run(ctx(v))
+    assert res.status == night.FAILED and "no vault is configured" in res.summary
+    monkeypatch.undo()
+    assert item(v, item_id)["status"] == "approved"
+    assert not facts.retired(fact("Danny", "preference", "pref-001"))
 
 
 # --- review fixes: MEMORY.md shares the conversation's lock ----------------------------------

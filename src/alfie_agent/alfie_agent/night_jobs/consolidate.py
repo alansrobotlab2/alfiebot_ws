@@ -40,8 +40,11 @@ asking for JSON needed salvage code). Lines that do not parse are counted and
 ignored.
 
 After the facts, within the same budget: one question per candidate name in
-``memory/entities.yaml`` (``alias`` items) and one over ``MEMORY.md``
-(``memory_md`` items), both for a person to approve.
+``memory/entities.yaml`` (an ``alias`` item, and when facts are already filed
+under the heard name a ``move_facts`` of them to the known name) and one over
+``MEMORY.md`` (``memory_md`` items), all for a person to approve. An
+unexpected error in either of these two is a note in the summary, not a
+failed job: the fact proposals stand.
 
 ``ctx.state`` keeps the cursor: ``last_complete`` (when the last pass that got
 through every touched entity started), ``consolidated`` (entity -> when it was
@@ -294,6 +297,26 @@ def extra_words(entity, gone, keep):
     return content_words(entity, gone) - content_words(entity, keep)
 
 
+def claim_differs(a, b):
+    """'' unless texts ``a`` and ``b`` differ where ``facts.same_claim`` says a
+    claim changes: a number, a negation or update word, or a hedge on one side
+    only ("allergic" / "not allergic", "6 years" / "7 years", "Alan" /
+    "probably Alan"). The model calling such a pair restated is not enough to
+    retire one with nobody involved. Uses ``same_claim``'s own word lists."""
+    raw_a, raw_b = facts._words(a), facts._words(b)
+    both = raw_a ^ raw_b
+    digits = sorted(w for w in both if facts._DIGIT.match(w))
+    if digits:
+        return f"the numbers differ ({', '.join(digits)})"
+    words = sorted(both & facts._MUST_AGREE)
+    if words:
+        return f"only one says {', '.join(words)}"
+    if bool(raw_a & facts._HEDGES) != bool(raw_b & facts._HEDGES):
+        hedge = sorted((raw_a | raw_b) & facts._HEDGES)
+        return f"only one is hedged ({', '.join(hedge)})"
+    return ""
+
+
 def unattended_why(entity, reason, gone, keep):
     """'' when the model's ``reason`` for retiring text ``gone`` for text
     ``keep`` may run with nobody involved, else a note saying why not.
@@ -302,6 +325,9 @@ def unattended_why(entity, reason, gone, keep):
     checks again from the item's texts, whatever its ``auto`` says)."""
     if reason != "restated":
         return f"{reason}: a person decides"
+    differs = claim_differs(gone, keep)
+    if differs:
+        return f"{differs}; a person decides"
     shared = shared_words(entity, gone, keep)
     if len(shared) < AUTO_MIN_SHARED:
         return (f"shares {len(shared)} content word{'' if len(shared) == 1 else 's'}"
@@ -448,11 +474,12 @@ class _Entity:
         verdicts = {}
         if unit.send:
             messages, handles = self.messages(unit)
+            reply = ask(messages, max_tokens=_MAX_REPLY_TOKENS)
+            # Counted once answered: a request cut off (``Paused``) costs nothing.
             stats["requests"] += 1
             stats["max_prompt_chars"] = max(stats.get("max_prompt_chars", 0),
                                             sum(len(m["content"]) for m in messages))
             stats["sent"] = stats.get("sent", 0) + len(unit.send)
-            reply = ask(messages, max_tokens=_MAX_REPLY_TOKENS)
             lines, unparsed = parse_reply(reply)
             stats["unparsed_lines"] += unparsed
             verdicts = self._check(lines, handles, messages[-1]["content"], stats)
@@ -973,12 +1000,12 @@ def _do_names(ctx, run, held):
             break
         if not run.room():
             return False
+        active = facts.rows(name, include_retired=False)
         filed = [memory_tools._clean_entry(r.get("fact"))[:_NAME_FACT_CHARS]
-                 for r in facts.rows(name, include_retired=False)[:_NAME_FACTS]]
-        p["requests"] += 1
-        verdict, what = parse_name_reply(
-            ctx.ask(name_messages(name, others, filed), max_tokens=_NAME_REPLY_TOKENS),
-            others, name)
+                 for r in active[:_NAME_FACTS]]
+        raw = ctx.ask(name_messages(name, others, filed), max_tokens=_NAME_REPLY_TOKENS)
+        p["requests"] += 1                  # once answered, as in _do_facts
+        verdict, what = parse_name_reply(raw, others, name)
         if verdict == "bad":
             # Asked again on a later pass; a name that gets no usable answer
             # twice is given up, so it cannot take a request every night.
@@ -990,7 +1017,17 @@ def _do_names(ctx, run, held):
         asked[name] = f"{verdict} {what}".strip()
         tries.pop(name, None)
         if verdict == "same":
-            run.append([{"kind": "alias", "auto": False, "alias": name, "canonical": what}])
+            items = [{"kind": "alias", "auto": False, "alias": name, "canonical": what}]
+            if active:
+                # An alias renames the future only: a folder of that name is
+                # found before any alias, so facts already filed under the
+                # heard name would stay a separate entity. Their move follows
+                # the alias in the file (apply runs it after), and is asked
+                # once with it: ``names_asked`` keeps both from coming back.
+                items.append({"kind": "move_facts", "auto": False,
+                              "src": facts._folder(name) or name, "dst": what,
+                              "fact_ids": None, "reason": "alias"})
+            run.append(items)
     p["names_done"] = True
     return True
 
@@ -1010,8 +1047,8 @@ def _do_memory(ctx, run, held):
         return True
     if not run.room():
         return False
-    p["requests"] += 1
     raw = ctx.ask(memory_messages(entries), max_tokens=_MEMORY_REPLY_TOKENS)
+    p["requests"] += 1                      # once answered, as in _do_facts
     items, unparsed, refused = parse_memory_reply(raw, entries)
     p["unparsed"] += unparsed
     p["refused"] += len(refused)
@@ -1019,6 +1056,23 @@ def _do_memory(ctx, run, held):
     ctx.state["memory_hash"] = digest
     p["memory_done"] = True
     return True
+
+
+def _step(ctx, run_, held, label, fn, done_key):
+    """Run one of the later questions; an unexpected error skips it for this
+    pass (a note and a WARNING) instead of failing the job after the facts
+    were judged. The runner's own exceptions and an unreadable proposal file
+    still go up."""
+    try:
+        return fn(ctx, run_, held)
+    except (night.Paused, night.Unavailable, night.OutOfTime, proposals.Corrupt):
+        raise
+    except Exception as e:  # noqa: BLE001 - one question must not sink the others
+        why = f"{type(e).__name__}: {e}"
+        run_.notes.append(f"{label}: skipped, {why}")
+        ctx.log(f"WARNING consolidate: {label} step skipped: {why}")
+        run_.p[done_key] = True
+        return True
 
 
 def run(ctx):
@@ -1031,8 +1085,9 @@ def run(ctx):
     p = run_.p
     try:
         held = _open_items(ctx)
-        finished = (_do_facts(ctx, run_, held) and _do_names(ctx, run_, held)
-                    and _do_memory(ctx, run_, held))
+        finished = (_do_facts(ctx, run_, held)
+                    and _step(ctx, run_, held, "names", _do_names, "names_done")
+                    and _step(ctx, run_, held, "MEMORY.md", _do_memory, "memory_done"))
     except proposals.Corrupt as e:
         return night.Result(status=night.FAILED,
                             summary=f"tonight's proposal file cannot be read: {e}")

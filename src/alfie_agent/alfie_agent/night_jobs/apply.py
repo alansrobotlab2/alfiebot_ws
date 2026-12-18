@@ -43,7 +43,11 @@ with the plan and what would undo it, then the change, then an ``apply`` row
 (recorded now) or did not (an ``abandon`` row, and the item is done again).
 An undo reverses an item's ``apply`` rows in the opposite order and appends
 an ``undo`` row each; the undo steps tolerate a change already reversed, so
-an undo cut short is simply done again.
+an undo cut short is simply done again. One that stops on a refusal puts the
+item back to ``applied`` with a note, so ``memory_review undo`` can ask again.
+
+The tools' vault (``vault._VAULT``) must be ``ctx.vault``, the tree
+housekeeping snapshotted; otherwise nothing is applied.
 """
 import json
 import os
@@ -326,12 +330,22 @@ def _prepare_move(item, now):
     active = {f"{f['category']}/{f.get('id')}" for f in facts.rows(src, include_retired=False)}
     if not active:
         raise Refused(f"{src} has no active facts")
+    note = ""
     if ids is not None:
-        missing = [k for k in ids if str(k) not in active]
+        # What ``memory_review show`` promised: the facts retired since are
+        # left out and the rest still move.
+        missing = [str(k) for k in ids if str(k) not in active]
+        ids = [str(k) for k in ids if str(k) in active]
+        if not ids:
+            raise Refused(f"none of its facts is still active in {src}")
         if missing:
-            raise Refused(f"no longer active in {src}: {', '.join(map(str, missing[:5]))}")
-    return {"src": src, "dst": dst, "ids": ids,
+            note = (f"{_plural(len(missing), 'fact')} no longer active in {src} left out: "
+                    + ", ".join(missing[:5]) + (" ..." if len(missing) > 5 else ""))
+    plan = {"src": src, "dst": dst, "ids": ids,
             "stamp": now.astimezone(timezone.utc).isoformat()}
+    if note:
+        plan["note"] = note
+    return plan
 
 
 def _moved(plan):
@@ -370,11 +384,29 @@ def _perform_move(plan):
 
 
 def _probe_move(plan):
+    """Originals are retired only after every copy is written, one file at a
+    time: any original stamped means the copies are all there, but a crash
+    may have stopped the retiring part-way (and before the ``.moved``
+    marker). The move is run again with the same stamp: an original whose
+    copy is already in the destination adds nothing there, so it is retired
+    without a second copy, and the marker is written when nothing is left."""
     originals, copies = _moved(plan)
-    if originals:                   # originals are retired only after every copy is written
-        return _move_undo(plan, originals, copies)
-    _retire_strays(plan, "a move that did not finish")
-    return None
+    if not originals:
+        _retire_strays(plan, "a move that did not finish")
+        return None
+    ids = plan.get("ids")
+    if ids is None:
+        # Only what was on file when the move began, not facts filed since.
+        began = facts._when(plan["stamp"])
+        ids = [f"{f['category']}/{f.get('id')}"
+               for f in facts.rows(plan["src"], include_retired=False)
+               if (t := facts._when(f.get("created_at"))) is not None and t <= began]
+    res = facts.move_facts(plan["src"], plan["dst"], ids, now=plan["stamp"])
+    originals, copies = _moved(plan)
+    undo = _move_undo(plan, originals, copies)
+    if res.get("error"):
+        undo["unfinished"] = f"the move could not be finished: {res['error']}"
+    return undo
 
 
 def _undo_move(undo, item_id):
@@ -651,7 +683,9 @@ class _Pass:
                     if undo is not None:
                         self._row("apply", item, ref=begun["ref"], undo=undo,
                                   unattended=unattended)
-                        item.update(status="applied", applied_at=stamp, note="found applied")
+                        note = "; ".join(x for x in ("found applied", undo.get("unfinished"))
+                                         if x)
+                        item.update(status="applied", applied_at=stamp, note=note)
                         self.counts[f"applied_{kind}"] += 1
                         return True
                     self._row("abandon", item, ref=begun["ref"])
@@ -668,6 +702,8 @@ class _Pass:
                 return False
             self._done(item, ref, undo, unattended)
             item.update(status="applied", applied_at=stamp)
+            if plan.get("note"):
+                item["note"] = plan["note"]
             self.counts[f"applied_{kind}"] += 1
             return True
 
@@ -702,9 +738,13 @@ class _Pass:
                         raise Refused(f"cannot undo kind {kind!r}")
                     self._row("undo", item, undo=undo, undo_of=row.get("ref"))
             except (Refused, KeyError, TypeError, ValueError) as e:
-                item.update(status="refused", note=f"undo stopped: {e}")
-                self.counts["refused"] += 1
-                self.ctx.log(f"undo of {item_id} stopped: {e}")
+                # Back to applied, so ``memory_review undo`` can ask again:
+                # every undo step may be repeated, and the steps that finished
+                # have their ``undo`` rows, so a second try does only the rest.
+                item.update(status="applied",
+                            note=f"undo stopped: {e}; ask again once that is fixed")
+                self.counts["undo_stopped"] += 1
+                self.ctx.log(f"WARNING undo of {item_id} stopped: {e}")
                 return
             item.update(status="undone",
                         note=f"undone {self.now().isoformat(timespec='seconds')}")
@@ -722,10 +762,33 @@ def _plural(n, word, many=None):
     return f"{n} {word if n == 1 else (many or word + 's')}"
 
 
+def _other_vault(ctx):
+    """'' when the memory tools are configured on ``ctx.vault``, else why not.
+
+    housekeeping snapshots ``ctx.vault``; the changes go through the tools'
+    own vault (``vault._VAULT``). On two different trees the snapshot gate
+    would pass over a tree that has no snapshot."""
+    configured = vault._VAULT
+    if configured is None:
+        return "no vault is configured for the memory tools; nothing applied"
+    if not ctx.vault:
+        return "the job was given no vault; nothing applied"
+    a = Path(configured).expanduser().resolve()
+    b = Path(ctx.vault).expanduser().resolve()
+    if a != b:
+        return (f"the memory tools write to {a} but tonight's snapshot is of {b}; "
+                "nothing applied")
+    return ""
+
+
 def run(ctx):
     """Carry out the proposals that may run (``night.Result``)."""
     armed = str(ctx.config.get("night_consolidate_mode", "plan")).strip().lower() == "armed"
     sd = ctx.state_dir
+    wrong = _other_vault(ctx)
+    if wrong:
+        ctx.log(f"WARNING {wrong}")
+        return night.Result(status=night.FAILED, summary=wrong)
     if snapshot_for(sd, ctx.night) is None:
         msg = (f"no snapshot of the memory for {ctx.night} in {Path(sd) / SNAPSHOTS}; "
                "nothing applied, every item left as it was")
@@ -785,6 +848,8 @@ def run(ctx):
         parts.append(f"undid {_plural(c['undone'], 'change')}")
     if c["refused"]:
         parts.append(f"refused {c['refused']}")
+    if c["undo_stopped"]:
+        parts.append(f"{_plural(c['undo_stopped'], 'undo')} stopped part-way")
     if waiting:
         parts.append(f"{_plural(len(waiting), 'item waits', 'items wait')} for review")
     report = ", ".join(parts)

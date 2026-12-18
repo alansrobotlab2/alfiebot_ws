@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime
@@ -185,7 +186,9 @@ def test_list_groups_pending_and_counts(world, capsys):
     out = capsys.readouterr().out
     assert "2026-12-18-001  retire   Danny preference/pref-001" in out
     assert 'restated by pref-002 "…trains."' in out
-    assert "2026-12-18-002" not in out
+    # As an item of its own: on 2026-12-18 the migrate file's ids hold the
+    # same digits ("migrate-2026-12-18-002"), which made this fail that day.
+    assert not re.search(r"(?m)^\s*2026-12-18-002\b", out)
     assert "UserAlan -> Alan" in out
     assert "By status: pending 7, applied 1" in out
     assert "memory_review show <id>" in out

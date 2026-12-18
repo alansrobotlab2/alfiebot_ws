@@ -667,6 +667,18 @@ def test_a_restated_fact_holding_two_words_more_stays_automatic():
      "holds 3 words its survivor lacks (black, holes, planets); a person decides"),
     ("Danny", "restated", "Danny likes space, planets and black holes.",
      "Danny likes space and holes and robots.", ""),
+    # Where same_claim says the claim changes, the model's "restated" is not
+    # enough: a negation, a number, a hedge (the last two from the robot's
+    # real proposal file).
+    ("Alan", "restated", "Alan is allergic to tree nuts.", "Alan is not allergic to tree nuts.",
+     "only one says not; a person decides"),
+    ("Danny", "restated", "Danny is 6 years old.", "Danny is 7 years old.",
+     "the numbers differ (6, 7); a person decides"),
+    ("User", "restated", "The user's name is Alan.", "The user's name is probably Alan.",
+     "only one is hedged (probably); a person decides"),
+    ("Lisa", "restated", "Lisa is located in the media room.",
+     "Lisa is likely located in or associated with the media room.",
+     "only one is hedged (likely); a person decides"),
 ])
 def test_unattended_why_from_the_texts(entity, reason, gone, keep, why):
     assert consolidate.unattended_why(entity, reason, gone, keep) == why
@@ -696,3 +708,130 @@ def test_an_undo_makes_the_entity_judged_whole_again(v):
                                    "entity": "Danny"}) + "\n")
     consolidate.run(make_ctx(v, model, state, night_="2026-12-20"))
     assert len(model.sent) == 2
+
+
+# --- review: an alias moves what is filed under the heard name ------------------------------
+
+def names_model(reply="SAME Alan"):
+    def answer(messages):
+        return reply if "Heard name:" in messages[-1]["content"] else consolidate.NONE
+    return FakeModel(answer)
+
+
+def test_a_candidate_with_facts_yields_its_alias_then_the_move(v):
+    put("Alan", "general", [row("fact-001", "Alan builds robots.", "12-01", "general")])
+    put("Allen", "general", [row("fact-001", "Allen likes tea.", "12-02", "general")])
+    entities.note_candidate("Allen")
+    state = {}
+    consolidate.run(make_ctx(v, names_model(), state))
+    got = [(i["kind"], i.get("alias") or i.get("src"), i.get("canonical") or i.get("dst"))
+           for i in proposal_items(v) if i["kind"] in ("alias", "move_facts")]
+    assert got == [("alias", "Allen", "Alan"), ("move_facts", "Allen", "Alan")]
+    move = proposal_items(v)[-1]
+    assert move["fact_ids"] is None and move["reason"] == "alias" and move["auto"] is False
+    # Not proposed again while pending, nor once rejected (even with the
+    # job's state lost).
+    consolidate.run(make_ctx(v, names_model(), state, night_="2026-12-19"))
+    assert not proposal_items(v, "2026-12-19")
+    proposals.set_status(v / "state", [i["id"] for i in proposal_items(v)], "rejected",
+                         expect="pending")
+    consolidate.run(make_ctx(v, names_model(), {}, night_="2026-12-20"))
+    assert not [i for i in proposal_items(v, "2026-12-20")
+                if i["kind"] in ("alias", "move_facts")]
+
+
+def test_a_candidate_without_facts_yields_only_the_alias(v):
+    put("Alan", "general", [row("fact-001", "Alan builds robots.", "12-01", "general")])
+    entities.note_candidate("Allen")
+    consolidate.run(make_ctx(v, names_model()))
+    assert [i["kind"] for i in proposal_items(v)] == ["alias"]
+
+
+def test_an_approved_alias_and_move_make_one_entity(v):
+    from alfie_agent.night_jobs import apply
+    put("Alan", "general", [row("fact-001", "Alan builds robots.", "12-01", "general")])
+    put("Allen", "general", [row("fact-001", "Allen likes tea.", "12-02", "general")])
+    entities.note_candidate("Allen")
+    consolidate.run(make_ctx(v, names_model()))
+    ids = [i["id"] for i in proposal_items(v)]
+    proposals.set_status(v / "state", ids, "approved", expect="pending")
+    snap = v / "state" / "snapshots" / "2026-12-18" / "facts" / "Alan"
+    snap.mkdir(parents=True)
+    (snap / "Alan-general.md").write_text("---\ntype: facts\n---\n")
+    apply.run(make_ctx(v, names_model()))
+    assert [i["status"] for i in proposal_items(v)] == ["applied", "applied"]
+    assert facts.resolve_entity("Allen") == "Alan"
+    assert "Allen" not in facts.entities()
+    alan = [f["fact"] for f in facts.rows("Alan", include_retired=False)]
+    assert "Allen likes tea." in alan and "Alan builds robots." in alan
+
+
+# --- review: one question's error does not sink the others ----------------------------------
+
+def test_an_error_in_the_name_step_leaves_the_fact_proposals(v, monkeypatch):
+    put("Danny", "preference", DINO)
+    logs = []
+
+    def broken(ctx, run_, held):
+        raise ValueError("boom")
+    monkeypatch.setattr(consolidate, "_do_names", broken)
+    ctx = night.Ctx(vault=v, state_dir=v / "state", night="2026-12-18", config={}, state={},
+                    ask=FakeModel(), clock=lambda: NOW, log=logs.append)
+    res = consolidate.run(ctx)
+    assert res.status == night.OK
+    assert "names: skipped, ValueError: boom" in res.summary
+    assert [i["fact_id"] for i in proposal_items(v)] == ["pref-001"]
+    assert any(m.startswith("WARNING") and "boom" in m for m in logs)
+    assert ctx.state["pass"]["finished"] is True
+
+
+@pytest.mark.parametrize("exc", [night.Paused, night.Unavailable, night.OutOfTime])
+def test_the_runners_exceptions_from_the_name_step_still_propagate(v, monkeypatch, exc):
+    put("Danny", "preference", DINO)
+
+    def stopped(ctx, run_, held):
+        raise exc("stop")
+    monkeypatch.setattr(consolidate, "_do_names", stopped)
+    ctx = make_ctx(v, FakeModel())
+    with pytest.raises(exc):
+        consolidate.run(ctx)
+    assert ctx.state["pass"]["names_done"] is False
+
+
+def test_a_model_restated_pair_that_differs_in_a_hedge_goes_to_a_person():
+    rows = [row("stat-002", "Lisa is located in the media room.", "12-01", "state"),
+            row("fact-001", "Lisa is likely located in or associated with the media room.",
+                "12-05", "general")]
+    model = FakeModel(answering(("Lisa is located", "restated", "likely located")))
+    items, _ = consolidate.judge_entity("Lisa", rows, model)
+    assert [(i["fact_id"], i["auto"]) for i in items] == [("stat-002", False)]
+    assert items[0]["note"] == "only one is hedged (likely); a person decides"
+
+
+# --- review: a request is counted once it is answered ---------------------------------------
+
+def pausing_on(fragment):
+    def answer(messages):
+        if fragment in messages[-1]["content"]:
+            raise night.Paused("conversation")
+        return "SAME Alan" if "Heard name:" in messages[-1]["content"] else consolidate.NONE
+    return FakeModel(answer)
+
+
+@pytest.mark.parametrize("fragment,charged", [
+    ("Brontosaurus", 0),            # the fact question
+    ("Heard name:", 1),             # the name question, after one fact request
+    ("Alfie's notes:", 2),          # the MEMORY.md question, after the other two
+])
+def test_a_request_cut_off_by_a_pause_costs_nothing(v, fragment, charged):
+    memory_tools.configure(1500)
+    put("Danny", "preference", DINO)
+    put("Alan", "general", [row("fact-001", "Alan builds robots.", "12-01", "general")])
+    entities.note_candidate("Allen")
+    vault.write(memory_tools.MEMORY_PATH,
+                memory_tools.render(["Alan is Alfie's primary user. (2026-11-07)"]))
+    state = {}
+    for _ in range(3):
+        with pytest.raises(night.Paused):
+            consolidate.run(make_ctx(v, pausing_on(fragment), state))
+    assert state["pass"]["requests"] == charged
