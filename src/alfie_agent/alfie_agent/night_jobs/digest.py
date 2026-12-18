@@ -11,7 +11,8 @@ prose in the third person, made only from trusted notes, and screened with
 ``check_injection`` before it is written.
 
 A day is a local calendar day in the zone of ``ctx.now()``; only complete days
-(before today) are digested, the last 7, oldest first, at most 3 a pass.
+(before today) are digested, the last 7, newest first, at most 3 a pass:
+conversations are shown the last two, so those are written first.
 Episode file names are UTC stamps and only narrow the search; the ``ts:`` in a
 note's frontmatter says which day it belongs to.
 
@@ -47,7 +48,10 @@ DIGEST_PROMPT = (
     "anything left open or promised for later. "
     # Most notes are greetings ("Alan exchanged casual greetings with
     # Alfie"); they would crowd out what mattered.
-    "Leave out greetings, small talk, and questions that led nowhere. "
+    "Leave out greetings, small talk, and questions that led nowhere, and "
+    # The first real run padded a quiet day with "No tasks or reminders were
+    # requested": 40 of the 900 characters a conversation gets.
+    "never say what did not happen. "
     # Faithfulness: the summarizer's names are the only ones known, and a
     # guessed detail would be read as remembered fact.
     "Use names exactly as they appear in the notes and add nothing the notes "
@@ -351,7 +355,9 @@ def run(ctx):
     by_day, counts, broken = _episodes(ctx, first, last, _zone_of(now))
 
     written, notes, held, left = [], [], [], 0
-    days = sorted(set(by_day) | set(counts) | set(broken))
+    # Newest first: a conversation is shown the last two days, so with a
+    # backlog (the first night, a week away) those are the ones to write.
+    days = sorted(set(by_day) | set(counts) | set(broken), reverse=True)
     asked = 0
     for day in days:
         key = day.isoformat()

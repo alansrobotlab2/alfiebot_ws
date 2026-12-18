@@ -614,7 +614,7 @@ process: a second process sending requests took the engine down on
 | `measure` | no | 120 s | one row a night in `measure.jsonl`: current and retired facts, entities, candidates, near-duplicate pairs, `MEMORY.md` size, the day's conversations and turns, how often each prefetch leg found something, proposals waiting |
 | `consolidate` | yes | 900 s | for each entity touched since the last good pass, then the backlog oldest first: which of its facts are restated by, or superseded by, another, or not worth keeping; one question per candidate name (a mishearing of a known name?) and one over `MEMORY.md`. Writes proposals only; at most `night_max_requests` (20) requests a pass |
 | `apply` | no | 120 s | the one job that changes facts, from proposals: what a person approved, and in `armed` mode the automatic ones; undo requests. A fact that changed since it was proposed is refused, not retired |
-| `digest` | yes | 600 s | one note per finished local day (`memory/digests/<day>.md`, at most 600 characters, injection-screened), the last 7 days, 3 a pass; a day of greetings gets none |
+| `digest` | yes | 600 s | one note per finished local day (`memory/digests/<day>.md`, at most 600 characters, injection-screened), the last 7 days, newest first, 3 a pass; a day of greetings gets none |
 
 A cap bites at the job's next model request; what it wrote before stands, and
 it goes on from its place the next night.

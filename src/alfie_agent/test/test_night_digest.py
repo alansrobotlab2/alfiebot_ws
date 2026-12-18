@@ -206,18 +206,19 @@ def test_an_unfinished_digest_note_is_rewritten(tmp_path):
     assert res.status == night.OK and memory.read_digest(path.read_text()) == BODY
 
 
-def test_at_most_three_days_a_pass_oldest_first(tmp_path):
+def test_at_most_three_days_a_pass_newest_first(tmp_path):
     for day in range(11, 17):
         _note(tmp_path, _utc(day, 20), f"Alan asked Alfie about thing {day}.")
     model = FakeModel()
     ctx = _ctx(tmp_path, model, datetime(2026, 12, 17, 3, 0, tzinfo=LA))
     res = digest.run(ctx)
+    # The two days a conversation is shown are written on the first pass.
     assert [p.rsplit("/", 1)[1] for p in res.outputs] == [
-        "2026-12-11.md", "2026-12-12.md", "2026-12-13.md"]
+        "2026-12-16.md", "2026-12-15.md", "2026-12-14.md"]
     assert res.partial and res.report == "wrote 3 day digests"
     res = digest.run(ctx)
     assert [p.rsplit("/", 1)[1] for p in res.outputs] == [
-        "2026-12-14.md", "2026-12-15.md", "2026-12-16.md"]
+        "2026-12-13.md", "2026-12-12.md", "2026-12-11.md"]
     assert not res.partial
 
 
@@ -230,9 +231,9 @@ def test_only_the_last_seven_days_are_looked_at(tmp_path):
 
 # --- a busy day, and being cut off -----------------------------------------------
 
-def _busy_day(tmp_path, n=40):
+def _busy_day(tmp_path, n=40, day=16):
     for i in range(n):
-        _note(tmp_path, _utc(16, 17) + timedelta(minutes=5 * i),
+        _note(tmp_path, _utc(day, 17) + timedelta(minutes=5 * i),
               f"Alan asked Alfie about item {i:02d}, and Alfie looked around the room, "
               "described the table, the chair and the monitor, and offered to set a "
               "reminder for later in the evening, which Alan accepted after a short "
@@ -269,8 +270,8 @@ def test_parts_with_nothing_to_keep_drop_out(tmp_path):
 
 
 def test_a_pass_cut_off_keeps_what_it_finished_and_resumes(tmp_path):
-    _note(tmp_path, _utc(15, 20), "Danny asked Alfie about the trash can.")
-    _busy_day(tmp_path)
+    _note(tmp_path, _utc(16, 20), "Danny asked Alfie about the trash can.")
+    _busy_day(tmp_path, day=15)         # the newest day is digested first
     calls = []
 
     def answer(messages, max_tokens=512):
@@ -283,15 +284,15 @@ def test_a_pass_cut_off_keeps_what_it_finished_and_resumes(tmp_path):
     ctx = _ctx(tmp_path, answer, datetime(2026, 12, 17, 3, 0, tzinfo=LA), state)
     with pytest.raises(night.Paused):
         digest.run(ctx)
-    assert _digest_file(tmp_path, "2026-12-15").exists()
-    assert state["done"] == {"2026-12-15": "written"}
+    assert _digest_file(tmp_path, "2026-12-16").exists()
+    assert state["done"] == {"2026-12-16": "written"}
     assert len(state["cache"]["replies"]) == 1          # the busy day's first part
     sent_before = len(calls)
     ctx = _ctx(tmp_path, FakeModel("Alan asked Alfie about several items."),
                datetime(2026, 12, 17, 4, 0, tzinfo=LA), state)
     resumed = ctx._ask
     res = digest.run(ctx)
-    assert res.outputs == [str(_digest_file(tmp_path, "2026-12-16"))]
+    assert res.outputs == [str(_digest_file(tmp_path, "2026-12-15"))]
     first_part = calls[1][-1]["content"]
     assert all(m[-1]["content"] != first_part for m in resumed.sent)    # not asked again
     assert sent_before == 3 and "cache" not in state
