@@ -245,3 +245,40 @@ def test_touched_since(v, ent):
     assert facts.touched_since(None) == ["Alan", "Danny"]
     assert facts.touched_since("2026-06-01T00:00:00+00:00") == ["Alan"]
     assert facts.touched_since("2025-06-01T00:00:00-07:00") == ["Alan", "Danny"]
+
+
+# --- review fixes (2026-12-18) ----------------------------------------------------
+
+@pytest.mark.parametrize("held,new", [
+    ("Alan is allergic to nuts.", "Alan is severely allergic to nuts."),
+    ("Lisa is located in the media room.", "Lisa is located in the upstairs media room."),
+])
+def test_a_fuller_fact_is_filed(v, ent, held, new):
+    who = held.split()[0]
+    facts.add_facts(who, "general", [held])
+    assert facts.add_facts(who, "general", [new]) == 1
+    assert [f["fact"] for f in facts.all_facts(who)] == [held, new]
+    # The thinner one again adds nothing.
+    assert facts.add_facts(who, "state", [held]) == 0
+
+
+def test_move_copies_a_fuller_fact(v, ent):
+    facts.add_facts("Danny", "preference", ["Danny likes cars."])
+    facts.add_facts("Danni", "preference", ["Danny likes blue cars."])
+    assert facts.move_facts("Danni", "Danny") == {"moved": 1, "skipped": 0, "held": 0}
+    assert [f["fact"] for f in facts.all_facts("Danny")] == [
+        "Danny likes cars.", "Danny likes blue cars."]
+    # A thinner one adds nothing: retired without a copy.
+    facts.add_facts("Danna", "general", ["Danny likes cars."])
+    assert facts.move_facts("Danna", "Danny") == {"moved": 0, "skipped": 0, "held": 1}
+    assert facts.all_facts("Danna") == []
+
+
+def test_move_into_a_moved_folder_is_not_hidden(v, ent):
+    facts.add_facts("Bob", "general", ["Bob fixed the sink."])
+    facts.move_facts("Bob", "Robert")
+    assert facts.entities() == ["Robert"]
+    facts.add_facts("Bobby", "general", ["Bobby painted the fence."])
+    assert facts.move_facts("Bobby", "Bob")["moved"] == 1
+    assert "Bob" in facts.entities()
+    assert facts.moved_to("Bob") == ""

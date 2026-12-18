@@ -167,3 +167,22 @@ def test_names_for_prompt_survives_a_corrupt_table(v):
     path.write_text("entities: [\n")
     facts.add_facts("Danny", "general", ["Danny likes dinosaurs."])
     assert entities.names_for_prompt() == ["Danny"]
+
+
+def test_remove_alias(v):
+    entities.add_alias("Allen", "Alan", kind="person")
+    entities.add_alias("Al", "Alan")
+    assert entities.remove_alias("allen", "alan")
+    assert entities.load()["entities"]["Alan"] == {"kind": "person", "aliases": ["Al"]}
+    assert not entities.remove_alias("Allen", "Alan")
+    assert not entities.remove_alias("Al", "Danny")
+    assert entities.resolve("Allen") == ("Allen", "candidate")
+
+
+def test_remove_alias_refuses_a_corrupt_table(v):
+    path = _table_path(v)
+    path.parent.mkdir(parents=True)
+    path.write_text("entities: [\n")
+    with pytest.raises(entities.Corrupt):
+        entities.remove_alias("Allen", "Alan")
+    assert path.read_text() == "entities: [\n"

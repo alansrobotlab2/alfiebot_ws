@@ -236,9 +236,19 @@ def same_claim(a, b):
     return con_a <= con_b or (con_b <= con_a and len(con_a - con_b) <= RESTATE_EXTRA)
 
 
-def _holds(held_texts, text):
+def _adds_nothing(text, held_texts):
+    """True when a held fact already says everything ``text`` says.
+
+    Stricter than ``same_claim`` on purpose: a new fact one word fuller
+    ("Alan is severely allergic to nuts" beside "Alan is allergic to nuts") is
+    the same claim but that word is often the point, so it is filed and the
+    thinner one is left for the night job to retire.
+    """
     key = _norm_text(text)
-    return any(key == _norm_text(h) or same_claim(text, h) for h in held_texts)
+    con = _words(text) - _RESTATE_IGNORED
+    return any(key == _norm_text(h)
+               or (same_claim(text, h) and con <= _words(h) - _RESTATE_IGNORED)
+               for h in held_texts)
 
 
 # --- files --------------------------------------------------------------------
@@ -376,9 +386,10 @@ def add_facts(entity, category, texts, *, source_doc=None, confidence=0.8):
     File ``texts`` under ``entity``/``category``; returns the number added.
 
     The name goes through the entity table first, so "alan" joins "Alan" and a
-    placeholder files nothing. Refuses a text the entity already holds in any
-    category, word for word or reworded (``same_claim``): on 2026-12-17 the
-    vault held 36 near-duplicate pairs. A name nothing matched is noted as a
+    placeholder files nothing. Refuses a text that adds nothing to a fact the
+    entity already holds in any category, word for word or reworded
+    (``_adds_nothing``): on 2026-12-17 the vault held 36 near-duplicate pairs.
+    A text that says more is filed. A name nothing matched is noted as a
     candidate for the night job. A table that cannot be read or written never
     costs the fact: it is filed under the name as given.
     """
@@ -398,7 +409,7 @@ def add_facts(entity, category, texts, *, source_doc=None, confidence=0.8):
         added = 0
         for text in texts:
             text = " ".join(str(text or "").split())
-            if not _norm_text(text) or _holds(held, text):
+            if not _norm_text(text) or _adds_nothing(text, held):
                 continue
             held.append(text)
             fact = {"id": _next_id(facts, category), "fact": text,
@@ -493,9 +504,11 @@ def move_facts(src, dst, fact_ids=None, *, now=None):
 
     Copies get new ids in ``dst`` and ``moved_from: "<src>/<category>/<id>"``;
     only after every copy is written are the originals retired with reason
-    "moved to <dst>". A fact ``dst`` already holds is retired without a copy
-    (counted in ``held``). When nothing of ``src`` stays active it gets a
-    ``.moved`` marker holding ``dst`` and stops being listed as an entity.
+    "moved to <dst>". A fact that adds nothing to one ``dst`` holds is retired
+    without a copy (counted in ``held``); a fuller one is copied. When nothing
+    of ``src`` stays active it gets a ``.moved`` marker holding ``dst`` and
+    stops being listed as an entity. Copies landing in a folder that was
+    itself moved out empty its marker, so they are not hidden.
     Returns ``{"moved", "skipped", "held"}`` (``error`` when refused).
     """
     folder = _folder(src)
@@ -517,7 +530,7 @@ def move_facts(src, dst, fact_ids=None, *, now=None):
         copies, retire = {}, []
         for f in picked:
             cat = f["category"]
-            if _holds(held, f.get("fact")):
+            if _adds_nothing(f.get("fact"), held):
                 result["held"] += 1
                 retire.append(f)
                 continue
@@ -542,6 +555,8 @@ def move_facts(src, dst, fact_ids=None, *, now=None):
                 return {"moved": 0, "skipped": len(picked), "held": 0,
                         "error": f"could not write {_rel(dst_name, cat)}; copies "
                                  "already written stay, no original was retired"}
+        if copies and moved_to(dst_name):
+            vault.write(f"{FACTS_DIR}/{dst_name}/.moved", "")
         for f in retire:
             expire_fact(folder, f["category"], f.get("id"),
                         reason=f"moved to {dst_name}", now=stamp)

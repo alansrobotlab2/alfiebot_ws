@@ -304,6 +304,32 @@ def add_alias(alias, canonical, kind=None):
         return True
 
 
+def remove_alias(alias, canonical):
+    """Take ``alias`` off ``canonical`` (undoing ``add_alias``); False when it is not there.
+
+    The entity itself stays declared. Load, change and save happen under the
+    module lock, so a candidate noted meanwhile is not lost. Raises
+    ``Corrupt`` for an unreadable table rather than replace it.
+    """
+    alias = facts.normalize_entity(alias)
+    canonical = facts.normalize_entity(canonical)
+    if not alias or not canonical:
+        return False
+    with _LOCK:
+        table = load()
+        canon = next((c for c in table["entities"]
+                      if c.casefold() == canonical.casefold()), None)
+        if canon is None:
+            return False
+        info = table["entities"][canon]
+        keep = [a for a in info["aliases"] if a.casefold() != alias.casefold()]
+        if len(keep) == len(info["aliases"]):
+            return False
+        info["aliases"] = keep
+        save(table)
+        return True
+
+
 def note_candidate(name, now=None):
     """Remember a name that matched nothing, for the night job to ask about.
 
