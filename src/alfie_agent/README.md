@@ -17,7 +17,7 @@ What he can do, and where it is described:
 | See | the camera picture goes to the same model: with a question about what is in front of him, on `look`, as a close-up of one thing, and from the places an errand goes to ([What he sees](#what-he-sees)) |
 | Remember | facts about people, a short list he curates, summaries of earlier conversations, notes in the vault ([Context management & memory](#context-management--memory)) |
 | Know who is there | voices, faces, pets, who said what ([Speaker ID](#speaker-id), [Face ID](#face-id), [Who is speaking](#who-is-speaking), [People](#people), [Pets](#pets)) |
-| Move | head, gestures, holding and handing things over, the trained GR00T tasks ([Body tools](#body-tools), [Skills](#skills)) |
+| Move | head, gestures, holding and handing things over, the trained GR00T tasks, calibrating his own back ([Body tools](#body-tools), [Skills](#skills), [Errands](#errands)) |
 | Go places | rooms and people on the house map: fetch someone, carry a message, check a door, go and look at something, follow, patrol ([Errands](#errands), [Plans](#plans)) |
 | Notice | sounds, waves, someone on the floor, arrivals ([Senses](#senses)) |
 | Look things up | time, sums, weather, the web, lloyd ([Web and lloyd](#web-and-lloyd)) |
@@ -318,7 +318,15 @@ prompt.
   that is plainly not meant for him: nothing is spoken, the turn is not put in
   the history, and a second pass in a row closes the conversation as "Leaving
   when lost" does. An utterance that began with his name carries the note
-  `(They said your name.)`, and is his. The marker never reaches TTS
+  `(They said your name.)`, and is his. So does what follows a wake phrase
+  that was transcribed a moment ago ("Hey Alfie." ... "what time is it?",
+  8 s; "Hey, LPs." after the wake word counts as that phrase misspelled). The
+  wake word model firing is **not** enough by itself: on 2026-12-17 the
+  bare-name model fired three times at 0.51-0.54 (threshold 0.5) on people
+  talking to each other, what they said next ("That was the one I left out.")
+  went to the model as said to him, and the one time the model passed anyway
+  the harness made it answer. Now such a sentence is the model's to pass on,
+  and two passes close the conversation. The marker never reaches TTS
   (`SpokenFilter`). The stop words, end words and echo checks run before the
   model and are unchanged.
 
@@ -366,6 +374,20 @@ prompt.
   one in a row is not spoken: he leaves the conversation as if told "never
   mind" (red flash, wake word only for `closed_quiet_s`). Talk he woke up into
   by mistake costs one reply, not seven.
+- **A reply that starts over is said once.** With a picture in the turn the
+  model at times drafts its answer and then gives it again: as
+  `<g:think>` draft `</g:think>` answer (the `think` gesture tag taken for a
+  thinking block), or as the same two sentences twice with a stray tag
+  between. 4 of 31 replies on 2026-12-17, all with a picture; none of 168 in
+  the week before, without. Both copies were spoken. `speakable.StartsOver`
+  notices the second one as it streams: a clause that says again what an
+  earlier one did (four fifths of the words the same), or, once a block
+  opened by `<g:think>` has closed, a clause drawn mostly from the words
+  already said. It is not spoken, the generation is cut there, and the
+  history holds what was said. A closing tag by itself is no sign: he also
+  writes `Hi Alan! <g:wave></g>` and `<g:sigh>Phew ... now.</g:sigh>`, and
+  those are said whole. Of the 340 replies logged up to 2026-12-17 the check
+  stops those four and no other.
 - **No trailing questions.** The spoken rules tell the model to answer and
   stop, and to ask only when it needs the answer. 64% of logged replies ended
   with a question, which kept the long window open most of the time.
@@ -745,6 +767,7 @@ word, the e-stop, VR takeover and the time limit (15 min, or the skill's
 | "See who's at the door" | `check_door(place=front door)` | goes to the place, looks for known faces, people, dogs and packages, has the model word what the picture shows, says it and pushes it to `notify_url` |
 | "Go see if the back door is closed", "did I leave the stove on?" | `go_and_look(place, question)` | goes there, takes three pictures (ahead, 50 deg left, 50 deg right), the model answers the question from them, comes back and says it |
 | "Let go" | `let_go` | opens the grippers and stops holding (works any time, no map needed) |
+| "Calibrate your back" | `calibrate_back` | the startup sequence again: head to zero, each arm folded into its tuck, the back down onto its limit switch and up to 0.34 m; says when it is done or what went wrong (below) |
 | "Tell me when Gracie comes into the kitchen" | `tell_me_when_seen(who, place?)` | returns at once; for 4 h, the first time Gracie is recognized (in the kitchen, if given) Alfie says "Gracie is in the kitchen." |
 | "Don't go past here" | `keep_out(name?)` | a no-go zone 1.2 m wide, 0.3-0.9 m ahead of Alfie, on the map (alfie_nav guard) |
 | "You can go there again" | `allow_again(name?)` | removes it (no name, or "all": every zone) |
@@ -831,6 +854,29 @@ to rest; stopped on the way out, the arm first stays where it is that moment
 instead of finishing the reach. `move_a_little`, `hold_this`, `check_door`
 and `go_and_look` have only run against fakes so far, not on the robot
 (2026-12-17).
+
+**Calibrating the back** (`home` step, `Body.home_back`): the back homes by
+driving down onto its limit switch, and a hand left out can be caught between
+it and the base, so the arms are folded first. He does not move the arms for
+this himself: the step restarts the `alfie@init` service, which is robot_init
+(alfie_bringup), the same sequence as at startup. It parks the head, folds
+each arm in stages at reduced torque with a stuck check, touches the back
+only once every arm joint is in the tuck, and latches the e-stop if a joint
+sticks or the back faults. As mux source `init` it outranks everything else.
+The step watches `bringup/state` (and the unit's own state, should the
+latched message not arrive) and ends when the motion is over; a failure is
+said with robot_init's own reason ("left_arm elbow_pitch stuck ...; the
+e-stop is on now, so someone has to look at me and clear it"). It is refused
+while he holds something (the tuck opens the hand) and while VR, the servo
+tool or the gesture editor has an arm or the back. "Stop" stops the service:
+the arms go limp where they are, and a descent the back board has already
+begun runs to its end in the firmware. The startup sound plays at the end as
+it does at boot. `robot_status` names the skill when the back is not
+calibrated. The skill's `say.started` line goes to the model with the start
+result (it is not spoken): that the sequence has only started and what to say
+meanwhile. Run on the robot once (2026-12-17: arms from hanging to the tuck,
+back homed and at 0.336 m, 41 s, "My back is calibrated."); the failure, stop
+and refusal paths have only run against a fake service.
 
 **Finding someone** (`find` step): the head sweeps all the way round (level
 for people, tilted down for dogs) and watches at each stop for the face or

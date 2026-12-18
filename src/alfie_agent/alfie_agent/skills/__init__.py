@@ -34,6 +34,8 @@ Skill files are YAML, one per skill, in this directory (or ``skills_dir``):
       progress: "That's {count}."   # {round}, {rounds}, {step}
       done: "Done."
       failed: "I couldn't finish {step}, so I stopped."
+      started: "..."            # errand: not spoken; a note to the LLM with the
+                                # start result (what to say, how long it takes)
     instructions: |             # prompt: text returned to the LLM
       ...
 

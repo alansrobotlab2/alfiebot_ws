@@ -93,6 +93,80 @@ def strip_voice_tags(text: str) -> str:
     return _SPACES.sub(" ", _VOICE_TAG.sub(" ", text or "")).strip()
 
 
+# A reply that starts over. With a picture in the turn the model at times
+# drafts its answer and then gives it again (4 of 31 replies on 2026-12-17, all
+# of them with a picture; none of 168 in the week before, without):
+#   "<g:think>\n\n<the answer>\n\n</g:think>\n\n<the answer, reworded>"
+#   "<gasp>\n\n<the answer>\n\n<point_forward>\n\n<the same answer>"
+# The gesture tag "think" is taken for a thinking block. Both copies were spoken.
+# A closing tag alone says nothing: "Hi Alan! <g:wave></g>" and
+# "<g:sigh>Phew, okay! ... now.</g:sigh>" are replies said once.
+_THINK_OPEN = re.compile(r"<\s*(?:g\s*:\s*)?think\s*>", re.IGNORECASE)
+_BLOCK_CLOSE = re.compile(r"<\s*/\s*(?:g|gesture|think)\b[^<>]*>", re.IGNORECASE)
+_WORD = re.compile(r"[a-z0-9']+")
+# Words every sentence about anything shares: no sign of the same answer.
+_PLAIN_WORDS = frozenset("""
+a an the and or but of in on at to from for with by as so if than then
+is are was were be been am it it's its i i'm i've i'll you you're your my me
+we he she they them this that that's these those there there's here what
+which who how not no do don't does can can't could have has had will would
+some any very just also too out up one
+""".split())
+
+
+def _heard_words(text: str) -> frozenset:
+    return frozenset(_WORD.findall(strip_voice_tags(text).lower()))
+
+
+class StartsOver:
+    """Notices the clause at which a streamed reply begins to say its answer
+    again. Per generation: ``check(clause)`` before a clause is spoken (True:
+    it starts over; say nothing more), ``heard(clause)`` once it was.
+
+    Two signs:
+      * the clause says again what an earlier one said: word sets ``alike`` or
+        more the same, both at least ``min_words`` long, so "No. No." and a
+        list's like lines pass;
+      * the reply opened with a ``<g:think>`` tag, words followed, a closing
+        tag came ("</g:think>", "</g>"), and a clause after it is ``drawn``
+        or more from the words already said (the draft, reworded).
+    """
+
+    def __init__(self, min_words: int = 5, alike: float = 0.8, drawn: float = 0.6):
+        self.min_words, self.alike, self.drawn = min_words, alike, drawn
+        self._said = []            # the word set of each clause said
+        self._all = set()          # every word said that is not a plain one
+        self._draft = False        # opened with a think tag, before any words
+        self._closed = False       # ... and that block was closed after some
+
+    def heard(self, clause: str) -> None:
+        ws = _heard_words(clause)
+        if ws:
+            self._said.append(ws)
+            self._all |= ws - _PLAIN_WORDS
+
+    def check(self, clause: str) -> bool:
+        if not self._said:
+            if _THINK_OPEN.search(clause):
+                self._draft = True
+            return False
+        rest = clause
+        if self._draft:
+            closes = list(_BLOCK_CLOSE.finditer(clause))
+            if closes:
+                self._closed = True
+                rest = clause[closes[-1].end():]
+        ws = _heard_words(rest)
+        if len(ws) >= self.min_words and any(
+                len(es) >= self.min_words and len(ws & es) >= self.alike * len(ws | es)
+                for es in self._said):
+            return True
+        if self._closed:
+            told = ws - _PLAIN_WORDS
+            return len(told) >= 3 and len(told & self._all) >= self.drawn * len(told)
+        return False
+
+
 def clean_inline(text: str) -> str:
     """Unwrap inline markdown and drop what cannot be said."""
     t = _IMAGE.sub(r"\1", text)

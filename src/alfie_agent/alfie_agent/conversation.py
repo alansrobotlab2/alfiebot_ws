@@ -291,6 +291,14 @@ def split_wake(text: str):
     return None
 
 
+def greets(text: str) -> bool:
+    """A short transcript that opens as a wake phrase does ("Hey, LPs.", "Hi
+    Alpie"): after the wake word fired, it is that phrase as the ASR spelled
+    it. "Top five." after a false wake is not."""
+    ws = words(text)
+    return bool(ws) and ws[0] in _WAKE_HEADS
+
+
 def mentions_name_midsentence(text: str) -> bool:
     """True when the name appears, but neither first (after a wake head or one
     filler) nor last: "did Alfie finish?", "I told Alfie", "Alfie's battery"."""

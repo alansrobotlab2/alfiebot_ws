@@ -78,6 +78,7 @@ turns a request into a tool call or a skill
 **Body language**
 - Nods, shakes and tilts his head, and plays arm gestures (a wave, a shrug, ...) in time with what he says. He rests his arms in idle postures. ([alfie_gestures](src/alfie_gestures/README.md))
 - His eyes and the mic array's LED ring show whether he is listening, thinking or talking. ([alfie_mic](src/alfie_mic/README.md))
+- Calibrates his own back when asked ("calibrate your back"): folds both arms in first, then homes the back on its limit switch and raises it again, the same sequence as at startup. (alfie_agent "Errands", `calibrate_back`)
 
 **Safety**
 - Saying "stop" halts any motion at once, with no wake word needed, also when the policy client has stopped reporting.

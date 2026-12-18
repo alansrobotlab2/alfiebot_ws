@@ -108,7 +108,8 @@ from alfie_agent.prefetch import Prefetcher, shown_in
 from alfie_agent.skills import SkillRegistry
 from alfie_agent.llm_client import BACKGROUND, STEP, LLMClient
 from alfie_agent.participants import UNKNOWN_VOICE, Roster, render_history, user_turn
-from alfie_agent.speakable import ClauseStream, strip_voice_tags, take_gesture, take_style
+from alfie_agent.speakable import (ClauseStream, StartsOver, strip_voice_tags,
+                                   take_gesture, take_style)
 from alfie_agent.tools import lloyd as lloyd_tool
 from alfie_agent.timeline import TurnTimeline
 
@@ -654,7 +655,8 @@ class AgentNode(Node):
             # still stops the run without one (on_asrresult step 0).
             self.get_logger().info(f"GR00T run: wake '{phrase}' not opening a conversation")
             return
-        self._wake_word_t = time.monotonic()
+        # (What follows counts as said to him only once the wake phrase is
+        # also in a transcript: _act_on, WAKE_ACK / WAKE_UTTERANCE.)
         # wakeword_node has already flashed the ring and blinked the eyes.
         self._open_conversation(f"wake '{phrase}'", signal=False)
 
@@ -890,10 +892,13 @@ class AgentNode(Node):
         if v.kind == gate.WAKE_ACK:
             # Bare wake phrase ("Hey Alfie"): acknowledge and keep listening.
             self._listen_until = max(self._listen_until, now + self.followup_window_s)
+            self._wake_word_t = now
             log.info('Wake acknowledged; listening for a command.')
             return
         if v.kind == gate.WAKE_UTTERANCE:
             self._listen_until = now + self.followup_window_s
+            if convo.greets(v.command):
+                self._wake_word_t = now     # "Hey, LPs.": the wake phrase, misspelled
             log.info(f'Ignoring wake utterance: {v.command}')
             return
         if v.kind == gate.CLOSER:
@@ -925,8 +930,11 @@ class AgentNode(Node):
             self._cancel_active('continued' if v.earlier else 'new request',
                                 merged=bool(v.earlier))
         held, self._held = self._held, None
-        # By name: in the transcript, in the part held before it, or the wake
-        # word a moment ago (which the transcript often leaves out).
+        # By name: in the transcript, in the part held before it, or in the
+        # wake phrase a moment ago ("Hey Alfie." ... "what time is it?"). The
+        # wake word model firing is not enough: on 2026-12-17 the bare-name
+        # model fired three times at 0.51-0.54 on people talking to each
+        # other, and what they said next was answered as if said to him.
         named = v.named or bool(held and held.named) or went_on_named or \
             now - self._wake_word_t <= WAKE_NAMED_S
         if held is not None:
@@ -1440,13 +1448,21 @@ class AgentNode(Node):
         final = [0]    # clauses said before the last generation (ahead of a tool call)
         style = ['']   # set by a <style:...> marker, kept for the rest of the reply
         struck = ['']      # a second "I don't follow" in a row: unsaid, and he leaves
+        again = ['']       # the reply started over here: the rest is not said
+        over = [StartsOver()]      # (one per generation: a tool call starts anew)
         # Web or relayed content entered the turn: its text may not move the
         # body (as the harness refuses motion tools), so <g:...> tags are dropped.
         tainted = [False]
 
         def say_all(cs):
             for c in cs:
-                if struck[0]:
+                if struck[0] or again[0]:
+                    return
+                if over[0].check(c):
+                    # The answer a second time (speakable.StartsOver): not
+                    # said, and the generation is cut (is_current below).
+                    again[0] = c
+                    self.get_logger().info(f'The reply starts over; not saying: {c!r}')
                     return
                 st, c = take_style(c)
                 if st is not None:
@@ -1465,6 +1481,7 @@ class AgentNode(Node):
                     struck[0] = c
                     return
                 spoken.append(c)
+                over[0].heard(c)
                 self._say(c, my_turn, style=style[0])
 
         def on_text(t):
@@ -1475,6 +1492,7 @@ class AgentNode(Node):
             # Whatever the model said before the call is heard before it runs.
             say_all(clauses.flush())
             final[0] = len(spoken)
+            over[0] = StartsOver()
             if name in tools.TAINTING_TOOLS:
                 tainted[0] = True
             if self._active_turn == my_turn:
@@ -1491,7 +1509,8 @@ class AgentNode(Node):
                 system_prompt=system_prompt,
                 llm=self.llm,
                 call_tool=call_tool,
-                is_current=lambda: self._is_current(my_turn) and not struck[0],
+                is_current=lambda: (self._is_current(my_turn) and not struck[0]
+                                    and not again[0]),
                 logger=self.get_logger().info,
                 max_tool_iters=self.max_tool_iters,
                 on_text=on_text,
@@ -1507,6 +1526,7 @@ class AgentNode(Node):
             )
             if reply is not None:
                 say_all(clauses.flush())
+            if reply is not None or again[0]:
                 self._failed_turns = 0
         except Exception as e:
             self.get_logger().error(f'Turn failed: {e}')
@@ -1543,6 +1563,7 @@ class AgentNode(Node):
             return  # superseded by a newer turn or a barge-in
         self.convlog.event('reply', turn=my_turn, spoken=spoken, reply=reply,
                            unsaid=struck[0] or None, timeline=tl.marks,
+                           **({'started_over': again[0]} if again[0] else {}),
                            **({'passed': True} if passed else {}),
                            **({'failed': failed} if failed else {}))
 

@@ -140,16 +140,45 @@ def test_in_an_open_window_no_name_is_needed():
     assert n.started == [('what time is it', False)]
 
 
-def test_what_follows_the_wake_word_is_for_him_though_the_transcript_lost_the_name():
+def test_what_follows_the_wake_phrase_is_for_him():
+    """Two transcripts: "Hey Alfie.", then "is it going to rain today"."""
     n = node()
     AgentNode.on_wake(n, SimpleNamespace(data='hey alfie'))
-    n._wake_time -= 3.0                 # (not the misheard wake phrase itself)
+    hear(n, 'Hey, Alfie.')
+    assert n.started == [] and 'Wake acknowledged' in n.log.lines[-1]
     hear(n, 'is it going to rain today')
     assert n.started == [('is it going to rain today', True)]
     n._wake_word_t -= agent_node.WAKE_NAMED_S
+    n._wake_time -= 10.0                # (the wake was a while ago by now)
     n._heard, n._said_any = ['No rain today.'], True        # the answer was heard
     hear(n, 'and tomorrow')
     assert n.started[-1] == ('and tomorrow', False)
+
+
+def test_the_wake_phrase_as_the_asr_misspelled_it_counts_too():
+    n = node()
+    AgentNode.on_wake(n, SimpleNamespace(data='hey alfie'))
+    hear(n, 'Hey, LPs.')
+    assert n.started == [] and 'Ignoring wake utterance' in n.log.lines[-1]
+    hear(n, 'What kinds of things can you do now?')
+    assert n.started == [('What kinds of things can you do now?', True)]
+
+
+def test_the_wake_word_model_firing_alone_names_nothing():
+    """The bare-name model at 0.54 on two people talking (2026-12-17): what
+    they said next went to the model as said to him, and had to be answered."""
+    n = node()
+    AgentNode.on_wake(n, SimpleNamespace(data='alfie'))
+    n._wake_time -= 3.0
+    hear(n, 'That was the one I left out.')
+    assert n.started == [('That was the one I left out.', False)]
+    # ... nor after a short scrap of their talk taken for the wake phrase.
+    n = node()
+    AgentNode.on_wake(n, SimpleNamespace(data='alfie'))
+    hear(n, 'Top five.')
+    assert n.started == []
+    hear(n, 'What are they saying?')
+    assert n.started == [('What are they saying?', False)]
 
 
 def test_a_request_that_goes_on_keeps_its_name():
@@ -469,3 +498,71 @@ def test_words_that_began_with_his_name_must_be_answered(monkeypatch):
     n = turn_node(monkeypatch, reply='Yes?', said='Yes?')
     run(n, 'what do you think')
     assert n.seen['must_answer'] is False
+
+
+# --- a reply that starts over (the model's draft, then the answer again) -------------------------
+
+HOLDING = ("<gasp>\n\nYou're holding a glass with a drink in it. Looks like you're relaxing "
+           "on the couch with your laptop nearby.\n\n<point_forward>\n\nYou're holding a glass "
+           "with a drink in it. Looks like you're relaxing on the couch with your laptop "
+           "nearby.")
+
+
+def streamed(monkeypatch, n, raw, step=7):
+    """harness.run_turn giving ``raw`` a few characters at a time, and
+    stopping as the real one does when the turn is no longer wanted."""
+    sent = []
+
+    def run_turn(text, history, *, on_text, is_current, **kw):
+        for i in range(0, len(raw), step):
+            if not is_current():
+                return None
+            sent.append(raw[i:i + step])
+            on_text(raw[i:i + step])
+        return raw
+    monkeypatch.setattr(agent_node.harness, 'run_turn', run_turn)
+    return sent
+
+
+def test_a_reply_that_starts_over_is_said_once(monkeypatch):
+    """Logged 2026-12-17, "What am I holding?" with the picture: both copies
+    were spoken."""
+    n = turn_node(monkeypatch)
+    sent = streamed(monkeypatch, n, HOLDING)
+    run(n, 'what am I holding?')
+    said = [c.args[0] for c in n._say.call_args_list]
+    assert said == ['<gasp>', "You're holding a glass with a drink in it.",
+                    "Looks like you're relaxing on the couch with your laptop nearby."]
+    assert len(''.join(sent)) < len(HOLDING)        # the generation was cut there
+    assert n._episode_turns[-1] == {
+        'role': 'assistant',
+        'content': "You're holding a glass with a drink in it. Looks like you're relaxing "
+                   "on the couch with your laptop nearby."}
+    assert n._episode_model_groups[-1][-1] == n._episode_turns[-1]
+    assert n._failed_turns == 0
+
+
+def test_a_draft_in_a_think_gesture_block_is_not_followed_by_the_answer_again(monkeypatch):
+    """The "think" gesture tag taken for a thinking block (three such replies
+    that day): the draft is what gets said."""
+    raw = ("<g:think>\n\nI'm looking at a room with a tall wooden bookshelf on the left "
+           "side. The floor is dark hardwood.\n\n</g:think>\n\nI see a room with a tall "
+           "wooden bookshelf on my left. The floor is dark hardwood throughout.")
+    n = turn_node(monkeypatch)
+    n._gestures = ('think',)
+    streamed(monkeypatch, n, raw)
+    run(n, 'what do you see?')
+    said = [c.args[0] for c in n._say.call_args_list]
+    assert said == ["I'm looking at a room with a tall wooden bookshelf on the left side.",
+                    'The floor is dark hardwood.']
+
+
+def test_a_reply_that_does_not_start_over_is_said_whole(monkeypatch):
+    raw = ("The red one is on the left side of the table. The blue one is on the right "
+           "side of the table. No. No. <g:shrug> I can't tell which is yours.")
+    n = turn_node(monkeypatch)
+    streamed(monkeypatch, n, raw)
+    run(n, 'which is mine?')
+    said = ' '.join(c.args[0] for c in n._say.call_args_list)
+    assert said == ("The red one is on the left side of the table. The blue one is on the "
+                    "right side of the table. No. No. I can't tell which is yours.")

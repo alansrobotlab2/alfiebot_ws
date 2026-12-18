@@ -17,7 +17,8 @@ alfie enable agent            # back on
 ```
 
 `alfie restart` (everything) and `alfie restart init` rerun robot_init, which
-moves the arms and the back. So does `alfie start` after `alfie stop`, as a
+moves the arms and the back. The agent's `calibrate_back` skill ("calibrate
+your back") restarts `alfie@init` the same way. So does `alfie start` after `alfie stop`, as a
 fresh bringup always did; `alfie start` while things run leaves a completed
 init (shown "active (exited)") alone. `alfie stop` waits until every group
 has stopped (about 20 s; depth is the slowest).

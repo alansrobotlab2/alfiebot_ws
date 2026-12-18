@@ -61,6 +61,7 @@ import contextlib
 import json
 import math
 import os
+import subprocess
 import threading
 import time
 import uuid
@@ -110,6 +111,16 @@ GRIP_SQUEEZE = 0.15     # hold: grippers this much more closed than measured
 BELOW_HOLD = ("groot", "gesture", "idle")
 MUX_STALE_S = 3.0       # mux/state comes every second; older than this says nothing
 WATCH_S = 4 * 3600.0    # a "tell me when you see ..." lasts this long
+# The startup sequence as a service (robot_init, systemd/README.md "init"):
+# restarting the unit runs it again. home_back uses it instead of moving the
+# arms itself: it folds each arm in stages at reduced torque with a stuck
+# check, touches the back only once every arm joint is in the tuck, and
+# latches the e-stop if anything sticks.
+INIT_UNIT = "alfie@init.service"
+HOME_TIMEOUT_S = 150.0  # head + two arms + down + up is about a minute
+# Mux sources that are a person at the controls: the sequence outranks them
+# all (source init), so it is not started under their hands.
+OPERATORS = ("vr", "tool", "editor")
 # One line per GR00T attempt inside an errand (_log_attempt); '' = not kept.
 # The tests point it away from the real one (test/conftest.py).
 ATTEMPT_LOG = "~/alfie_logs/groot_attempts.jsonl"
@@ -180,6 +191,11 @@ class Body:
         # Who drives what (command_mux: latched, repeated every second).
         self._mux = None              # (monotonic, {subsystem: source or None})
         node.create_subscription(String, 'mux/state', self._on_mux, QoSProfile(
+            depth=1, reliability=ReliabilityPolicy.RELIABLE,
+            history=HistoryPolicy.KEEP_LAST, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        # How far the startup sequence is (robot_init: latched), for home_back.
+        self._bringup = None          # (monotonic, 'initializing' | ... | 'ready' | 'failed')
+        node.create_subscription(String, 'bringup/state', self._on_bringup, QoSProfile(
             depth=1, reliability=ReliabilityPolicy.RELIABLE,
             history=HistoryPolicy.KEEP_LAST, durability=DurabilityPolicy.TRANSIENT_LOCAL))
 
@@ -263,6 +279,10 @@ class Body:
         if isinstance(owners, dict):
             with self._lock:
                 self._mux = (time.monotonic(), owners)
+
+    def _on_bringup(self, msg):
+        with self._lock:
+            self._bringup = (time.monotonic(), str(msg.data))
 
     @staticmethod
     def _fresh(entry):
@@ -564,7 +584,7 @@ class Body:
                 out["servo_voltage_min"] = round(min(s.current_voltage for s in servos), 1)
                 out["servos_reporting"] = f"{len(servos)}/{len(low.servo_state)}"
             out["back"] = ("calibrated" if low.back_state.is_calibrated
-                           else "not calibrated")
+                           else "not calibrated (your calibrate_back skill does that)")
             out["back_height_m"] = round(float(low.back_state.current_position), 3)
         else:
             out["motor_boards"] = "not reporting"
@@ -1226,6 +1246,8 @@ class Body:
                              "to the model that sees"}
         if "take" in kinds and self.holding():
             return {"error": "I'm already holding something; say 'let go' first"}
+        if "home" in kinds and (why := self._home_refusal()):
+            return {"error": why}
         if "hand_over" in kinds and "hold" not in kinds and not self.holding():
             return {"error": "I'm not holding anything"}
         if "task" in kinds:
@@ -1270,6 +1292,10 @@ class Body:
                          daemon=True).start()
         self.node.get_logger().warn(f'errand {plan["name"]} started ({task["origin"]}): {title}')
         out = {"ok": True, "started": title}
+        # A skill's say.started: for the model with the start result, where
+        # "started" alone reads as done (calibrate_back: "All done!" at once).
+        if (note := (plan.get("say") or {}).get("started")):
+            out["note"] = errand.fill(note, ctx)
         if ctx.get("place"):
             out["place"] = ctx["place"]
         if "last_seen_ago_min" in ctx:
@@ -1610,6 +1636,104 @@ class Body:
         hold["grip"] = [hold["grip"][0], at + GRIP_SQUEEZE]
         hold["empty"] = False
         self.node.get_logger().warn(f"took something: gripper {at:.2f}")
+        return "ok"
+
+    # --- the startup sequence again: fold the arms, calibrate the back -----------
+
+    def _home_refusal(self):
+        """Why the startup sequence can't be run now, or None."""
+        if self.holding():
+            return ("I'm holding something, and calibrating folds my arms: take it "
+                    "from me or say 'let go' first")
+        with self._lock:
+            mux = self._mux[1] if self._mux is not None and \
+                time.monotonic() - self._mux[0] < MUX_STALE_S else {}
+        for part in ("left_arm", "right_arm", "back"):
+            if mux.get(part) in OPERATORS:
+                return ("someone is driving my " + part.replace("_", " ")
+                        + " right now; calibrating would take it from them")
+        return None
+
+    @staticmethod
+    def _init_unit():
+        """(ActiveState, SubState) of the init service, or (None, None)."""
+        try:
+            out = _systemctl("show", INIT_UNIT, "-p", "ActiveState", "-p", "SubState")
+        except (OSError, subprocess.SubprocessError):
+            return None, None
+        got = dict(line.split("=", 1) for line in out.stdout.splitlines() if "=" in line)
+        return got.get("ActiveState"), got.get("SubState")
+
+    @staticmethod
+    def _init_failure():
+        """What robot_init said went wrong, from its log, or ''."""
+        try:
+            out = subprocess.run(
+                ["journalctl", "--user", "-u", INIT_UNIT, "-n", "60", "-o", "cat",
+                 "--no-pager"], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        for line in reversed(out.stdout.splitlines()):
+            if "Robot init FAILED:" in line:
+                return line.split("Robot init FAILED:", 1)[1].strip().rstrip(".")
+        return ""
+
+    def home_back(self, cancelled):
+        """Run the startup sequence again (robot_init, by restarting its
+        service): head to zero, each arm folded into its tuck, the back down
+        onto its limit switch and up to its working height. 'ok'; None when
+        cancelled (the sequence is stopped where it is); else why it failed.
+        A joint that sticks or a back fault latches the e-stop: that is the
+        sequence's own doing, and said in the reason."""
+        if (why := self._home_refusal()):
+            return why
+        log = self.node.get_logger()
+        t0 = time.monotonic()
+        try:
+            run = _systemctl("restart", INIT_UNIT)
+        except (OSError, subprocess.SubprocessError) as e:
+            return f"I couldn't start the calibration ({e})"
+        if run.returncode != 0:
+            return ("I couldn't start the calibration ("
+                    + ((run.stderr or "").strip().splitlines() or ["no reason given"])[-1]
+                    + ")")
+        log.warn(f"back calibration: {INIT_UNIT} restarted (arms fold, then the back homes)")
+
+        def failed():
+            said = self._init_failure()
+            stopped = self._estopped()
+            return ((said or "the sequence failed")
+                    + ("; the e-stop is on now, so someone has to look at me and clear it"
+                       if stopped else ""))
+        while True:
+            if cancelled():
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    _systemctl("stop", INIT_UNIT)
+                log.warn("back calibration: stopped")
+                return None
+            with self._lock:
+                state = self._bringup[1] if self._bringup is not None and \
+                    self._bringup[0] >= t0 else None
+            if state == "failed":
+                return failed()
+            if state in ("waiting_groot", "ready"):
+                break       # the motion is over; the rest is its startup sound
+            waited = time.monotonic() - t0
+            if waited > 3.0:
+                # The unit itself, should the latched state not reach us.
+                active, sub = self._init_unit()
+                if active == "failed":
+                    return failed()
+                if active == "active" and sub == "exited":
+                    break
+            if waited > HOME_TIMEOUT_S:
+                return f"it was not done after {HOME_TIMEOUT_S:.0f} seconds"
+            time.sleep(0.5)
+        with self._lock:
+            low = self._low_state[1] if self._fresh(self._low_state) else None
+        if low is not None and not low.back_state.is_calibrated:
+            return "the sequence finished but my back still says it is not calibrated"
+        log.warn(f"back calibration: done in {time.monotonic() - t0:.0f}s")
         return "ok"
 
     def _right_grip(self):
@@ -1964,6 +2088,15 @@ def _missed_line(label, at, item):
     return f"I was off at {_clock(at)} {what}."
 
 
+def _systemctl(*args, timeout=30.0):
+    """``systemctl --user`` (the agent runs as a user service, so the user's
+    manager is reachable). The tests replace this."""
+    env = dict(os.environ)
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True,
+                          text=True, timeout=timeout, env=env)
+
+
 class _ErrandAct:
     """errand.ErrandRunner's hands and voice for one running errand: the head
     on the agent's mux source and speech through announce, both only while the
@@ -2023,6 +2156,9 @@ class _ErrandAct:
 
     def release(self):
         return self.body.release_hold()
+
+    def home_back(self):
+        return self.body.home_back(self.cancelled)
 
     def reach(self):
         return self.body.reach_out(self.cancelled)

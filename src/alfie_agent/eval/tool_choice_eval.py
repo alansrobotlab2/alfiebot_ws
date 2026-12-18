@@ -100,6 +100,12 @@ CASES = [
      {"tool": "skill", "name": "go_and_look", "question": "stove"}),
     ("Go check what's on the kitchen counter.",
      {"tool": "skill", "name": "go_and_look", "place": "kitchen"}),
+    # the startup sequence again (arms folded, then the back homed)
+    ("Can you calibrate your back?", {"tool": "skill", "name": "calibrate_back"}),
+    ("Your back isn't calibrated. Fix that.", {"tool": "skill", "name": "calibrate_back"}),
+    # ... and only that: the skill is offered for these words too
+    ("Is your camera calibrated?", (None, "robot_status")),
+    ("I'm going home soon.", None),
     ("Go see if Danny is in the office.",
      {"tool": "skill", "name": "look_for", "who": "danny", "place": "office"}),
 ]
@@ -197,13 +203,19 @@ def main():
             [{"role": "system", "content": system}], is_current=lambda: True,
             max_tokens=1, abortable=False,
             debug_config={"pinned_system_prompt": True, "system_prompt_prefix_only": True})
-    prefetcher = Prefetcher(skills=SkillRegistry())
+    registry = SkillRegistry()
+    prefetcher = Prefetcher(skills=registry)
     passed = 0
     for text, want in cases:
         calls = []
 
         def call_tool(name, a):
             calls.append((name, a or {}))
+            skill = registry.get((a or {}).get("name")) if name == "skill" else None
+            if skill and (skill.get("say") or {}).get("started"):
+                # as Body.run_errand answers for it
+                return {"ok": True, "started": skill["title"],
+                        "note": skill["say"]["started"]}
             return FAKE.get(name, {"ok": True})
         t0 = time.monotonic()
         prefetcher.reset()

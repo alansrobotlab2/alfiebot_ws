@@ -52,6 +52,9 @@ Steps (``say`` templates take {who}, {place}, {message}):
     take: "..."       hold the right hand out open, say it, wait for an answer,
                       then close on what was put there and hold it. {nothing}
                       when nobody answers, they say no, or the hand is empty.
+    home: back        the startup sequence again (Body.home_back): head to
+                      zero, each arm folded into its tuck, then the back down
+                      onto its limit switch and up again. About a minute.
     spot: "a, b"      who is in view, and which of these things ({report}).
     glance: "..."     one picture of what is straight ahead, and the model that
                       sees answers the question from it ({report}).
@@ -116,7 +119,8 @@ from alfie_nav.places import normalize
 
 STEP_KINDS = ('go', 'find', 'say', 'return', 'mark', 'block', 'unblock', 'come',
               'follow', 'ask', 'tour', 'task', 'hold', 'hand_over', 'release', 'watch',
-              'seek', 'patrol', 'nudge', 'take', 'spot', 'notify', 'see', 'glance')
+              'seek', 'patrol', 'nudge', 'take', 'spot', 'notify', 'see', 'glance',
+              'home')
 # Steps that drive, and so need navigation and a localized robot.
 MOVING = ('go', 'find', 'return', 'come', 'follow', 'tour', 'seek', 'patrol')
 MAPPED = MOVING + ('mark', 'block')
@@ -473,6 +477,9 @@ class ErrandRunner:
             elif kind == 'task':
                 self.act.stage(f'doing {value.replace("_", " ")}')
                 res = self.act.run_task(value)
+            elif kind == 'home':
+                self.act.stage('folding my arms and calibrating my back')
+                res = self.act.home_back()
             elif kind == 'hold':
                 res = self.act.hold()
             elif kind == 'hand_over':

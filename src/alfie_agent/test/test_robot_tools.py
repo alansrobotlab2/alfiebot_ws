@@ -1,7 +1,11 @@
 """Unit tests for the robot tools (fake Body) and Body itself (fake node)."""
+import json
+import threading
 import time
+from types import SimpleNamespace
 
 import pytest
+from std_msgs.msg import String
 
 from alfie_agent.tools import robot
 
@@ -501,7 +505,7 @@ def test_timer_run_skill_carries_its_origin(skill_tools):
 
 def test_skill_list_tool(skill_tools):
     listed = robot.call_tool("skill_list", {})
-    assert listed["total"] == 27 and len(listed["skills"]) == 27
+    assert listed["total"] == 28 and len(listed["skills"]) == 28
     found = robot.call_tool("skill_list", {"query": "tidy up"})["skills"]
     assert len(found) == 1 and found[0].startswith("clean_room(rounds?:int)")
     robot.configure()
@@ -1283,3 +1287,110 @@ def test_go_and_look_through_the_body(tmp_path, monkeypatch):
     b.picture, b.vision = (lambda: b"jpeg"), (lambda q, j, c: 1 / 0)
     _do(b, said, "go_and_look", place="kitchen", question="Is the stove on?")
     assert "what I saw made no sense to me in time" in said[-1]
+
+
+# --- "calibrate your back": the startup sequence again, arms folded first ------------------------
+
+class FakeInit:
+    """systemd's init unit for home_back: records the calls, and says what
+    robot_init would on bringup/state."""
+
+    def __init__(self, monkeypatch, node, ends="ready", restart_code=0, journal=""):
+        from alfie_agent import body as body_mod
+        self.calls, self.node, self.ends = [], node, ends
+        self.restart_code, self.unit = restart_code, ("active", "exited")
+        monkeypatch.setattr(body_mod, "_systemctl", self.systemctl)
+        monkeypatch.setattr(body_mod.Body, "_init_failure", staticmethod(lambda: journal))
+
+    def systemctl(self, *args, timeout=30.0):
+        self.calls.append(args)
+        out = SimpleNamespace(returncode=0, stdout="", stderr="")
+        if args[0] == "restart":
+            out.returncode = self.restart_code
+            out.stderr = "Failed to restart: no such unit" if self.restart_code else ""
+            if not self.restart_code and self.ends:
+                self.unit = ("active", "running")
+                threading.Timer(0.05, self.say, ("initializing",)).start()
+                threading.Timer(0.15, self.say, (self.ends,)).start()
+        elif args[0] == "show":
+            out.stdout = f"ActiveState={self.unit[0]}\nSubState={self.unit[1]}\n"
+        return out
+
+    def say(self, state):
+        self.node.subs["bringup/state"](String(data=state))
+
+
+def test_calibrate_back_runs_the_startup_sequence_and_says_when_it_is_done(tmp_path, monkeypatch):
+    b, node, said, _ = _errand_body(tmp_path)
+    init = FakeInit(monkeypatch, node)
+    res = b.run_errand(_plan("calibrate_back"))
+    # "started" alone read as done to the model ("All done! My back is calibrated")
+    assert res["started"] == "calibrate my back" and "only started" in res["note"]
+    assert _wait(lambda: not b.task_running() and said, 10.0)
+    assert init.calls[0] == ("restart", "alfie@init.service")
+    assert said[-1] == "My back is calibrated."
+    assert not b.task_running()
+
+
+def test_calibrate_back_says_what_stuck_and_that_the_estop_is_on(tmp_path, monkeypatch):
+    b, node, said, _ = _errand_body(tmp_path)
+    FakeInit(monkeypatch, node, ends="failed",
+             journal="left_arm elbow_pitch stuck at -0.900 rad (setpoint -1.400)")
+    b._estopped = lambda: said and False        # clear to start with ...
+    res = b.run_errand(_plan("calibrate_back"))
+    assert res.get("ok"), res
+    b._estopped = lambda: True                  # ... and latched by the sequence
+    assert _wait(lambda: not b.task_running() and said, 10.0)
+    assert said[-1] == ("I couldn't calibrate my back: left_arm elbow_pitch stuck at -0.900 "
+                        "rad (setpoint -1.400); the e-stop is on now, so someone has to "
+                        "look at me and clear it.")
+
+
+def test_calibrate_back_is_not_started_with_something_in_hand_or_under_an_operator(
+        tmp_path, monkeypatch):
+    b, node, said, _ = _errand_body(tmp_path)
+    init = FakeInit(monkeypatch, node)
+    node.subs["mux/state"](String(data=json.dumps({
+        "stamp": 0, "estop": False, "owners": {"left_arm": "vr", "right_arm": None,
+                                               "back": None}})))
+    res = b.run_errand(_plan("calibrate_back"))
+    assert "someone is driving my left arm" in res["error"] and init.calls == []
+    node.subs["mux/state"](String(data=json.dumps({
+        "stamp": 0, "estop": False, "owners": {"left_arm": "idle", "right_arm": None}})))
+    b.holding = lambda: True
+    res = b.run_errand(_plan("calibrate_back"))
+    assert "holding something" in res["error"] and init.calls == []
+
+
+def test_stop_during_the_calibration_stops_the_sequence(tmp_path, monkeypatch):
+    b, node, said, _ = _errand_body(tmp_path)
+    init = FakeInit(monkeypatch, node, ends=None)        # it never finishes by itself
+    init.unit = ("active", "running")
+    assert b.run_errand(_plan("calibrate_back")).get("ok")
+    assert _wait(lambda: ("restart", "alfie@init.service") in init.calls, 2.0)
+    b.stop_all()
+    assert _wait(lambda: ("stop", "alfie@init.service") in init.calls, 3.0)
+    assert not b.task_running()
+
+
+def test_calibrate_back_goes_by_the_unit_when_no_state_arrives(tmp_path, monkeypatch):
+    """The latched bringup/state from a process that has already exited may
+    never reach him: the service's own state says how it went."""
+    from alfie_agent import body as body_mod
+    b, node, said, _ = _errand_body(tmp_path)
+    init = FakeInit(monkeypatch, node, ends=None)
+    init.unit = ("failed", "failed")
+    monkeypatch.setattr(body_mod.Body, "_init_failure",
+                        staticmethod(lambda: "back calibration timed out after 30s"))
+    res = b.run_errand(_plan("calibrate_back"))
+    assert res.get("ok"), res
+    assert _wait(lambda: not b.task_running() and said, 10.0)
+    assert said[-1] == "I couldn't calibrate my back: back calibration timed out after 30s."
+
+
+def test_a_start_that_systemd_refuses_is_said(tmp_path, monkeypatch):
+    b, node, said, _ = _errand_body(tmp_path)
+    FakeInit(monkeypatch, node, restart_code=1)
+    _do(b, said, "calibrate_back")
+    assert said[-1] == ("I couldn't calibrate my back: I couldn't start the calibration "
+                        "(Failed to restart: no such unit).")

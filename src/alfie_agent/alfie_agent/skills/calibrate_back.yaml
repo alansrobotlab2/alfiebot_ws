@@ -1,0 +1,24 @@
+# "Calibrate your back": the startup sequence again. The arms are folded into
+# their tuck first (the back comes down onto its limit switch, and a hand
+# left out could be caught between it and the base), then the back is homed
+# and raised to its working height.
+name: calibrate_back
+title: calibrate my back
+kind: errand
+description: >-
+  Fold your arms in, then find your back's zero again by lowering it onto its
+  limit switch and raising it to its working height: the startup sequence,
+  about a minute, and you can't do anything else meanwhile. For "calibrate
+  your back", "your back isn't calibrated", "fold your arms and recalibrate".
+  Only your back: not the camera, the map or anything else that is calibrated.
+triggers: [calibrate, calibration, recalibrate, calibrated]
+match: '\b(re)?calibrat\w*\b.*\bback\b|\bback\b.*\b(re)?calibrat|\bhome (your|the) (back|lift)\b'
+limit_s: 180
+steps:
+  - home: back
+say:
+  started: >-
+    It has only started and takes about a minute. Say now that you are folding
+    your arms and calibrating; you will say it yourself when it is done.
+  done: "My back is calibrated."
+  failed: "I couldn't calibrate my back: {why}."
