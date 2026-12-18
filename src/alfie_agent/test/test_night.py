@@ -557,3 +557,134 @@ def test_rows_survive_a_trim_by_another_job(tmp_path):
     r.run_pass()
     assert [x["job"] for x in rows(tmp_path)] == ["trim", "c"]
     assert not list((tmp_path / "night").glob(".*"))         # no temp files left
+
+
+# -- a model that cannot answer one job ------------------------------------------
+
+def _model_job(calls):
+    def run(ctx):
+        calls.append("ask")
+        ctx.ask([{"role": "user", "content": "x"}])
+        return Result(report="asked")
+    return Job("ask", run, needs_llm=True)
+
+
+def _broken_raise(messages, max_tokens=512):
+    raise RuntimeError("400 bad request")
+
+
+def _broken_blank(messages, max_tokens=512):
+    return ""
+
+
+@pytest.mark.parametrize("ask", [_broken_raise, _broken_blank])
+def test_a_request_never_answered_is_charged_on_the_third_try_and_the_pass_goes_on(
+        tmp_path, ask):
+    clock = Clock(2026, 12, 18, 2, 0)
+    calls = []
+    r = make(tmp_path, [_model_job(calls), job("after", calls)], clock=clock, ask=ask)
+    for _ in range(2):
+        got = r.run_pass()
+        assert [x["status"] for x in got] == ["unavailable"] and "after" not in calls
+        assert state(tmp_path)["jobs"]["ask"]["failures"] == 0
+        assert not r.due(99999)         # the 30-minute wait stands
+        clock.advance(minutes=31)
+        assert r.due(400)
+    got = r.run_pass()
+    assert [(x["job"], x["status"]) for x in got] == [
+        ("ask", "unavailable"), ("ask", "failed"), ("after", "ok")]
+    assert "3 times in a row" in got[1]["summary"]
+    assert calls == ["ask", "ask", "ask", "after"]
+    s = state(tmp_path)
+    assert s["pass"]["finished"] and "ask" in s["pass"]["done"]
+    assert s["jobs"]["ask"]["failures"] == 1 and s["jobs"]["ask"]["unavailable"] == 0
+    assert not r.due(99999)
+    assert any("did not answer" in m and "WARNING" in m for m in r.logs)
+
+
+def test_three_nights_of_no_answer_turn_the_job_off(tmp_path):
+    clock = Clock(2026, 12, 18, 2, 0)
+    for _ in range(3):
+        for _ in range(3):
+            make(tmp_path, [_model_job([])], clock=clock, ask=_broken_raise).run_pass()
+            clock.advance(minutes=31)
+        clock.advance(days=1)
+    s = state(tmp_path)
+    assert s["jobs"]["ask"]["failures"] == 3 and s["jobs"]["ask"]["disabled"]
+    assert "ask turned off after 3 failures" in json.loads(
+        (tmp_path / "night" / "overnight.json").read_text())["line"]
+
+
+def test_a_model_back_after_one_outage_resumes_with_no_charge(tmp_path):
+    clock = Clock(2026, 12, 18, 2, 0)
+    down = [True]
+
+    def ask(messages, max_tokens=512):
+        if down[0]:
+            raise Unavailable("the model is not ready")
+        return "fine"
+
+    calls = []
+    r = make(tmp_path, [_model_job(calls), job("after", calls)], clock=clock, ask=ask)
+    r.run_pass()
+    assert state(tmp_path)["jobs"]["ask"]["unavailable"] == 1
+    down[0] = False
+    clock.advance(minutes=31)
+    got = r.run_pass()
+    assert [(x["job"], x["status"]) for x in got] == [("ask", "ok"), ("after", "ok")]
+    s = state(tmp_path)
+    assert s["jobs"]["ask"]["failures"] == 0 and s["jobs"]["ask"]["unavailable"] == 0
+
+
+def test_the_no_answer_count_survives_a_restart_and_a_new_date(tmp_path):
+    clock = Clock(2026, 12, 18, 4, 0)
+    calls = []
+
+    def runner():
+        return make(tmp_path, [_model_job(calls), job("after", calls)], clock=clock,
+                    ask=_broken_raise)
+
+    runner().run_pass()
+    clock.advance(minutes=31)
+    runner().run_pass()
+    assert state(tmp_path)["jobs"]["ask"]["unavailable"] == 2
+    clock.advance(days=1)               # 04:31 next date: yesterday's pass is closed
+    r = runner()
+    got = r.run_pass()
+    assert any("closed unfinished at ask" in m for m in r.logs)
+    assert [x["status"] for x in got] == ["unavailable", "failed", "ok"]
+    assert state(tmp_path)["jobs"]["ask"]["failures"] == 1
+
+
+# -- a stop as the pass starts --------------------------------------------------
+
+@pytest.mark.parametrize("forced", [False, True])
+def test_a_stop_as_the_pass_starts_is_honoured(tmp_path, forced):
+    asked = []
+
+    def ask(messages, max_tokens=512):
+        asked.append(messages)
+        return "fine"
+
+    r = make(tmp_path, [_model_job([])], ask=ask)
+    in_lock, stopped = threading.Event(), threading.Event()
+    take = r._take_lock
+
+    def slow_lock():                    # the stop lands between the claim and the lock
+        in_lock.set()
+        stopped.wait(5)
+        return take()
+
+    r._take_lock = slow_lock
+    if forced:
+        t = threading.Thread(target=r.run_pass, kwargs={"force": True})
+        t.start()
+    else:
+        assert r.tick(1300)
+        t = r._thread
+    assert in_lock.wait(5)
+    r.stop()
+    stopped.set()
+    t.join(5)
+    assert asked == [] and not r.running()
+    assert state(tmp_path)["pass"]["paused_at"] == "ask"

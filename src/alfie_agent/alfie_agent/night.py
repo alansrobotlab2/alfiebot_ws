@@ -132,6 +132,7 @@ class Ctx:
 
 PAUSED, PARTIAL, DISABLED, UNAVAILABLE = "paused", "partial", "disabled", "unavailable"
 OVERNIGHT_MAX = 200     # characters in the overnight line
+UNAVAILABLE_LIMIT = 3   # "unavailable" outcomes in a row before the job, not the model, is blamed
 LOCK_RETRY_S = 60.0     # after finding the lock held, tick leaves it this long
 
 
@@ -171,6 +172,7 @@ def _job_entry(entry=None):
     entry.setdefault("last_attempt", None)
     entry.setdefault("failures", 0)
     entry.setdefault("disabled", False)
+    entry.setdefault("unavailable", 0)     # "unavailable" outcomes in a row
     if not isinstance(entry.get("state"), dict):
         entry["state"] = {}
     return entry
@@ -319,7 +321,7 @@ class Runner:
                     "finished": bool(p.get("finished")), "paused_at": p.get("paused_at"),
                     "done": list(p.get("done") or []),
                     "jobs": {n: {k: e[k] for k in ("last_ok", "last_attempt", "failures",
-                                                   "disabled")}
+                                                   "disabled", "unavailable")}
                              for n, e in jobs.items()},
                     "disabled": [n for n, e in jobs.items() if e["disabled"]]}
         except Exception as e:
@@ -352,10 +354,15 @@ class Runner:
             return False
 
     def _claim(self):
+        """Mark a pass as running. The stop flag is cleared here, under the
+        same mutex, and nowhere later: a ``stop()`` that comes after the
+        claim (a conversation opening as the pass starts) is honoured before
+        the first job."""
         with self._mu:
             if self._busy:
                 return False
             self._busy = True
+            self._stop.clear()
             return True
 
     def _release(self):
@@ -382,7 +389,6 @@ class Runner:
             return rows
         self._lock_retry_at = None
         try:
-            self._stop.clear()
             # Another process may have run a pass since this one last read it.
             self._state = self._load_state()
             now = self._clock()
@@ -395,6 +401,9 @@ class Runner:
             if p.get("night") == today and p.get("finished") and not force:
                 return rows
             if p.get("night") != today or p.get("finished"):
+                if p.get("night") and not p.get("finished"):
+                    self.log(f"night: WARNING pass {p['night']} closed unfinished at "
+                             f"{p.get('paused_at') or 'its start'}: its date has ended")
                 p = self._state["pass"] = _new_pass(today, now)
                 self.log(f"night: pass {today} starts")
             else:
@@ -419,8 +428,11 @@ class Runner:
                     self._pause(p, job.name, self.resume_idle_s, "a conversation took the model")
                     return rows
                 if status == UNAVAILABLE:
-                    self._pause(p, job.name, self.unavailable_wait_s, "the model is unavailable")
-                    return rows
+                    if entry["unavailable"] < UNAVAILABLE_LIMIT:
+                        self._pause(p, job.name, self.unavailable_wait_s,
+                                    "the model is unavailable")
+                        return rows
+                    rows += self._give_up(job.name, entry, p)
                 p["done"].append(job.name)
                 self._save_state()
             p["finished"] = True
@@ -551,6 +563,10 @@ class Runner:
         when this failure turned the job off. A pause, an unreachable model
         and a time cap count neither way: none is the job's fault."""
         rows = []
+        if status == UNAVAILABLE:
+            entry["unavailable"] = int(entry.get("unavailable") or 0) + 1
+        else:
+            entry["unavailable"] = 0
         if returned_ok:
             entry["last_ok"] = _iso(self._clock())
             entry["failures"] = 0
@@ -563,6 +579,17 @@ class Runner:
                 p.setdefault("notes", []).append(msg)
                 rows.append(self._row(p["night"], name, DISABLED, 0.0, msg, [], ""))
         return rows
+
+    def _give_up(self, name, entry, p):
+        """The model has not answered this job ``UNAVAILABLE_LIMIT`` times in
+        a row. A model that is down and a request it can never answer (one
+        that errors, or always comes back blank) look the same from here;
+        retrying forever wedged every later job, so the job is charged one
+        failure, as with any other, and the pass goes on without it."""
+        msg = f"the model did not answer this job {entry['unavailable']} times in a row"
+        self.log(f"night: WARNING {name}: {msg}; counted as a failure, going on")
+        rows = [self._row(p["night"], name, FAILED, 0.0, msg, [], "unavailable")]
+        return rows + self._count(name, entry, FAILED, False, p)
 
     def _died_in(self, name):
         """The last pass ended inside ``name`` (the process died or was
@@ -631,6 +658,7 @@ class Runner:
             jobs = {name: _job_entry(e) for name, e in (state.get("jobs") or {}).items()}
             for e in jobs.values():
                 e["failures"] = int(e["failures"] or 0)
+                e["unavailable"] = int(e["unavailable"] or 0)
                 e["disabled"] = e["failures"] >= self.max_failures
             return {"pass": p, "jobs": jobs}
         except Exception as e:
