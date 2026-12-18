@@ -202,3 +202,33 @@ def test_placeholder_folders_are_not_entities(tmp_path):
         facts.add_facts(name, "general", [f"{name} fact."])
     assert facts.entities() == ["Alan", "User"]
     assert facts.resolve_entity("he") is None
+
+
+# --- what the night digest reads (2026-12-18) ----------------------------------
+
+def test_an_episode_that_read_the_web_is_marked_untrusted(tmp_path):
+    _episode(tmp_path, {"summary": "Alan asked about locks.", "facts": []}, untrusted=True)
+    meta, _ = memory.parse_note(next((tmp_path / "memory" / "episodes").iterdir()).read_text())
+    assert meta["untrusted"] == "true"
+
+
+def test_an_ordinary_episode_has_no_untrusted_line():
+    note = memory.format_episode_note(_dt(14, 32), "Added milk.", [])
+    meta, body = memory.parse_note(note)
+    assert meta == {"ts": _dt(14, 32).isoformat(), "kind": "episode"}
+    assert "Added milk." in body
+
+
+def test_parse_note_without_frontmatter():
+    assert memory.parse_note("just text") == (None, "just text")
+    assert memory.parse_note("---\nts: x\nno end") == (None, "---\nts: x\nno end")
+
+
+def test_cut_at_sentence():
+    assert memory.cut_at_sentence("One. Two.", 600) == "One. Two."
+    assert memory.cut_at_sentence("One two. Three four five.", 12) == "One two."
+    assert memory.cut_at_sentence("One two. Three four", 600) == "One two."
+    assert memory.cut_at_sentence('He said "go." Then left', 600) == 'He said "go."'
+    assert memory.cut_at_sentence("a b c d e f g h", 9) == "a b c..."
+    assert memory.cut_at_sentence("no end at all", 600) == "no end at all"
+    assert memory.cut_at_sentence("Version 4.5 is out.", 600) == "Version 4.5 is out."

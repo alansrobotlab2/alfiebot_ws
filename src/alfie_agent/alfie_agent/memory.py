@@ -22,11 +22,16 @@ tool is refused these paths. Reads go through ``vault_read``.
 The module therefore relies on ``tools.configure(vault_root)`` having been called
 by the node — no separate configuration step of its own.
 
-(Still deferred: recent-buffer consolidation, daily digests, and lloyd's
-heavier fact pipeline — entity resolution, contradiction handling, graph edges.)
+A fifth view bridges days: ``memory/digests/<YYYY-MM-DD>.md``, a few sentences
+per local day that the night job ``night_jobs/digest.py`` writes from that
+day's episode notes, and ``digest_preamble`` reads back at the start of every
+conversation (the recent window above only reaches 30 minutes back).
+
+(Still deferred: recent-buffer consolidation and lloyd's graph edges.)
 """
 import json
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timedelta, timezone
 
 from alfie_agent.tools import facts as fact_store
 from alfie_agent.tools import memory_tools
@@ -34,6 +39,10 @@ from alfie_agent.tools import vault
 
 _RECENT_PATH = "memory/recent.jsonl"
 _EPISODES_DIR = "memory/episodes"
+DIGESTS_DIR = "memory/digests"
+# A digest body's ceiling (characters): two of them, with their framing, are
+# read into every conversation's system prompt.
+DIGEST_MAX_CHARS = 600
 # File-size guard for the rolling recent log (NOT phase-2 consolidation — just a
 # bound so the injected-view source can't grow without limit).
 _RECENT_KEEP = 200
@@ -49,11 +58,19 @@ def fact_line(fact):
     return str(fact)
 
 
-def format_episode_note(ts, summary, facts):
-    """Render a permanent, QMD-indexable episode note."""
+def format_episode_note(ts, summary, facts, untrusted=False):
+    """Render a permanent, QMD-indexable episode note.
+
+    ``untrusted``: the conversation read a web page or a relayed answer; the
+    frontmatter says so (``untrusted: true``) and the day's digest leaves the
+    note out. Notes written before 2026-12-18 have no such line and count as
+    trusted.
+    """
     human = ts.strftime("%Y-%m-%d %H:%M")
-    lines = ["---", f"ts: {ts.isoformat()}", "kind: episode", "---",
-             f"# {human}", summary.strip() or "(no summary)"]
+    head = ["---", f"ts: {ts.isoformat()}", "kind: episode"]
+    if untrusted:
+        head.append("untrusted: true")
+    lines = head + ["---", f"# {human}", summary.strip() or "(no summary)"]
     for fact in facts:
         lines.append(f"Durable: {fact_line(fact)}")
     return "\n".join(lines) + "\n"
@@ -103,6 +120,104 @@ def render_preamble(chosen):
     return "\n".join(lines)
 
 
+_DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+_MONTHS = ("January", "February", "March", "April", "May", "June", "July",
+           "August", "September", "October", "November", "December")
+
+
+def day_label(day):
+    """'Tuesday 16 December' for a date (English whatever the locale)."""
+    return f"{_DAYS[day.weekday()]} {day.day} {_MONTHS[day.month - 1]}"
+
+
+def parse_note(text):
+    """``(meta, body)`` of a note with a ``---`` frontmatter of ``key: value``
+    lines; ``meta`` is None when the note has no closed frontmatter."""
+    lines = (text or "").splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None, text or ""
+    meta = {}
+    for i, line in enumerate(lines[1:], start=1):
+        if line.strip() == "---":
+            return meta, "\n".join(lines[i + 1:])
+        key, sep, value = line.partition(":")
+        if sep and key.strip():
+            meta[key.strip()] = value.strip()
+    return None, text
+
+
+_SENTENCE_END_RE = re.compile(r"[.!?](?=[\"')\]]*(?:\s|$))")
+
+
+def cut_at_sentence(text, limit):
+    """``text`` cut to at most ``limit`` characters at a sentence end.
+
+    Text that is short enough and ends a sentence is kept whole; otherwise
+    whatever follows the last sentence end within the limit goes (a reply cut
+    off by its token cap ends mid-sentence). One long sentence with no end
+    inside the limit is cut at a word and ends in '...'.
+    """
+    text = " ".join((text or "").split())
+    if len(text) <= limit and (not text or text.rstrip("\"')]").endswith((".", "!", "?"))):
+        return text
+    ends = [m.end() for m in _SENTENCE_END_RE.finditer(text) if m.end() <= limit]
+    if ends:
+        cut = text[:ends[-1]]
+        tail = text[ends[-1]:]
+        while tail[:1] in ("\"", "'", ")", "]") and len(cut) < limit:
+            cut, tail = cut + tail[0], tail[1:]
+        return cut.strip()
+    if len(text) <= limit:
+        return text
+    word = text[:max(limit - 3, 0)].rsplit(" ", 1)[0].rstrip(",;:- ")
+    return word + "..." if word else ""
+
+
+def read_digest(text):
+    """The body of a complete digest note, or None.
+
+    Complete = the frontmatter parses, says ``kind: digest`` and
+    ``status: complete``, and the body (less its heading) has text. A note
+    the night job was cut off writing, or one a person broke by hand, is not
+    read into a prompt.
+    """
+    meta, body = parse_note(text)
+    if not meta or meta.get("kind") != "digest" or meta.get("status") != "complete":
+        return None
+    body = " ".join(line.strip() for line in body.splitlines()
+                    if line.strip() and not line.lstrip().startswith("#"))
+    return body or None
+
+
+def render_digests(today, digests, max_chars=900, overnight=""):
+    """The earlier-days section: ``digests`` is ``[(date, body)]``, oldest
+    first, ``overnight`` the night pass's counts line. None when empty.
+
+    Held to ``max_chars`` in all: the newest day keeps the most, an older one
+    is cut at a sentence end to what is left, or dropped. Two full 600-char
+    digests would otherwise put 1,300 characters in front of every turn.
+    """
+    head = (f"What happened on earlier days, oldest first (today is "
+            f"{day_label(today)}); vault_search finds more:")
+    tail = ""
+    overnight = " ".join((overnight or "").split())
+    if overnight and not memory_tools.check_injection(overnight):
+        tail = "- Last night's memory work: " + cut_at_sentence(overnight, 200)
+    room = max_chars - len(head) - 1 - (len(tail) + 1 if tail else 0)
+    lines = []
+    for day, body in sorted(digests, reverse=True):
+        prefix = f"- {day_label(day)}: "
+        allowed = room - len(prefix)
+        cut = cut_at_sentence(body, allowed) if allowed >= 60 else ""
+        if not cut:
+            break
+        lines.insert(0, prefix + cut)
+        room -= len(prefix) + len(cut) + 1
+    if not lines and not tail:
+        return None
+    return "\n".join([head] + lines + ([tail] if tail else []))
+
+
 # --- vault-backed I/O ---------------------------------------------------------
 
 def _read_recent_entries():
@@ -143,6 +258,42 @@ def recent_preamble(now=None, window_min=30, max_items=5):
     return render_preamble(chosen)
 
 
+# How far back the earlier-days section looks: a digest older than this is
+# no longer "earlier days", and each day probed is one small file read.
+_DIGEST_LOOKBACK_DAYS = 7
+
+
+def digest_preamble(now=None, days=2, max_chars=900, overnight=""):
+    """The earlier-days section for the start of a conversation (or None).
+
+    The last ``days`` complete digests before today's local date (within a
+    week), oldest first, then ``overnight`` (the night pass's counts line)
+    when given. ``now``: an aware time in the robot's zone (its date is
+    "today"); default the system's local time. Called for every
+    conversation, so it reads at most a week of small files, asks no model,
+    and never raises: anything wrong gives None or fewer days. A body that
+    reads like an instruction (a hand edit, say) is skipped.
+    """
+    try:
+        now = now or datetime.now().astimezone()
+        today = now.date()
+        found = []
+        for back in range(1, _DIGEST_LOOKBACK_DAYS + 1):
+            if len(found) >= days:
+                break
+            day = today - timedelta(days=back)
+            res = vault.call_tool("vault_read",
+                                  {"path": f"{DIGESTS_DIR}/{day.isoformat()}.md"})
+            if not isinstance(res, dict) or "error" in res:
+                continue
+            body = read_digest(res.get("text") or "")
+            if body and not memory_tools.check_injection(body):
+                found.append((day, body))
+        return render_digests(today, found, max_chars=max_chars, overnight=overnight)
+    except Exception:   # noqa: BLE001 - a conversation must start regardless
+        return None
+
+
 # What is kept of a summary that reads like an instruction to the model.
 WITHHELD = "A conversation whose summary was left out because it read like an instruction."
 
@@ -178,7 +329,7 @@ def record_episode(turns, summarize_fn, now=None, *, speakers=(), untrusted=Fals
         f for f in facts if not memory_tools.check_injection(fact_line(f))]
     stamp = now.strftime("%Y-%m-%d-%H%M%S")
     note = f"{_EPISODES_DIR}/{stamp}.md"
-    vault.write(note, format_episode_note(now, summary, facts))
+    vault.write(note, format_episode_note(now, summary, facts, untrusted=untrusted))
     _append_recent({"ts": now.isoformat(), "summary": summary,
                     "facts": [fact_line(f) for f in facts]})
     filed = 0
