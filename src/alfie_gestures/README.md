@@ -80,6 +80,13 @@ off; both nodes read the file again whenever it changes:
 `salute` from `hanging`, seconds to the first key: 1.0 joint by joint, 1.5 at
 `hand_line: 0.5`, 2.2 at `1`; with `brisk` 0.7, 1.1 and 1.6.
 
+Measured on the robot (2026-12-18): the arms follow the command 0.2-0.35 s
+behind, without overshoot, and the hand stays within about 5 cm of the planned
+line. `brisk` gets the hand to the first pose only about 0.25 s sooner than
+`smooth`, because the servos fall further behind it. From `hanging` the hand
+went 41-45 cm out in front joint by joint, 32-37 cm at `hand_line: 0.5`, and
+no further than the pose itself (18-27 cm) on the line.
+
 A straightened move that would collide is planned again at half the strength,
 then joint by joint, the lead-in and the return each on their own
 (`trajectory.plan`). The moves that can't wait (the catch, the back watch, a
