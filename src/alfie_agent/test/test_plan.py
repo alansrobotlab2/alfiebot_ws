@@ -133,6 +133,46 @@ def test_kitchen_and_back(tmp_path):
     assert a.said == ["I'm in the kitchen.", "I'm back."]
 
 
+GREET = ['go to the kitchen', 'say Merry Christmas', 'come back here to the office']
+
+
+@pytest.mark.parametrize('calls', [
+    # what the model wrote on 2026-12-18, when he never said it and stayed there
+    [call('plan', action='set', steps=GREET), call('plan', action='status')],
+    [call('skill', name='come_back', args={'destination': 'office'})],
+    [call('skill', name='go_back', args={})],
+    [call('skill', name='go_to_place', args={'place': 'office'})],
+    [call('gesture', name='wave')]])
+def test_words_and_the_next_step_in_one_breath(tmp_path, calls):
+    script = Script({'kitchen': go('kitchen'), 'come back': go('office'), 'merry': [
+        "Merry Christmas! <g:wave>\n\nNow I'll head back." + calls[0], *calls[1:],
+        "I've said it."]})
+    a = Agent(tmp_path, script)
+    a.ask('', GREET)
+    assert a.wait()
+    assert a.said == ["I'm in the kitchen.", "Merry Christmas! Now I'll head back.",
+                      "I'm in the office."]
+    assert a.house.goals == [KITCHEN, OFFICE]
+    assert len(script.asked) == 3                      # one turn each, none to put it right
+
+
+def test_setting_off_before_it_is_said_is_refused(tmp_path):
+    a = Agent(tmp_path, Script({'kitchen': go('kitchen'), 'come back': BACK,
+                                'merry': [BACK, 'Merry Christmas!']}))
+    a.ask('', GREET)
+    assert a.wait()
+    assert a.said == ["I'm in the kitchen.", 'Merry Christmas!', "I'm back."]
+    assert a.house.goals == [KITCHEN, OFFICE]
+
+
+def test_going_to_whom_he_tells_is_not_the_next_step():
+    p = plans.Plan(['tell Sam dinner is ready', 'come back to the office'])
+    assert not p.moves_on(0, 'skill', {'name': 'deliver_message', 'args': {'who': 'Sam'}})
+    assert not p.moves_on(0, 'skill', {'name': 'go_to_place', 'args': {'place': 'lounge'}})
+    assert p.moves_on(0, 'skill', {'name': 'go_to_place', 'args': {'place': 'office'}})
+    assert not p.moves_on(1, 'skill', {'name': 'go_back', 'args': {}})
+
+
 def test_back_is_where_the_plan_began_not_the_last_errand(tmp_path):
     a = Agent(tmp_path, Script({'kitchen': go('kitchen'), 'lounge': go('lounge'),
                                 'come back': BACK}))
@@ -248,12 +288,14 @@ def test_a_failed_step_is_tried_again_then_skipped(tmp_path):
 
 
 def test_giving_up_says_what_was_left(tmp_path):
-    a = Agent(tmp_path, Script({'lounge': go('lounge'), 'failed': 'Hm.'}))   # never chooses
+    a = Agent(tmp_path, Script({'lounge': go('lounge'),                     # never chooses
+                                'failed': 'Step 1 failed because go_to_place'}))
     a.house.blocked = {LOUNGE}
     a.ask('', ['go to the lounge', 'come back'])
     assert a.wait()
     event = a.body.activity()['recent'][-1]['text']
     assert 'ended early' in event and 'come back' in event
+    assert 'come back' in a.said[-1] and not any('Step 1' in x for x in a.said)
 
 
 def test_giving_up_in_his_own_words(tmp_path):

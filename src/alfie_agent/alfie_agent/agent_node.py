@@ -1733,6 +1733,18 @@ class AgentNode(Node):
         self._step_turn = my_turn
         self.publish_generating(True)
         turn, transcript = plans.Turn(), {}
+        # A step that only says something is done once its words are written,
+        # also when the model goes straight on to the next step in the same
+        # breath. "Merry Christmas!" with a call to plan, then go_back, was
+        # thrown away and the step failed for go_back's error (2026-12-18).
+        step = None if deciding else plan.current()[0]
+        speaks = step is not None and plan.speaks(step)
+        words, said = [''], threading.Event()
+
+        def trace(ev, **f):
+            if ev == 'gen' and f.get('raw'):
+                words[0] = harness.strip_markup(f['raw']) or words[0]
+            self.planlog.event(ev, turn=my_turn, **f)
         try:
             seeing = self._seeing_line(*self._in_view(), *self._pets_in_view())
             context = self.prefetcher.skills_for(match_on) if match_on else ''
@@ -1741,6 +1753,13 @@ class AgentNode(Node):
             with self.body.plan_step() as now:
                 def call_tool(name, args):
                     args = args or {}
+                    if speaks and (name == 'plan' or plan.moves_on(step, name, args)):
+                        if words[0]:
+                            said.set()
+                            return {'ok': True, 'result': 'said; the next step comes by itself'}
+                        if name != 'plan':
+                            return {'error': 'that is the step after this one, which comes by '
+                                             'itself: now only say what this step asks'}
                     if deciding != (name == 'plan'):
                         return {'error': 'call plan with action retry, skip or cancel'
                                 if deciding else
@@ -1751,6 +1770,8 @@ class AgentNode(Node):
                     res = tools.call_tool(name, args)
                     turn.calls.append((name, args, res))
                     turn.outside = turn.outside or name in tools.TAINTING_TOOLS
+                    if speaks and name == 'gesture' and words[0]:
+                        said.set()       # "Merry Christmas!" and a wave: that was it
                     return res
                 reply = harness.run_turn(
                     text, [], system_prompt=self.system_prompt, llm=self.llm,
@@ -1758,6 +1779,7 @@ class AgentNode(Node):
                     # Once the step moves him its turn is over.
                     # (When he gives up he still says why.)
                     is_current=lambda: (self._is_current(my_turn) and now.task is None
+                                        and not said.is_set()
                                         and (deciding or plan.ended is None)),
                     logger=self.get_logger().info,
                     max_tool_iters=2 if deciding else self.max_tool_iters,
@@ -1765,8 +1787,10 @@ class AgentNode(Node):
                     tools=self._tool_specs, tainted=tainted, transcript=transcript,
                     # Nobody is waiting to hear it: a live turn goes first.
                     priority=STEP,
-                    trace=lambda ev, **f: self.planlog.event(ev, turn=my_turn, **f))
+                    trace=trace)
                 turn.task = now.task
+                if said.is_set():
+                    reply = words[0]
         finally:
             self._step_turn = 0
             if self._is_current(my_turn):

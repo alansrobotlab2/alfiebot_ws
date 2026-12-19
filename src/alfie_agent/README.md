@@ -1100,11 +1100,16 @@ asked to go to the kitchen and come back, and stopped in the kitchen.
   with every tool, the skills that match *that step*, and what the earlier
   steps found. A step that moves him lasts until the movement ends; "wait two
   minutes" needs no model. A turn costs about 2 to 4 s between steps.
+- **A step that only says something** is done once its words are written. If the
+  model sets off on the next step in the same turn, the words are said, that
+  call is not run and the next step gets its own turn.
 - **Several things in one request.** When a request reads like several commands
   (`plan.cue`), its message says so. The model still decides: one skill may do
   all of it (`look_for` comes back and reports by itself).
 - **A step that fails** gets a turn in which the model tries it again (once),
-  skips it, or gives up and says so. Giving up leaves him where he is.
+  skips it, or gives up and says so. Giving up leaves him where he is. If it
+  makes no choice the plan ends, and he says what he left undone, not what the
+  model wrote.
 - **Changing it.** The plan is in every turn's message while it runs, so "where
   are you up to?", "skip the lounge" and "after that, go to the office" work.
   Someone talking restarts the step being thought about, not the plan.

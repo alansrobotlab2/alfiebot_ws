@@ -294,6 +294,8 @@ WALK = [
      ["lounge", "kitchen", "office"], [], []),
     ("Go to the family room, tell Danny dinner is ready, check the front door, then "
      "come back here.", [], ["family room", "front door", "office"], ["dinner"], []),
+    ("go to the kitchen, say Merry Christmas, and then come back here to the office.", [],
+     ["kitchen", "office"], ["merry christmas"], ["plan", "step"]),
     ("Go to the lounge, wait five seconds and then go to the kitchen.", [],
      ["lounge", "kitchen"], [], []),
     ("Go see if Danny is in the family room, then go to the lounge and then come back.", [],

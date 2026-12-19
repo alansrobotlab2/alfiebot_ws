@@ -205,6 +205,25 @@ class Plan:
         with self._lock:
             return sum(s["state"] in ("todo", "doing", "failed") for s in self.steps) == 1
 
+    def speaks(self, i):
+        """Step ``i`` is something to say: words alone can do it."""
+        with self._lock:
+            return first_verb(self.steps[i]["text"]) in _SAYS
+
+    def moves_on(self, i, name, args):
+        """A tool call made in step ``i``, which only says something, that sets
+        off on the step after it: go_back for "come back" in "say hello"."""
+        with self._lock:
+            after = self.steps[i + 1] if i + 1 < len(self.steps) else None
+            if name != "skill" or after is None or after["state"] != "todo" \
+                    or not self.speaks(i) or first_verb(after["text"]) not in _MOVES:
+                return False
+            if str(args.get("name") or "").lower().split("_")[0] not in _MOVES:
+                return False
+            inner = args.get("args") if isinstance(args.get("args"), dict) else args
+            place = str(inner.get("place") or "").lower()
+            return place in after["text"].lower()      # "tell Sam": the way to Sam is not it
+
     # --- changing it --------------------------------------------------------------
 
     def begin(self, i):
@@ -377,7 +396,9 @@ def judge(text, turn):
     """(ok, result) of a step whose turn started no movement: done when a tool
     that could do it worked (an extra call that failed doesn't undo it)."""
     verb = first_verb(text)
-    did = [(name, res) for name, _, res in turn.calls if name not in _ASIDE]
+    # The words are the step: a gesture that went with them may fail.
+    aside = _ASIDE | {"gesture"} if verb in _SAYS and turn.reply else _ASIDE
+    did = [(name, res) for name, _, res in turn.calls if name not in aside]
     errors = [res["error"] for _, res in did if isinstance(res, dict) and res.get("error")]
     worked = [res for name, res in did if not (isinstance(res, dict) and res.get("error"))
               and (name in _MOVERS or verb not in _MOVES)]
@@ -452,8 +473,12 @@ class PlanRunner:
         turn = act.turn(failed_message(plan, i), "", deciding=True)
         if turn is None:
             return                                # someone spoke: ask again after
-        if s["state"] == "failed":
-            plan.end(f"step {i + 1} failed")      # no choice made
+        reply = turn.reply
+        if s["state"] == "failed" and plan.ended is None:
+            # No choice made: what it wrote instead is it thinking aloud about
+            # steps and tools (50 s of it spoken on 2026-12-18), not an answer.
+            plan.end(f"step {i + 1} failed")
+            reply = ""
         act.log(f"after the failure: {plan.ended or s['state']}")
-        if turn.reply or plan.ended:
-            act.say(turn.reply or ended_line(plan))
+        if reply or plan.ended:
+            act.say(reply or ended_line(plan))
