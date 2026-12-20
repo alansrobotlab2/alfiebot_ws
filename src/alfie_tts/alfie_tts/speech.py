@@ -77,11 +77,11 @@ from alfie_msgs.msg import Speaking
 # of the PulseAudio sink all sound goes to. Match by name (the sink name carries
 # a unit-specific serial and the ALSA card index is not stable across replugs).
 #
-# A USB speaker stands in since 2026-12-16, when the reSpeaker XVF3800's speaker
-# amp died. Set this back to 'respeaker' once the board is replaced: its AEC only
+# A USB speaker stands in since 2026-12-16 (this one since 2026-12-19): the reSpeaker's
+# speaker amp died. Set this back to 'respeaker' once the board is replaced: its AEC only
 # cancels what is played through the board itself, so with any other speaker the
 # mics hear Alfie's own voice.
-SPEAKER_DEFAULT = 'usb-generic_usb2.0_device'
+SPEAKER_DEFAULT = 'usb-jieli_technology'
 # Default of the `speaker_volume` parameter: the sink volume (%) that a request
 # at volume 100 plays at. 100 was far too loud on the USB speaker; the reSpeaker
 # needs 100.
