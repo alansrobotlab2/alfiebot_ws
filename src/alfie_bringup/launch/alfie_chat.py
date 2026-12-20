@@ -46,6 +46,7 @@ def generate_launch_description():
                    # the two together.
                    parameters=[{'prefix_cache_recycling_seqs': 2,
                                 'fork_recycled': True,
+                                'tokenize_cache': True,
                                 'max_history_size': 4}],
                    gpu_tier='llm'),
 

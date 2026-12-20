@@ -116,6 +116,14 @@ class MLCLLMServeNode(Node):
         # Pair with the agent's faithful_history / warm_episode parameters.
         self.fork_recycled = bool(
             self.declare_parameter('fork_recycled', False).value)
+        # 2026-12-20: every request carries the whole conversation and the server
+        # tokenized all of it again, 16 ms of a 157 ms first token with the 21 KB
+        # system prompt. tokenize_cache keeps the token ids of each message
+        # (MLC_TOKENIZE_CACHE in ~/mlc-llm, serve/tokenize_cache.py); the ids are
+        # the same ones, checked on every prompt in the conversation logs. Needs
+        # an mlc-llm checkout from 2026-12-20 or later; an older one ignores it.
+        self.tokenize_cache = bool(
+            self.declare_parameter('tokenize_cache', False).value)
         self.gpu_memory_utilization = float(
             self.declare_parameter('gpu_memory_utilization', 0.5).value)
         # How long the server gets to answer /v1/models before we call it hung.
@@ -170,6 +178,7 @@ class MLCLLMServeNode(Node):
         return (
             f'cd {self.mlc_dir} && source .envrc.local && '
             f'MLC_PREFIX_CACHE_FORK_RECYCLED={1 if self.fork_recycled else 0} '
+            f'MLC_TOKENIZE_CACHE={1 if self.tokenize_cache else 0} '
             f'exec .venv/bin/python -m mlc_llm serve {self.model} '
             f'--model-lib {self.model_lib} --device {self.device} '
             f'--mode {self.mode} --host {self.host} --port {self.port} '
