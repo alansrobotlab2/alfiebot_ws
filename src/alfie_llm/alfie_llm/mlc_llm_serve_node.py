@@ -124,6 +124,15 @@ class MLCLLMServeNode(Node):
         # an mlc-llm checkout from 2026-12-20 or later; an older one ignores it.
         self.tokenize_cache = bool(
             self.declare_parameter('tokenize_cache', False).value)
+        # 2026-12-20: the engine allocated its small GPU input buffers again on
+        # every step and freed them after the forward, and that free waits for the
+        # GPU: the sampler was queued late and the forward's last layers ran
+        # slower meanwhile. reuse_input_buffers keeps the buffers
+        # (MLC_REUSE_INPUT_BUFFERS in ~/mlc-llm, cpp/serve/function_table.cc):
+        # 0.7 ms a token and 5 ms off the first token, same replies. Needs an
+        # mlc-llm engine built 2026-12-20 or later; an older one ignores it.
+        self.reuse_input_buffers = bool(
+            self.declare_parameter('reuse_input_buffers', False).value)
         self.gpu_memory_utilization = float(
             self.declare_parameter('gpu_memory_utilization', 0.5).value)
         # How long the server gets to answer /v1/models before we call it hung.
@@ -179,6 +188,7 @@ class MLCLLMServeNode(Node):
             f'cd {self.mlc_dir} && source .envrc.local && '
             f'MLC_PREFIX_CACHE_FORK_RECYCLED={1 if self.fork_recycled else 0} '
             f'MLC_TOKENIZE_CACHE={1 if self.tokenize_cache else 0} '
+            f'MLC_REUSE_INPUT_BUFFERS={1 if self.reuse_input_buffers else 0} '
             f'exec .venv/bin/python -m mlc_llm serve {self.model} '
             f'--model-lib {self.model_lib} --device {self.device} '
             f'--mode {self.mode} --host {self.host} --port {self.port} '

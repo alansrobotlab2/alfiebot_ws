@@ -71,6 +71,7 @@ def generate_launch_description():
                          'prefix_cache_recycling_seqs': 2,
                          'fork_recycled': True,
                          'tokenize_cache': True,
+                         'reuse_input_buffers': True,
                          'max_history_size': 4}],
             # GPU share while other models are busy (alfie_bringup/gpu_priority.py).
             # The node starts the server as a child, which inherits this.

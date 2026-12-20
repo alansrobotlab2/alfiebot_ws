@@ -43,7 +43,8 @@ The node runs, in a bash child:
 
 ```bash
 cd ~/mlc-llm && source .envrc.local && \
-MLC_PREFIX_CACHE_FORK_RECYCLED=<0|1> exec .venv/bin/python -m mlc_llm serve <model> \
+MLC_PREFIX_CACHE_FORK_RECYCLED=<0|1> MLC_TOKENIZE_CACHE=<0|1> MLC_REUSE_INPUT_BUFFERS=<0|1> \
+  exec .venv/bin/python -m mlc_llm serve <model> \
   --model-lib <model_lib> --device cuda:0 --mode interactive --host 127.0.0.1 --port 8000 \
   --enable-debug --overrides "context_window_size=...;max_history_size=...;max_num_sequence=...;prefix_cache_max_num_recycling_seqs=...;gpu_memory_utilization=..."
 ```
@@ -83,6 +84,7 @@ problem and its history: [mlc_prefix_cache_problem_statement.md](mlc_prefix_cach
 | `prefix_cache_recycling_seqs` | 2 | Keeps the last two turns' sequences so the next turn continues one of them, also when the last one no longer matches the history. Needs an mlc-llm engine built 2026-12-17 or later |
 | `fork_recycled` | true | That continuation is a fork, so a turn cut off by a barge-in does not take the conversation's cache with it. Needs `max_num_sequence + prefix_cache_recycling_seqs >= 3` |
 | `tokenize_cache` | true | The server keeps the token ids of each message instead of tokenizing the whole conversation again on every request: 16 ms off the first token with the 21 KB system prompt. Same ids. Needs an mlc-llm checkout from 2026-12-20 or later |
+| `reuse_input_buffers` | true | The engine keeps its small GPU input buffers instead of allocating and freeing them on every step; the free waited for the GPU. 0.7 ms a token and 5 ms off the first token, same replies. Needs an mlc-llm engine built 2026-12-20 or later |
 | `max_history_size` | 4 | Size of the rollback ring, about 61 MB per step for each of the 4 slots. 4 is enough only with the agent's `pin_prefix_only`; the older `[system, 'hi']` pin needs 16 |
 
 These pair with the agent's `faithful_history`, `warm_episode` and
@@ -116,6 +118,7 @@ Read once at start. Relative paths are under `mlc_dir`.
 | `prefix_cache_recycling_seqs` | 0 | Bringup: 2 |
 | `fork_recycled` | false | Bringup: true. Sets `MLC_PREFIX_CACHE_FORK_RECYCLED` for the server |
 | `tokenize_cache` | false | Bringup: true. Sets `MLC_TOKENIZE_CACHE` for the server |
+| `reuse_input_buffers` | false | Bringup: true. Sets `MLC_REUSE_INPUT_BUFFERS` for the server |
 | `max_history_size` | 16 | Bringup: 4 |
 | `gpu_memory_utilization` | 0.5 | Fraction of GPU memory for the server's pool |
 | `ready_timeout` | 300.0 | Seconds for `/v1/models` to first answer before the node gives up and exits |
