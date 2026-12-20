@@ -83,9 +83,9 @@ from alfie_msgs.msg import Speaking
 # mics hear Alfie's own voice.
 SPEAKER_DEFAULT = 'usb-jieli_technology'
 # Default of the `speaker_volume` parameter: the sink volume (%) that a request
-# at volume 100 plays at. 100 was far too loud on the USB speaker; the reSpeaker
-# needs 100.
-SPEAKER_VOLUME_DEFAULT = 40
+# at volume 100 plays at. 70 suits the Jieli USB speaker (software volume, see
+# config/51-alfie-speaker.lua); the reSpeaker needs 100.
+SPEAKER_VOLUME_DEFAULT = 70
 
 # PortAudio device to play through, in order of preference. We must open the
 # sound server explicitly: ALSA's `default` on this Jetson is the Tegra APE

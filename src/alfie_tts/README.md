@@ -95,6 +95,16 @@ present but has no sink for 6 s, it cycles the card's profile (off, then
 is written through PortAudio's `pipewire` (or `pulse`) device: ALSA's default on
 the Jetson is the Tegra APE card, which never reaches the speaker.
 
+The current speaker (Jieli, since 2026-12-19) offers a hardware volume control but
+ignores it, so it always played at full level. `config/51-alfie-speaker.lua` makes
+PipeWire scale the audio in software for it. It is installed by hand:
+
+```bash
+mkdir -p ~/.config/wireplumber/main.lua.d
+cp src/alfie_tts/config/51-alfie-speaker.lua ~/.config/wireplumber/main.lua.d/
+systemctl --user restart wireplumber
+```
+
 Since 2026-12-16 the speaker is a USB one: the reSpeaker's own speaker amp died.
 To go back once the board is replaced, set `SPEAKER_DEFAULT` in `speech.py` to
 `respeaker`, rebuild and `alfie restart audio`. Until then the reSpeaker's echo
@@ -110,8 +120,8 @@ set live: `ros2 param set /alfie/tts_node speaker_volume 30`.
 
 | Param | Default | |
 |---|---|---|
-| `speaker` | `usb-generic_usb2.0_device` | Part of the name of the sink to play through (case-insensitive); see `pactl list sinks short` |
-| `speaker_volume` | 40 | Sink volume (%) that a request at volume 100 plays at; beeps and startup sounds use it too |
+| `speaker` | `usb-jieli_technology` | Part of the name of the sink to play through (case-insensitive); see `pactl list sinks short` |
+| `speaker_volume` | 70 | Sink volume (%) that a request at volume 100 plays at; beeps and startup sounds use it too |
 | `libra_voice` | `sam` | nina, sofia, aliya, maya, omar, jon, bob, sam. Bringup: `tts_voice` launch argument |
 | `libra_style` | `''` | Default style for requests that set none (`''` = the voice's normal read) |
 | `libra_tempo` | 1.10 | sox `tempo -s` factor; 1.0 = off |
