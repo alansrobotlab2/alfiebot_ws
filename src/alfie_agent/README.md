@@ -140,7 +140,8 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
   - `robot.py` — `robot_status`, `turn_head`, `gesture`, `timer`, `skill`,
     `skill_list`, `noticed`, `task`, backed by **`body.py`** and **`skills/`** (see
     [Body tools](#body-tools) and [Skills](#skills)).
-  - `weather.py` — `weather` via Open-Meteo (no key).
+  - `weather.py` — `weather` via Open-Meteo (no key): now, today, tonight
+    (low, wind, gusts, rain) and tomorrow.
   - `web.py` — `web_search` (DuckDuckGo via `ddgs`) and `web_fetch`
     (trafilatura), voice-sized (see [Web and lloyd](#web-and-lloyd)).
   - `lloyd.py` — `ask_lloyd`: relay a request to lloyd's agent API.
@@ -1356,8 +1357,11 @@ mistake there is logged and left out). The same file takes
 
 ## Web and lloyd
 
-- **`web_search(query)`** — top 3 DuckDuckGo results (title, URL, 300-char
-  snippet); about 2–3 s.
+- **`web_search(query)`** — top 3 results (title, URL, 300-char snippet) from
+  public search engines through `ddgs`; about 2–3 s, tried twice. Not dependable:
+  most engines refuse programs (2026-12-18: 429, 403 or a captcha from all but
+  Yahoo and Wikipedia, and Yahoo every other time). A search API with a key would
+  be.
 - **`web_fetch(url, question?)`** — trafilatura text of the page, cut to the
   ~1500-character window covering the most question words; under 1 s for a
   typical page. Only `http(s)`, and **every redirect hop must resolve to a

@@ -1,8 +1,10 @@
 """
 web — web search and page fetch, ported (voice-sized) from lloyd's http_tools.py.
 
-  * ``web_search(query)`` — DuckDuckGo via ``ddgs`` (no API key), the top 3
-    results as title / url / snippet. Often enough to answer from directly.
+  * ``web_search(query)`` — public search engines via ``ddgs`` (no API key), the
+    top 3 results as title / url / snippet. Often enough to answer from
+    directly. Most of those engines turn programs away (on 2026-12-18 only
+    Yahoo's gave results, about every second time), so it is tried twice.
   * ``web_fetch(url, question?)`` — GET the page and extract its readable text
     with trafilatura (lloyd's extractor), then return only the ~1500 characters
     most relevant to ``question`` (lloyd returns up to 50 KB; every character
@@ -46,11 +48,18 @@ def _web_search(params):
         return _err("query is required")
     try:
         from ddgs import DDGS
-        raw = list(DDGS(timeout=6).text(query, max_results=_RESULTS))
     except ImportError:
         return _err("web search isn't installed (pip: ddgs).")
-    except Exception as e:
-        return _err(f"web search failed: {type(e).__name__}")
+    raw = []
+    for left in (1, 0):
+        try:
+            raw = list(DDGS(timeout=6).text(query, max_results=_RESULTS))
+            break
+        except Exception as e:
+            # ddgs says "No results found" when every engine refused, too.
+            if not left:
+                return _err("web search failed: the search engines gave no answer "
+                            f"({type(e).__name__}: {str(e)[:100]})")
     if not raw:
         return {"query": query, "results": [], "note": "no results"}
     return {"query": query, "results": [

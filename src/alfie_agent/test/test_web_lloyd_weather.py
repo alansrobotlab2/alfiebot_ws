@@ -46,6 +46,17 @@ def test_search_shapes_results():
     assert r["results"] == [{"title": "T", "url": "https://x", "snippet": "b" * 300}]
 
 
+def test_search_is_tried_twice_and_then_says_why():
+    hit = [{"title": "T", "href": "https://x", "body": "b"}]
+    fake = mock.Mock()
+    with mock.patch.dict("sys.modules", {"ddgs": mock.Mock(DDGS=fake)}):
+        fake.return_value.text.side_effect = [RuntimeError("No results found."), hit]
+        assert web.call_tool("web_search", {"query": "q"})["results"][0]["url"] == "https://x"
+        fake.return_value.text.side_effect = RuntimeError("No results found.")
+        assert "No results found." in web.call_tool("web_search", {"query": "q"})["error"]
+    assert fake.return_value.text.call_count == 4
+
+
 # --- lloyd ------------------------------------------------------------------------
 
 def test_parse_sse_events():
@@ -90,9 +101,40 @@ def test_ask_lloyd_unconfigured_and_refused():
 
 # --- weather ----------------------------------------------------------------------
 
-def test_weather_needs_a_place():
+@pytest.mark.parametrize("place", ["", "home", "Here", "my house"])
+def test_weather_needs_a_place(place):
+    """The geocoder takes "home" for Homyel, Belarus."""
     weather.configure(home="")
-    assert "home location" in weather.call_tool("weather", {})["error"]
+    with mock.patch.object(weather.requests, "get") as get:
+        assert "which city" in weather.call_tool("weather", {"place": place})["error"]
+    assert not get.called
+
+
+def test_weather_asks_again_when_a_connection_hangs():
+    ok = mock.Mock(**{"json.return_value": {"results": []}})
+    hang = weather.requests.exceptions.ReadTimeout()
+    with mock.patch.object(weather.requests, "get", side_effect=[hang, ok]):
+        assert weather._get("u", {}) == {"results": []}
+    weather.configure(home="Nowhere")
+    with mock.patch.object(weather.requests, "get", side_effect=hang) as get:
+        assert "ReadTimeout" in weather.call_tool("weather", {})["error"]
+    assert get.call_count == 2
+
+
+@pytest.mark.parametrize("now, low, wind", [
+    ("2026-12-18T10:15", 20, 43),       # this evening's 18:00 to tomorrow's 8:00
+    ("2026-12-18T21:15", 20, 43), ("2026-12-18T02:30", 2, 8)])
+def test_tonight_is_this_evening_to_eight_in_the_morning(now, low, wind):
+    times = [f"2026-12-{d}T{h:02}:00" for d in (18, 19) for h in range(24)]
+    hourly = {"time": times, "precipitation_probability": [None] + [5] * 47,
+              # hour 0..47; tomorrow's 24..32 are the coldest of the coming night
+              "temperature_2m": [i if i < 24 else i - 4 for i in range(48)],
+              "wind_speed_10m": [i if i <= 32 else 90 for i in range(48)],
+              "wind_gusts_10m": [i + 11 for i in range(48)]}
+    hourly["temperature_2m"][18:24] = [30] * 6
+    got = weather._tonight({"current": {"time": now}, "hourly": hourly}, "F", "mph")
+    assert got == {"low": f"{low}F", "strongest_wind": f"{wind - 11 if wind > 8 else 8} mph",
+                   "strongest_gusts": f"{wind if wind > 8 else 19} mph", "chance_of_rain": "5%"}
 
 
 def test_weather_formats_forecast():

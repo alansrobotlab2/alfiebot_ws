@@ -2,16 +2,24 @@
 weather — current conditions and a short forecast via Open-Meteo (no API key).
 
 Two GETs: Open-Meteo's geocoder turns a place name into coordinates (cached),
-then the forecast API returns current conditions plus today and tomorrow. With no
-place given, ``configure(home=...)`` (the ``weather_location`` ROS param) is used.
+then the forecast API returns current conditions plus today, tonight (hourly,
+up to 8 in the morning) and tomorrow. With no place given, or "home", "here",
+``configure(home=...)`` (the ``weather_location`` ROS param) is used.
 Units follow ``configure(units=...)``: "fahrenheit" (default, with mph) or
 "celsius" (with km/h). A failure is a clean ``{"error": ...}``.
 """
+from datetime import datetime, timedelta
+
 import requests
 
 _GEO_URL = "https://geocoding-api.open-meteo.com/v1/search"
 _FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 _TIMEOUT = (3, 6)
+_TRIES = 2          # about 1 request in 17 never got an answer (2026-12-18)
+# Words for where he lives, not places: the geocoder takes "home" for Homyel,
+# Belarus.
+_HERE = {"home", "here", "my home", "our home", "my house", "our house", "the house",
+         "house", "outside", "my location", "current location", "local", "nearby"}
 
 _home = ""
 _units = "fahrenheit"
@@ -40,6 +48,18 @@ def _err(msg):
     return {"error": msg}
 
 
+def _get(url, params):
+    """GET as JSON, once more on a fresh connection when the first one hangs."""
+    for left in reversed(range(_TRIES)):
+        try:
+            r = requests.get(url, params=params, timeout=_TIMEOUT)
+            r.raise_for_status()
+            return r.json()
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+            if not left:
+                raise
+
+
 def _splits(place):
     """(name, hint) candidates: "Portland, Oregon" -> ("Portland", "Oregon");
     without a comma, "Portland Oregon" tries the whole string, then each split
@@ -58,10 +78,8 @@ def _geocode(place):
         return _geo_cache[key]
     top = None
     for name, hint in _splits(place):
-        r = requests.get(_GEO_URL, params={"name": name, "count": 10,
-                                           "language": "en"}, timeout=_TIMEOUT)
-        r.raise_for_status()
-        rows = r.json().get("results") or []
+        rows = _get(_GEO_URL, {"name": name, "count": 10,
+                               "language": "en"}).get("results") or []
         hint = hint.lower()
         if hint:
             rows = [x for x in rows if hint in " ".join(
@@ -77,27 +95,57 @@ def _geocode(place):
     return loc
 
 
+def _tonight(data, deg, speed):
+    """What the hours from 18:00 (or from now) to 8 in the morning bring; None
+    without hourly data."""
+    hours, cur = data.get("hourly") or {}, data.get("current") or {}
+    try:
+        now = datetime.fromisoformat(cur["time"])
+        start = now.replace(hour=18, minute=0)
+        end = now.replace(hour=8, minute=0)
+        if now.hour < 8:
+            start = now                 # still the same night
+        else:
+            end += timedelta(days=1)
+        start = max(start, now).replace(minute=0)
+        at = [i for i, t in enumerate(hours["time"])
+              if start <= datetime.fromisoformat(t) <= end]
+
+        def top(name, pick=max):
+            return round(pick(hours[name][i] for i in at if hours[name][i] is not None))
+        return {"low": f"{top('temperature_2m', min)}{deg}",
+                "strongest_wind": f"{top('wind_speed_10m')} {speed}",
+                "strongest_gusts": f"{top('wind_gusts_10m')} {speed}",
+                "chance_of_rain": f"{top('precipitation_probability')}%"}
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+
+
 def _weather(params):
-    place = (params.get("place") or "").strip() or _home
+    place = (params.get("place") or "").strip()
+    if not place or place.lower().strip(" .") in _HERE:
+        place = _home
     if not place:
-        return _err("I don't have a home location set; ask which city.")
+        return _err("I don't know which town I live in. Ask them which city, then call "
+                    "weather again with that place.")
     try:
         loc = _geocode(place)
         if loc is None:
             return _err(f"I couldn't find a place called {place}.")
         imperial = _units == "fahrenheit"
-        r = requests.get(_FORECAST_URL, params={
+        speed = "mph" if imperial else "km/h"
+        data = _get(_FORECAST_URL, {
             "latitude": loc["lat"], "longitude": loc["lon"],
             "current": "temperature_2m,apparent_temperature,weather_code,"
                        "wind_speed_10m,precipitation",
             "daily": "weather_code,temperature_2m_max,temperature_2m_min,"
                      "precipitation_probability_max",
+            "hourly": "temperature_2m,wind_speed_10m,wind_gusts_10m,"
+                      "precipitation_probability",
             "timezone": "auto", "forecast_days": 2,
             "temperature_unit": _units,
             "wind_speed_unit": "mph" if imperial else "kmh",
-        }, timeout=_TIMEOUT)
-        r.raise_for_status()
-        data = r.json()
+        })
     except requests.exceptions.RequestException as e:
         return _err(f"the weather service isn't reachable ({type(e).__name__}).")
     cur, day = data.get("current", {}), data.get("daily", {})
@@ -108,14 +156,16 @@ def _weather(params):
                 "high": f"{round(day['temperature_2m_max'][i])}{deg}",
                 "low": f"{round(day['temperature_2m_min'][i])}{deg}",
                 "chance_of_rain": f"{day['precipitation_probability_max'][i]}%"}
+    tonight = _tonight(data, deg, speed)
     try:
         return {
             "place": loc["name"],
             "now": {"conditions": _WMO.get(cur.get("weather_code"), "unknown"),
                     "temperature": f"{round(cur['temperature_2m'])}{deg}",
                     "feels_like": f"{round(cur['apparent_temperature'])}{deg}",
-                    "wind": f"{round(cur['wind_speed_10m'])} {'mph' if imperial else 'km/h'}"},
+                    "wind": f"{round(cur['wind_speed_10m'])} {speed}"},
             "today": daily(0),
+            **({"tonight": tonight} if tonight else {}),
             "tomorrow": daily(1),
         }
     except (KeyError, IndexError, TypeError):
@@ -125,8 +175,8 @@ def _weather(params):
 _TOOLS = [
     {
         "name": "weather",
-        "description": "Current weather and today/tomorrow forecast for a place "
-                       "(defaults to home).",
+        "description": "Current weather and the forecast for today, tonight (low, "
+                       "wind, rain) and tomorrow. Leave place out for home.",
         "parameters": {
             "type": "object",
             "properties": {"place": {"type": "string"}},
