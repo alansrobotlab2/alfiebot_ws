@@ -11,7 +11,8 @@ and provides barge-in (interrupting Alfie mid-reply). Runs **fully offline**.
 - Runs custom wake-word models over the reSpeaker's AEC-cleaned mic stream.
 - **`hey alfie` / `alfie`** → open a conversation window so the agent processes the
   next transcript(s). A follow-up window keeps it open for hands-free back-and-forth.
-- **`stop`** → a *cancel* word: barges in / aborts the reply, without opening a window.
+- **`stop`** → a *cancel* word: pauses speech and the wheels at once; the transcript then
+  decides whether to stop for good. Doesn't open a window.
   Armed only while Alfie is speaking or thinking (`speaking` / `generating`), so a
   "stop" in idle room chatter does nothing.
 - **Energy-gate barge-in** → speak up over Alfie and he *pauses*; the agent decides
@@ -25,15 +26,18 @@ and provides barge-in (interrupting Alfie mid-reply). Runs **fully offline**.
 audio_publisher ──audio_frames──▶ wakeword_node ──wake (String phrase)──▶ agent_node (opens window)
                                        │        ──wakeword/detection (String key)──▶ led_behavior (flash)
                                        ├────────── barge_in (Empty) ──▶ alfie_tts (stop) + agent_node (cancel)
-                                       └────────── barge_in/soft (Empty) ──▶ agent_node (pause, then decide)
+                                       ├────────── barge_in/soft (Empty) ──▶ agent_node (pause, then decide)
+                                       └────────── barge_in/stop (Empty) ──▶ agent_node (pause + hold the base, then decide)
 ```
 
 - `audio_frames` — `alfie_msgs/AudioFrame`, int16[512] @ 16 kHz (~32 ms), BEST_EFFORT.
   Accumulated into openWakeWord's 1280-sample (80 ms) hops.
 - `wake` — `std_msgs/String` (spoken phrase), RELIABLE. Opens the agent window.
 - `wakeword/detection` — `std_msgs/String` (raw model key), RELIABLE. LED feedback only.
-- `barge_in` — `std_msgs/Empty`, BEST_EFFORT. Hard stop: the `stop` word, or a wake
+- `barge_in` — `std_msgs/Empty`, BEST_EFFORT. Hard stop: a wake
   word said over speech. Stops TTS + cancels the in-flight turn.
+- `barge_in/stop` — `std_msgs/Empty`, RELIABLE. The `stop` word, a candidate: it also
+  fires on sounds that are no speech (`alfie_agent/README.md`, "Hard-wired stop").
 - `barge_in/soft` — `std_msgs/Empty`, BEST_EFFORT. Energy-gate candidate; the agent
   pauses TTS and lets the transcript decide (`barge_mode: hard` publishes `barge_in`
   instead, the old behaviour).
@@ -253,6 +257,13 @@ ros2 run alfie_wakeword wakeword_recorder score --models ~/wakeword_v2 --models 
 Clips land in `~/alfie_ww_real/` in the trainer's layout: `hey_alfie/pos`, `alfie/pos`,
 `stop/pos` (2.0 s, word end-aligned with 0.2 s tail, since oww scores the last ~1.3 s),
 `neg_clips` (sound-alikes) and `neg_stream` (long room audio, including Alfie's own TTS).
+
+### What set off "stop" (`stop_clip_dir`)
+
+Every "stop" hit, armed or not, is saved to `~/alfie_data/stop_clips/` as a WAV (4 s
+before, 1.5 s after) with a line in `hits.jsonl` (score, speaking, generating, armed). The
+newest `stop_clip_keep` (200) stay; `stop_clip_dir: ''` keeps none. They are room audio:
+keep them off the repo. False ones are negatives for the next training run.
 
 ## Dependencies
 

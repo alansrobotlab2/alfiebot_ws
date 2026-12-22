@@ -262,6 +262,16 @@ def is_motion_stop(text: str) -> bool:
     return is_stopper(text) or bool(_MOTION_STOP_RE.search(text or ""))
 
 
+# What the ASR makes of a "stop" now and then ("Alfie's top.", "Alfie, stopped.").
+_STOP_ALIKE_RE = re.compile(r"\b(stop\w*|top|stomp|stock)\b", re.I)
+
+
+def confirms_stop(text: str) -> bool:
+    """The transcript that follows the "stop" word model firing says stop.
+    Looser again than ``is_motion_stop``: two listeners agree on it."""
+    return is_motion_stop(text) or bool(_STOP_ALIKE_RE.search(text or ""))
+
+
 def is_stopper(text: str) -> bool:
     n = " ".join(_canon_name(words(text)))
     if n.startswith(NAME + " ") and n[len(NAME) + 1:] in STOPPERS:

@@ -48,6 +48,19 @@ def said(mux):
     return json.loads(mux.owners_pub.msgs[-1].data)
 
 
+def test_pause_holds_nav_still_and_lets_it_go_on(mux):
+    go = Twist()
+    go.linear.x = 0.2
+    feed(mux, 'base', 'nav', go)
+    feed(mux, 'base', 'pause', Twist())
+    for _ in range(3):
+        mux._forward()
+    assert mux.pub['base'].msgs[-1].linear.x == 0.0
+    mux.sources['base']['pause'].stamp_ns -= int(1e9)      # the agent let go
+    mux._forward()
+    assert mux.pub['base'].msgs[-1].linear.x > 0.0
+
+
 def test_owners_follow_the_winners(mux):
     feed(mux, 'head', 'idle', HeadCmd())
     feed(mux, 'head', 'vr', HeadCmd())

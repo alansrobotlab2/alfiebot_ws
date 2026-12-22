@@ -161,7 +161,9 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 |---|---|---|
 | in | `asrresult` | `alfie_msgs/ASRResult` |
 | in | `wake` | `std_msgs/String` (RELIABLE) |
-| in | `barge_in` | `std_msgs/Empty` — hard stop (stop word / wake over speech) |
+| in | `barge_in` | `std_msgs/Empty` — hard stop (stop button / wake over speech) |
+| in | `barge_in/stop` | `std_msgs/Empty` (RELIABLE) — the "stop" word model fired: pause speech and the wheels, then decide on the transcript |
+| out | `cmd/base/pause` | `geometry_msgs/Twist` — zero speed while that is checked (mux priority 45, above `nav`), 10 Hz |
 | in | `barge_in/soft` | `std_msgs/Empty` — energy-gate candidate: pause (once the VAD agrees it is speech), then decide |
 | in | `vad/speech` | `std_msgs/Bool` — ASR node's VAD edges (sustained-speech barge-in) |
 | in | `speaking` | `alfie_msgs/Speaking` |
@@ -284,6 +286,7 @@ prompt.
 | `barge_warmup_s` | `2.0` | no speech-triggered pause in the first seconds of a reply |
 | `false_interruption_s` | `2.0` | resume if no words this long after the speaker goes quiet |
 | `max_pause_s` | `10.0` | resume a pause no transcript ever resolved |
+| `stop_confirm_s` | `1.2` | after a "stop" word with nobody talking, go on after this long |
 | `echo_overlap` | `0.6` | word overlap (plus a 3-word run) that marks a transcript as own echo |
 | `filler_after_s` | `2.5` | say "One moment." if nothing has been said by then |
 | `progress_every_s` | `8.0` | progress line during a long tool phase |
@@ -992,7 +995,12 @@ half. Safety checks live in `Body`, next to the state they read.
   `abort`, `cancel`, `let go`, or any stopper) stops them all at once, and the plan they
   belong to (also between two of its steps, when nothing moves), and Alfie
   says "Stopped.": no wake word, no LLM call (`conversation.is_motion_stop`). A
-  hard `barge_in` stops them too. The policy client is told to stop every
+  hard `barge_in` stops them too. The "stop" word *model* alone does not: it
+  fired at 0.79 on 2026-12-21 with nobody talking and ended a plan. It pauses
+  speech and the base (`cmd/base/pause`; head and arms are not paused), keeping
+  the goal and the plan, until the transcript confirms it
+  (`conversation.confirms_stop`) or `stop_confirm_s` passes with nobody talking.
+  During a GR00T run it still stops at once. The policy client is told to stop every
   time, whatever its status last said (it ignores that while idle), and a
   client whose last status said "active" still counts as running for 20 s
   after its status stops coming (`Body.groot_maybe_active`): a client that

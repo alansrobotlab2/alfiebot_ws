@@ -155,6 +155,7 @@ DEFAULT_SOURCES: Dict[str, Dict[str, dict]] = {
     'base': {'vr': {'priority': 100, 'timeout': 0.2},
              'joy': {'priority': 90, 'timeout': 0.2},
              'groot': {'priority': 50, 'timeout': 0.2},
+             'pause': {'priority': 45, 'timeout': 0.5},
              'nav': {'priority': 40, 'timeout': 0.5},
              'idle': {'priority': 10, 'timeout': 0.5}},
     'eyes': {'tool': {'priority': 110, 'timeout': 0.5},

@@ -7,7 +7,10 @@ Runs one or more openWakeWord models over `audio_frames` and:
   * publishes `barge_in` (std_msgs/Empty) if a wake fires while TTS is speaking,
     so you can interrupt Alfie by saying its name;
   * the "stop" cancel word is *armed* only while Alfie is speaking or thinking
-    (lloyd's stop word: a "stop" in idle room chatter means nothing to him);
+    (lloyd's stop word: a "stop" in idle room chatter means nothing to him).
+    It publishes `barge_in/stop` (std_msgs/Empty), a *candidate* too: the agent
+    pauses speech and the wheels at once and drops what he is doing only when
+    the transcript says stop. The sound of every hit is kept (stop_clips.py);
   * publishes `barge_in/soft` (std_msgs/Empty) when a sustained loud mic says
     someone is talking over him. That is a *candidate*: the agent pauses TTS
     and lets the transcript decide (words -> stop, a cough or "yeah" -> resume),
@@ -37,6 +40,8 @@ from ament_index_python.packages import get_package_share_directory
 from std_msgs.msg import Bool, String, Empty
 from alfie_msgs.msg import AudioFrame, Speaking
 
+from alfie_wakeword.stop_clips import StopClips
+
 from openwakeword.model import Model
 
 OWW_CHUNK = 1280   # samples per openWakeWord hop (80 ms @ 16 kHz)
@@ -46,8 +51,8 @@ DEBUG_FLOOR = 0.1  # log near-miss scores >= this when debug_scores is on (tunin
 MELSPEC_MODEL = 'melspectrogram.onnx'
 EMBEDDING_MODEL = 'embedding_model.onnx'
 
-# Default models (custom-trained). "stop" is a cancel word: it barges in / aborts
-# the reply but does NOT open a conversation window.
+# Default models (custom-trained). "stop" is a cancel word: it pauses him (the
+# agent decides on the transcript) but does NOT open a conversation window.
 DEFAULT_WAKE_MODELS = ['hey_alfie.onnx', 'alfie.onnx', 'stop.onnx']
 DEFAULT_CANCEL_KEYS = ['stop']
 # Per-model detection thresholds (live-tunable via thr_<key> params).
@@ -97,6 +102,12 @@ class WakeWordNode(Node):
         # 'soft' -> barge_in/soft (agent pauses and decides); 'hard' -> barge_in.
         self._barge_mode = self.declare_parameter('barge_mode', 'soft').value
 
+        # The sound around each "stop" hit ('' = keep none).
+        self._stop_clips = StopClips(
+            self.declare_parameter('stop_clip_dir', '~/alfie_data/stop_clips').value,
+            keep=self.declare_parameter('stop_clip_keep', 200).value,
+            log=lambda text: self.get_logger().info(text))
+
         wake_paths = [os.path.join(model_dir, m) for m in wake_models]
         for p in wake_paths:
             if not os.path.exists(p):
@@ -140,6 +151,9 @@ class WakeWordNode(Node):
         self.barge_pub = self.create_publisher(Empty, 'barge_in', audio_qos)
         self.soft_barge_pub = self.create_publisher(Empty, 'barge_in/soft', audio_qos)
 
+        # RELIABLE: a lost one is a stop he did not hear.
+        self.stop_pub = self.create_publisher(Empty, 'barge_in/stop', wake_qos)
+
         self.create_subscription(AudioFrame, 'audio_frames', self.on_audio, audio_qos)
         self.create_subscription(Speaking, 'speaking', self.on_speaking, audio_qos)
         self.create_subscription(Bool, 'generating', self.on_generating, audio_qos)
@@ -182,7 +196,8 @@ class WakeWordNode(Node):
             self._buf = self._buf[OWW_CHUNK:]
             self._last_rms = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2)))
             scores = self.oww.predict(chunk)
-            self._handle_scores(scores)
+            self._handle_scores(scores, chunk)
+            self._stop_clips.feed(chunk)
             self._handle_barge_energy(chunk)
 
     def _handle_barge_energy(self, chunk):
@@ -212,13 +227,17 @@ class WakeWordNode(Node):
             d = String(); d.data = 'bargein'   # red LED flash
             self.detect_pub.publish(d)
 
-    def _handle_scores(self, scores):
+    def _handle_scores(self, scores, chunk):
         now = time.monotonic()
         for key, score in scores.items():
             score = float(score)
             thr = self._thresholds.get(key, self._default_threshold)
             if score >= thr and (now - self._last_fire.get(key, 0.0)) > self._debounce:
                 self._last_fire[key] = now
+                if key in self._cancel_keys:
+                    self._stop_clips.hit(
+                        chunk, word=key, score=round(score, 3), speaking=self.speaking,
+                        generating=self.generating, armed=self.speaking or self.generating)
                 self._fire_wake(key, score)
             elif self._debug_scores and score >= DEBUG_FLOOR:
                 self.get_logger().info(f'  near-miss {key}={score:.2f} (thr {thr})',
@@ -235,9 +254,10 @@ class WakeWordNode(Node):
         d.data = key
         self.detect_pub.publish(d)
         if key in self._cancel_keys:
-            # Cancel word ("stop"): abort the reply/playback; do NOT open a window.
-            self.get_logger().info(f"Cancel: '{phrase}' ({score:.2f})")
-            self.barge_pub.publish(Empty())
+            # Cancel word ("stop"): the agent pauses and lets the transcript
+            # decide; do NOT open a window.
+            self.get_logger().info(f"Cancel candidate: '{phrase}' ({score:.2f})")
+            self.stop_pub.publish(Empty())
             return
         speaking = self.speaking
         self.get_logger().info(

@@ -62,7 +62,12 @@ The voice behaviour is ported from lloyd's 2026-09/10 voice rework
     that follows decides: words -> stop and answer them; empty, a backchannel,
     or Alfie's own echo -> resume where he paused; no words within
     `false_interruption_s` of the speaker going quiet -> resume. Hard
-    `barge_in` (the "stop" word, or the wake word over speech) stops at once.
+    `barge_in` (the stop button, or the wake word over speech) stops at once.
+  * **The "stop" word: the same, with the wheels.** The wakeword node's stop
+    model (`barge_in/stop`) also fires on sounds that are no speech at all, so
+    it pauses TTS and holds the base still (`cmd/base/pause`), the goal and the
+    plan kept. A transcript that says stop ends them; any other, or none
+    within `stop_confirm_s`, and he goes on.
   * **Interruption note.** The next turn is told what the listener actually
     heard (from `tts/spoken`) and not to resume or repeat the interrupted reply.
   * **Who is speaking.** `participants.Roster` weighs voice ID, the face the
@@ -99,6 +104,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 
+from geometry_msgs.msg import Twist
 from std_msgs.msg import Bool, Empty, Float32, String
 from alfie_msgs.msg import ASRResult, Faces, Pets, SpeechRequest, Speaking
 from alfie_msgs.srv import Detect, EnrollFace, EnrollSpeaker, RenamePerson
@@ -160,6 +166,11 @@ SIGNOFF_AFTER_STOP_S = 0.3
 # The energy gate's "loud mic" pauses the reply only if the VAD calls it speech,
 # now or within this long (a cough or a door is loud too).
 ENERGY_VAD_S = 0.5
+# While the "stop" word is checked: speech that ended this long before the model
+# fired is still what it heard (its window is ~2 s), and talk that never ends
+# doesn't keep him standing longer than this.
+STOP_SPEECH_S = 1.5
+STOP_CHECK_MAX_S = 6.0
 # `conversation/open` is re-published this often (the ring times it out, so a
 # dead agent cannot leave it showing "listening").
 OPEN_HEARTBEAT_S = 1.0
@@ -290,6 +301,7 @@ class AgentNode(Node):
         self.false_interruption_s = float(
             self.declare_parameter('false_interruption_s', 2.0).value)
         self.max_pause_s = float(self.declare_parameter('max_pause_s', 10.0).value)
+        self.stop_confirm_s = float(self.declare_parameter('stop_confirm_s', 1.2).value)
         self.echo_overlap = float(self.declare_parameter('echo_overlap', 0.6).value)
         self.filler_after_s = float(
             self.declare_parameter('filler_after_s', 2.5).value)
@@ -560,6 +572,9 @@ class AgentNode(Node):
         self.create_subscription(ASRResult, 'asrresult', self.on_asrresult, qos)
         self.create_subscription(Empty, 'barge_in', self.on_barge_in, qos)
         self.create_subscription(Empty, 'barge_in/soft', self.on_soft_barge, qos)
+        # The "stop" word (RELIABLE), and the base held still while it is checked.
+        self.create_subscription(Empty, 'barge_in/stop', self.on_stop_word, speech_qos)
+        self.base_pause_pub = self.create_publisher(Twist, 'cmd/base/pause', qos)
         self.create_subscription(Speaking, 'speaking', self.on_speaking, qos)
         self.create_subscription(Bool, 'vad/speech', self.on_vad, qos)
         self.create_subscription(String, 'tts/spoken', self.on_tts_spoken, speech_qos)
@@ -668,6 +683,7 @@ class AgentNode(Node):
         self._vad_change = 0.0      # monotonic time of the last vad edge
         self._paused = False
         self._pause_time = 0.0
+        self._stop_at = 0.0         # monotonic time of a "stop" being checked (0 = none)
 
         # Night jobs. Idle time is counted from the last thing Alfie heard
         # that opened or went on with a conversation (a false wake too), said,
@@ -834,7 +850,7 @@ class AgentNode(Node):
         # live conversation can't hold the window open on background audio.
         if was_speaking and not msg.is_speaking:
             self._speak_end = now
-            self._paused = False
+            self._paused = bool(self._stop_at)      # a "stop" is still being checked
             with self._lock:
                 # An unprompted line the listener may answer counts as a
                 # conversation: the window runs from the end of it.
@@ -883,11 +899,66 @@ class AgentNode(Node):
         # TTS has already stopped itself; cancel the turn and keep a note of
         # what was heard for the next one.
         self._paused = False
+        self._stop_at = 0.0
         self._held = None
         self._cancel_active('barge-in')
         stopped = self.body.stop_all()
         if stopped:
             self.get_logger().warn(f'Barge-in stopped motion: {", ".join(stopped)}')
+
+    def on_stop_word(self, msg):
+        """The "stop" word model fired: pause speech and the wheels now, and let
+        the transcript say whether it was one (_check_stop)."""
+        if self.body.groot_maybe_active():
+            # A policy moves the arms too, and they can't be paused: stop it.
+            self.on_barge_in(msg)
+            return
+        if not self._stop_at:
+            self._stop_at = time.monotonic()
+        self._hold_base()
+        self.body.stop_gestures()
+        self._pause('stop word')
+
+    def _hold_base(self):
+        # Zero speed above Nav2's at the mux, which lets go 0.5 s after the last.
+        self.base_pause_pub.publish(Twist())
+
+    def _check_stop(self, now):
+        """Each tick while a "stop" is being checked: hold still, and go on when
+        no transcript confirmed it."""
+        self._hold_base()
+        # Someone is, or was just, talking: their words are on the way.
+        if self._vad_speech:
+            over = now - self._stop_at >= STOP_CHECK_MAX_S
+        elif self._vad_change >= self._stop_at - STOP_SPEECH_S:
+            over = now - self._vad_change >= self.false_interruption_s
+        else:
+            over = now - self._stop_at >= self.stop_confirm_s
+        if over:
+            self._stop_at = 0.0
+            self._resume('nobody said stop')
+
+    def _hear_stop(self, text, end):
+        """A transcript while a "stop" is being checked. True when it was one,
+        and everything has been stopped; otherwise he goes on, and the words
+        are heard like any others."""
+        fired = time.time() - (time.monotonic() - self._stop_at)
+        if end < fired - STOP_SPEECH_S:
+            return False        # said before it: the check goes on
+        self._stop_at = 0.0
+        if not convo.confirms_stop(text):
+            self._resume(f'not a stop: {text!r}')
+            return False
+        self._paused = False
+        self._held = None
+        stopped = self.body.stop_all()
+        self.get_logger().warn(
+            f'Stop confirmed ({", ".join(stopped) or "nothing moving"}): {text!r}')
+        self.tts_stop_pub.publish(Empty())
+        self._cancel_active('stopped')
+        if stopped:
+            self._announce('Stopped.')
+        return True
 
     def on_asrresult(self, msg):
         text = (msg.asrresult or '').strip()
@@ -902,6 +973,8 @@ class AgentNode(Node):
         if msg.asr_seconds:
             tl.note(f'asr {msg.asr_seconds * 1000:.0f}ms/{msg.duration:.1f}s '
                     f'({msg.reason}, p={msg.turn_prob:.2f})')
+        if self._stop_at and self._hear_stop(text, end):
+            return
         now = time.monotonic()
         # What to do with it is gate.hear's call; it asks for each fact only
         # when it gets that far down the ladder.
@@ -1164,7 +1237,9 @@ class AgentNode(Node):
                 now - self._vad_change >= self.barge_min_speech_s:
             self._pause('sustained speech')
         # No words came: resume. (The transcript normally decides first.)
-        if self._paused:
+        if self._stop_at:
+            self._check_stop(now)
+        elif self._paused:
             quiet_for = now - self._vad_change if not self._vad_speech else 0.0
             if quiet_for >= self.false_interruption_s:
                 self._resume('no words')
@@ -2656,7 +2731,8 @@ class _Heard(gate.Hearing):
         return self.n._groot_quiet()
 
     def paused(self):
-        return self.n._paused
+        # (while a "stop" is checked, _hear_stop decides, not decide_pause)
+        return self.n._paused and not self.n._stop_at
 
     def llm_ready(self):
         return self.n._llm_ready

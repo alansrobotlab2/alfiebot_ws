@@ -20,7 +20,7 @@ def node(groot=True, quiet=True):
     n.body.stop_all.return_value = ['groot']
     n._groot_quiet = lambda: AgentNode._groot_quiet(n)
     n._act_on = lambda *a: AgentNode._act_on(n, *a)
-    n._paused = False
+    n._paused, n._stop_at = False, 0.0
     n._llm_ready = True
     return n
 

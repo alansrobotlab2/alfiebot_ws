@@ -43,6 +43,9 @@ class Body:
         self.stopped += 1
         return ['task']
 
+    def stop_gestures(self):
+        pass
+
 
 def node():
     """An AgentNode that never saw __init__: the state the transcript path
@@ -75,6 +78,7 @@ def node():
     n._closed, n._quiet_until, n._signoff, n._greet = False, 0.0, None, None
     n._speaking, n._speak_start, n._speak_end = False, 0.0, 0.0
     n._vad_speech, n._vad_change, n._paused, n._pause_time = False, 0.0, False, 0.0
+    n._stop_at, n.stop_confirm_s, n.false_interruption_s = 0.0, 1.2, 2.0
     n._announcements, n._estopped, n._generating = [], False, False
     n._heard_speaker, n._heard_utt = '', None
     n.roster = Roster(carry_s=45.0)
@@ -82,7 +86,7 @@ def node():
     n.attention.utterance.return_value = None
     n.convlog = MagicMock()
     for pub in ('tts_stop_pub', 'tts_pause_pub', 'detection_pub', 'generating_pub',
-                'speech_pub'):
+                'speech_pub', 'base_pause_pub'):
         setattr(n, pub, MagicMock())
     n._in_view = lambda: ([], 0)
     n.started = []       # (command, named) of each turn started
