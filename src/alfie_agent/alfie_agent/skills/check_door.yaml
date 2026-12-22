@@ -17,7 +17,7 @@ steps:
   - go: "{place}"
   - spot: "a person, a package, a box, a dog"
   - glance: >-
-      You are at the {place}, and this picture is what is in front of you.
+      You are at the {place}, and this is what you see in front of you.
       Your detector and the faces you know gave: "{report}" Say in one short
       sentence who or what is at the door. Use a name only if that report
       gave it.

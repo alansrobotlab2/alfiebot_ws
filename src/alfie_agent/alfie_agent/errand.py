@@ -1307,7 +1307,7 @@ class ErrandRunner:
             self.act.stage('working out what I see')
             asked = question or 'What do you see?'
             if len(shots) > 1:
-                asked += f' (The pictures show, in order, what is {listed(views)}.)'
+                asked += f' (You see, in order, what is {listed(views)}.)'
             answer = self.act.vision(asked, shots)
         if self.act.cancelled():
             return None
@@ -1318,7 +1318,7 @@ class ErrandRunner:
         elif not ctx.get('report'):
             return "I couldn't get a look: " + (
                 "what I saw made no sense to me in time" if shots
-                else "there was no picture from my eyes")
+                else "my eyes gave me nothing")
         return 'ok'
 
     # --- house check --------------------------------------------------------------------

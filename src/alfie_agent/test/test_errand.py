@@ -961,7 +961,8 @@ def test_a_glance_is_one_picture_ahead(store, skills):
 
 
 @pytest.mark.parametrize('camera, sees, why', [
-    (False, 'never asked', 'no picture'), (True, None, 'made no sense'), (True, '  ', 'made no')])
+    (False, 'never asked', 'gave me nothing'), (True, None, 'made no sense'),
+    (True, '  ', 'made no')])
 def test_no_picture_or_no_answer_fails_the_look(store, skills, camera, sees, why):
     world = FakeWorld(store)
     world.camera, world.sees = camera, sees

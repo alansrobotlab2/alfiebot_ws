@@ -64,18 +64,18 @@ def test_look_returns_picture_and_list(detector):
     detector(lambda: b'jpg')
     got = see.call_tool('look', {'look_for': 'a cup'})
     assert got[picture.KEY] == b'jpg' and got['objects'][0]['object'] == 'a cup'
-    assert 'picture' in see.list_tools()[0]['description']
+    assert 'your own eyes' in see.list_tools()[0]['description']
 
 
 def test_look_lives_with_half_of_it(detector):
     detector(lambda: None)
     got = see.call_tool('look', {})
-    assert picture.KEY not in got and got['seeing'] and "didn't arrive" in got['note']
+    assert picture.KEY not in got and got['seeing'] and 'gave nothing' in got['note']
     detector(lambda: b'jpg', error='the vision detector timed out.')
     got = see.call_tool('look', {})
     assert got[picture.KEY] == b'jpg' and 'error' not in got
     detector(lambda: b'jpg', found=False)
-    assert 'go by the picture' in see.call_tool('look', {})['summary']
+    assert 'go by what you see' in see.call_tool('look', {})['summary']
 
 
 def test_picture_follows_the_tool_results_as_a_user_message():
@@ -216,8 +216,15 @@ def test_look_in_a_turn_that_came_with_the_picture_shows_no_second_one(detector)
     detector(lambda: whole)
     res = see.look_again({})
     assert picture.KEY not in res and res['seeing'] and 'already' not in res.get('summary', '')
-    assert 'given with what was said' in res['picture']
+    assert 'as it was said' in res['view']
     see.configure(see._detect, see._picture, lambda box: b'close')
     assert see.look_again({'closer': 'the cup'})[picture.KEY] == b'close'
     detector(lambda: whole, error='detector not running')
     assert see.look_again({})['detector'] == 'detector not running'
+
+
+def test_every_note_has_him_say_what_he_sees():
+    """Not "looking at the picture, ...": the notes don't speak of one either."""
+    for note in (picture.NOTE, picture.SEEN_NOTE, picture.CLOSE_NOTE):
+        assert note.endswith(picture.AS_SEEN + ')')
+        assert 'picture' not in note.replace(picture.AS_SEEN, '')

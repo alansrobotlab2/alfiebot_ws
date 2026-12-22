@@ -292,7 +292,7 @@ prompt.
 | `max_pause_s` | `10.0` | resume a pause no transcript ever resolved |
 | `stop_confirm_s` | `1.2` | after a "stop" word with nobody talking, go on after this long |
 | `echo_overlap` | `0.6` | word overlap (plus a 3-word run) that marks a transcript as own echo |
-| `filler_after_s` | `2.5` | say "One moment." if nothing has been said by then |
+| `filler_after_s` | `2.5` | say "Hmmmm." if nothing has been said by then |
 | `progress_every_s` | `8.0` | progress line during a long tool phase |
 | `attention_wake` | `off` | talk without the wake word when facing Alfie: `off`, `known` (face or voice names someone Alfie knows) or `any` (see [Attention](#attention)). Off since 2026-12-04: both conversations it had opened were talk between other people |
 | `attention_min_words` | `3` | shorter utterances never wake by attention |
@@ -330,7 +330,10 @@ prompt.
   clause (a styled first clause is cued with its style). After web or lloyd
   content in the turn, gesture tags are dropped. The clean transcript (what is
   summarized to memory) keeps the reply without tags.
-- **Fillers.** Nothing said 2.5 s in → "One moment."; a tool about to run with
+- **He sees, he doesn't describe a picture.** The notes that go with a camera frame
+  (`picture.AS_SEEN`) ask for "I see ..."; `speakable.as_seen` rewords the slips
+  ("Looking at the picture, ...", "The image is dark") before they are spoken.
+- **Fillers.** Nothing said 2.5 s in → "Hmmmm."; a tool about to run with
   nothing said → a contextual line ("Let me take a look.", "Let me check my
   notes."); long tool phases → "Still working on it." every 8 s.
 - **Barge-in: pause, then decide.** See `alfie_wakeword/README.md#barge-in`. A new

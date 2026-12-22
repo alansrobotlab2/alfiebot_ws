@@ -93,6 +93,35 @@ def strip_voice_tags(text: str) -> str:
     return _SPACES.sub(" ", _VOICE_TAG.sub(" ", text or "")).strip()
 
 
+# "Looking at the picture, I can see ...": he sees, the picture is only how the
+# view reaches the model. picture.AS_SEEN tells it so; this is for the times it
+# slips (1 in 40 answers, 2026-12-21). Only these shapes: "a framed picture on
+# the wall" is something he sees.
+_SHOT = r"(?:the|this|that|your) (?:camera )?(?:picture|image|photo|photograph)s?"
+_SHOT_OPENS = re.compile(
+    rf"^\s*(?:looking at|based on|judging (?:by|from)|going by|from|in) {_SHOT}"
+    r"(?:\s*,\s*|\s*$|\s+(?=I\b))", re.IGNORECASE)
+_SHOT_SHOWS = re.compile(rf"^\s*{_SHOT} (?:shows?|contains?|depicts?)\b", re.IGNORECASE)
+_SHOT_IS = re.compile(
+    rf"\b{_SHOT} (is|looks|seems)(?= (?:\w+ ){{0,2}}(?:dark|dim|blurry|blurred|grainy|unclear)\b)",
+    re.IGNORECASE)
+_SHOT_IN = re.compile(rf" (?:in|from) {_SHOT}(?=\s*[,.;:!?]|\s*$| to (?:my|the|your)\b)",
+                      re.IGNORECASE)
+_I_SEE = re.compile(r"^\s*I (?:can |can't |don't |do not |cannot )?(?:also )?see\b", re.IGNORECASE)
+
+
+def as_seen(clause: str) -> str:
+    """``clause`` with talk of the camera's picture turned into seeing."""
+    text = _SHOT_OPENS.sub("", clause)
+    text = _SHOT_SHOWS.sub("I see", text)
+    text = _SHOT_IS.sub(lambda m: "it's" if m[1].lower() == "is" else f"it {m[1]}", text)
+    if _I_SEE.match(text):
+        text = _SHOT_IN.sub("", text)
+    if text == clause:
+        return clause
+    return text[:1].upper() + text[1:]
+
+
 # A reply that starts over. With a picture in the turn the model at times
 # drafts its answer and then gives it again (4 of 31 replies on 2026-12-17, all
 # of them with a picture; none of 168 in the week before, without):

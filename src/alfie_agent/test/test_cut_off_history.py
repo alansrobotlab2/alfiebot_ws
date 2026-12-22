@@ -96,7 +96,7 @@ def test_reply_heard_to_the_end_stays_as_it_was(monkeypatch):
     n = node()
     finished(n, monkeypatch)
     turns, groups = list(n._episode_turns), list(n._episode_model_groups)
-    n._heard = ['One moment.', "It is five o'clock.", SUN,
+    n._heard = ['Hmmmm.', "It is five o'clock.", SUN,
                 'Shall I turn on the light for you?', 'An announcement after it.']
     n._cancel_active('barge-in')
     assert n._episode_turns == turns and n._episode_model_groups == groups
@@ -121,9 +121,9 @@ def test_merged_turn_comes_out_of_both_histories(monkeypatch):
 def test_only_a_filler_heard(monkeypatch):
     n = node()
     finished(n, monkeypatch)
-    n._heard = ['One moment.']
+    n._heard = ['Hmmmm.']
     n._cancel_active('barge-in')
-    assert n._episode_turns[-1]['content'] == 'One moment.—'
+    assert n._episode_turns[-1]['content'] == 'Hmmmm.—'
     assert len(n._episode_model_groups) == 2
 
 

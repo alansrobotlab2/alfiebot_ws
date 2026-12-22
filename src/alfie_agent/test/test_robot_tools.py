@@ -1283,7 +1283,7 @@ def test_go_and_look_through_the_body(tmp_path, monkeypatch):
     b.picture = lambda: 1 / 0
     _do(b, said, "go_and_look", place="kitchen", question="Is the stove on?")
     assert said[-1] == ("I couldn't check the kitchen: I couldn't get a look: "
-                        "there was no picture from my eyes.")
+                        "my eyes gave me nothing.")
     b.picture, b.vision = (lambda: b"jpeg"), (lambda q, j, c: 1 / 0)
     _do(b, said, "go_and_look", place="kitchen", question="Is the stove on?")
     assert "what I saw made no sense to me in time" in said[-1]
