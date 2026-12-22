@@ -349,7 +349,8 @@ pose restore of "After carrying him":
     0.35 m and stops 0.10 m short.
 
   `/alfie/nav/path_check` says `clear`, `not looking`, `not looked down`,
-  `no depth`, `no odometry` or `obstacle 0.42 m ahead`, and the guard logs each change. While
+  `no depth`, `no odometry` or `obstacle 0.42 m ahead, on the left` (`behind` when he backs
+  up; no side when it is in the middle), and the guard logs each change. While
   the agent has the head (`head_yield`, follow-me) nothing is asked of where
   it looks; what the frames show still stops him. `look_enabled:=false` turns
   the check off. Checked on the robot 2026-12-12 with the base held by the mux:

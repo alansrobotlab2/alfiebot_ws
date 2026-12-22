@@ -1990,6 +1990,8 @@ class AgentNode(Node):
             log=self.get_logger().warn)
         nav = Navigation(self, places, zones=zones,
                          objects=objects.ObjectStore(objects.map_path(nav_map)))
+        # Whoever sent him there: an errand, or a goal clicked in Foxglove.
+        nav.on_blocked = self._announce
         backend = self._people_backend()
         eyes = Eyes(self, nav, backend['list_faces'], backend['list_pets'],
                     head_yaw=lambda: (self.body.head_pose() or [None])[0])

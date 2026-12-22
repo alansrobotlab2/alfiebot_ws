@@ -65,7 +65,7 @@ class FakeWorld:
     def pose(self):
         return self.robot
 
-    def go(self, x, y, yaw, cancelled):
+    def go(self, x, y, yaw, cancelled, near=None):
         self.goals.append((round(x, 2), round(y, 2)))
         if cancelled():
             return 'cancelled'
@@ -675,7 +675,7 @@ def test_back_in_the_room_he_started_from_is_back(tmp_path):
     world = _house(tmp_path, KITCHEN, OFFICE, beings=[('Danny', 'person', 6.5, 2.0)])
     real_go = world.go
 
-    def go(x, y, yaw, cancelled):
+    def go(x, y, yaw, cancelled, near=None):
         if x < 3:                                # the way back ends just inside the office
             world.stuck_at = (2.8, 2.0)
         return real_go(x, y, yaw, cancelled)

@@ -143,7 +143,9 @@ STOPPED = 'navigation was cancelled'     # by someone else: Stop in the Map Edit
 HEAD_TIMEOUT_S = 5.0
 LOCALIZE_DWELL_S = 1.5    # per head stop while waiting for RTAB-Map to recognize the place
 LOCALIZE_MAX_S = 120.0    # the localizer looks round up to three times
-COME_M = 0.9              # "come here": stop this far from them
+# "Come here": stop this far from them. Where they are is the middle of a
+# person, whose chair reaches ~0.4 m further: at 0.9 he ended up against it.
+COME_M = 1.2
 COME_STANDOFFS_M = (COME_M, COME_M + 0.5, COME_M + 1.0)  # when nearer is blocked
 FOLLOW_GAP_M = 1.2        # follow this far behind
 FOLLOW_LOST_S = 8.0
@@ -537,12 +539,13 @@ class ErrandRunner:
 
     # --- steps --------------------------------------------------------------------
 
-    def _drive(self, x, y, yaw, what, room=None):
+    def _drive(self, x, y, yaw, what, room=None, near=None):
         """'ok', None (cancelled) or why not. Stuck on the way but inside
         ``room`` is there too: someone who can't get to the far side of the
-        kitchen is still in the kitchen."""
+        kitchen is still in the kitchen. ``near``: whom he is walking up to
+        (nav.go)."""
         self.act.stage(f'driving to {what}')
-        res = self.nav.go(x, y, yaw, self.act.cancelled)
+        res = self.nav.go(x, y, yaw, self.act.cancelled, near=near)
         if res == 'arrived':
             return 'ok'
         if res == 'cancelled':
@@ -841,9 +844,11 @@ class ErrandRunner:
     def _now(self):
         return getattr(self.eyes, 'now', time.time)()
 
-    def _approach(self, xy, what, standoff=STANDOFF_M, near_enough=NEAR_ENOUGH_M):
+    def _approach(self, xy, what, standoff=STANDOFF_M, near_enough=NEAR_ENOUGH_M,
+                  being=False):
         """Walk up to ``standoff`` from xy, facing it. 'ok', None (cancelled) or
-        'ok' anyway when the way is blocked (we look from where we are)."""
+        'ok' anyway when the way is blocked (we look from where we are).
+        ``being``: a person or a pet, whom he must not end up against."""
         robot = self.nav.pose()
         if robot is None:
             return 'ok'
@@ -854,7 +859,7 @@ class ErrandRunner:
         yaw = math.atan2(dy, dx)
         for standoff in (standoff, standoff + 0.5):
             gx, gy = xy[0] - dx / d * standoff, xy[1] - dy / d * standoff
-            res = self._drive(gx, gy, yaw, what)
+            res = self._drive(gx, gy, yaw, what, near=xy if being else None)
             if res is None:
                 return None
             if res == 'ok':
@@ -871,7 +876,7 @@ class ErrandRunner:
 
     def _check(self, who, kind, xy):
         """Walk up to an unrecognized person/dog and see who it is."""
-        if self._approach(xy, 'them') is None:
+        if self._approach(xy, 'them', being=True) is None:
             return None
         if self._look_at(xy, kind) is None:
             return None
@@ -886,7 +891,7 @@ class ErrandRunner:
         """Recognized ``who`` (perhaps far off): walk up and face them."""
         xy = self.eyes.locate(hit)
         if xy is not None:
-            if self._approach(xy, who) is None:
+            if self._approach(xy, who, being=True) is None:
                 return None
             if self._look_at(xy, kind) is None:
                 return None
@@ -981,7 +986,7 @@ class ErrandRunner:
                 # (COME_M always qualifies: d > COME_M + 0.3 here.)
                 for standoff in [m for m in COME_STANDOFFS_M if m < d - 0.3]:
                     res = self._drive(xy[0] - dx / d * standoff, xy[1] - dy / d * standoff,
-                                      math.atan2(dy, dx), 'you')
+                                      math.atan2(dy, dx), 'you', near=xy)
                     if res in ('ok', None):     # there, or cancelled
                         break
                 if res != 'ok':

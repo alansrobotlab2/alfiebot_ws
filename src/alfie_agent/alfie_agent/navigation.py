@@ -44,6 +44,8 @@ from alfie_agent import head_motion as hm
 from alfie_agent.errand import Sighting, STOPPED, match_name
 from alfie_nav.progress import Progress
 
+from alfie_agent.blocked import Blocked
+
 WIDE_HFOV_DEG = 104.0
 GUESS_M = 2.0              # distance assumed when depth has nothing at a box
 MIN_SCORE = 0.6            # unnamed detections less sure than this are ignored
@@ -67,6 +69,8 @@ FOLLOW_BT = 'navigate_w_replanning_time.xml'
 BACK_MPS, FORWARD_MPS, TURN_RPS = 0.08, 0.15, 0.4
 COLLISION = (BackUp.Result.COLLISION_AHEAD, DriveOnHeading.Result.COLLISION_AHEAD,
              Spin.Result.COLLISION_AHEAD)
+NEAR_THEM_M = 1.7          # this near someone, what is close ahead belongs to them
+CLOSE = 'close to them'
 NUDGE_SLACK_S = 8.0        # on top of twice the time the move should take
 
 
@@ -135,6 +139,16 @@ class Navigation:
         node.create_subscription(String, 'nav/localization', self._on_localization, latched)
         node.create_subscription(OccupancyGrid, 'nav/map_planning', self._on_grid, latched)
         self._localize = node.create_client(Trigger, 'nav/localize')
+        self._blocked = Blocked()             # what the guard says is in his way
+        self.on_blocked = None                # called with what to say about it
+        node.create_subscription(String, 'nav/path_check', self._on_path_check, 10)
+
+    def _on_path_check(self, msg):
+        say = self._blocked.update(msg.data, time.monotonic())
+        if say:
+            self.node.get_logger().warn(f'nav: held back for a while ({msg.data})')
+            if self.on_blocked is not None:
+                self.on_blocked(say)
 
     def _on_info(self, msg):
         """RTAB-Map's per-update info. A restart (a gap, or node ids going
@@ -147,11 +161,16 @@ class Navigation:
         guess is right (one was accepted 130 deg off, 2026-12-11)."""
         now = time.monotonic()
         with self._lock:
-            restarted = (self._info_t is None or now - self._info_t > 15.0
+            first = self._info_t is None
+            restarted = (first or now - self._info_t > 15.0
                          or (self._ref_id is not None and msg.ref_id < self._ref_id))
             if restarted:
                 self._localized = 0 < msg.ref_id <= FRESH_MAP_IDS
-                self._where = None            # its localizer started over too
+                if not first:
+                    self._where = None        # its localizer started over too
+                # (first: it is we who started. The localizer's latched word is
+                # here already and it does not repeat it: dropping it left him
+                # "lost" after every restart of the agent alone, 2026-12-21.)
             if msg.loop_closure_id > 0:
                 self._localized = True
             self._info_t, self._ref_id = now, msg.ref_id
@@ -193,11 +212,11 @@ class Navigation:
     def localize(self):
         """Have the localizer find out where he is. False when there is none,
         or it can't start (no camera, no alfie_room): then looking round is up
-        to us."""
+        to us. Not having heard from it (None) is a reason to ask."""
         with self._lock:
             if self._where in LOOKING:
                 return True
-            if self._where not in ('ok', 'lost') or not self._localize.service_is_ready():
+            if self._where not in ('ok', 'lost', None) or not self._localize.service_is_ready():
                 return False
             self._asked_t = time.monotonic()
         self._localize.call_async(Trigger.Request())
@@ -312,10 +331,15 @@ class Navigation:
         if handle is not None:
             handle.cancel_goal_async()
 
-    def go(self, x, y, yaw, cancelled):
+    def go(self, x, y, yaw, cancelled, near=None):
         """Drive to (x, y, yaw) on the map, for as long as he keeps getting
         closer (alfie_nav progress.py). Blocks the calling (task) thread.
-        'arrived', 'cancelled' (by ``cancelled``), STOPPED, or why not."""
+        'arrived', 'cancelled' (by ``cancelled``), STOPPED, or why not.
+
+        ``near`` (x, y): someone he is walking up to. Within NEAR_THEM_M of
+        them, something close ahead (the guard's live depth) is their chair,
+        their desk or themselves: he stops there, 'arrived', while he still has
+        the room to turn round and leave."""
         if not self.client.wait_for_server(timeout_sec=2.0):
             return "navigation isn't running"
         goal = self._goal(x, y, yaw)
@@ -325,10 +349,20 @@ class Navigation:
         def feedback(msg):
             progress.update(msg.feedback.distance_remaining, time.monotonic())
 
+        def give_up():
+            if near is not None and self._blocked.close(time.monotonic()):
+                at = self.pose()
+                if at is not None and math.hypot(near[0] - at[0], near[1] - at[1]) < NEAR_THEM_M:
+                    return CLOSE
+            return "I got stuck and wasn't getting any closer" \
+                if progress.stuck(time.monotonic()) else None
+
         why, res = self._run_action(
             self.client, goal, cancelled, feedback=feedback,
-            give_up=lambda: "I got stuck and wasn't getting any closer"
-            if progress.stuck(time.monotonic()) else None)
+            give_up=give_up)
+        if why == CLOSE:
+            self.node.get_logger().info('nav: close enough to them, something is just ahead')
+            return 'arrived'
         if why != 'failed':
             if why not in ('arrived', 'cancelled'):
                 left = 'no path' if progress.best is None else f'{progress.best:.1f} m left'

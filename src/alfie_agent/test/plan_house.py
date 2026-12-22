@@ -22,7 +22,7 @@ class House(FakeWorld):
 
     drive_s = 0.05
 
-    def go(self, x, y, yaw, cancelled):
+    def go(self, x, y, yaw, cancelled, near=None):
         end = time.monotonic() + self.drive_s
         while time.monotonic() < end:
             if cancelled():

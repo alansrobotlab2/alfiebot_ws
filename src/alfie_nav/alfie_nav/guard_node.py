@@ -565,12 +565,18 @@ class Guard(Node):
         q, p = tf.transform.rotation, tf.transform.translation
         yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
         now = time.monotonic()
-        free, why = la.check(self.frames, now, (p.x, p.y), yaw + math.atan2(vy, vx),
+        travel = yaw + math.atan2(vy, vx)
+        free, why = la.check(self.frames, now, (p.x, p.y), travel,
                              need_gaze=now >= self.yield_until)
         out = la.scale_twist(vx, vy, wz, free)
         if out == (vx, vy, wz):
             return vx, vy, wz, None
-        return (*out, why or f'obstacle {free:.2f} m ahead')
+        if why is None:
+            # The agent reads this (alfie_agent blocked.py).
+            side = la.side(self.frames, now, (p.x, p.y), travel, free) if vx > 0 else ''
+            why = (f'obstacle {free:.2f} m {"ahead" if vx >= 0 else "behind"}'
+                   + (f', on the {side}' if side else ''))
+        return (*out, why)
 
     def _report(self, why):
         """Log when the look-ahead starts or stops holding the base back, and

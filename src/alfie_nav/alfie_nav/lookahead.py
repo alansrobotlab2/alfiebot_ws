@@ -103,6 +103,21 @@ def clearance(cells, origin, travel):
     return max(0.0, float(hit.min()) - EDGE) if len(hit) else math.inf
 
 
+def side(frames, now, origin, travel, free):
+    """Which side of the way ahead the nearest obstacle is on: 'left', 'right',
+    or '' (in the middle, or on both). ``free`` is what ``check`` said."""
+    ux, uy = math.cos(travel), math.sin(travel)
+    across = []
+    for f in frames:
+        if not f.steady or not 0.0 <= now - f.t <= DOWN_FRESH_S or len(f.cells) == 0:
+            continue
+        rel = np.asarray(f.cells, float) - np.asarray(origin, float)
+        a, b = rel[:, 0] * ux + rel[:, 1] * uy, rel[:, 1] * ux - rel[:, 0] * uy
+        across.extend(b[(np.abs(b) <= HALF_WIDTH) & (a > 0.0) & (a - EDGE <= free + 0.10)])
+    mid = float(np.mean(across)) if across else 0.0
+    return 'left' if mid > 0.05 else 'right' if mid < -0.05 else ''
+
+
 def check(frames, now, origin, travel, need_gaze=True):
     """What the recent frames say about moving from ``origin`` (x, y in odom)
     along ``travel``: (free distance in m, why not). The distance is 0.0 with
