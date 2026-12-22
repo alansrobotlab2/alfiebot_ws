@@ -33,7 +33,10 @@ Postures (config/postures.yaml)
     the torque off.
   * Idle postures (``idle_postures_enabled``): ``active_posture`` while people
     are around (speech heard or spoken in the last ``quiet_after_s``),
-    ``quiet_posture`` after that. Changed only when the arms are free, have
+    ``quiet_posture`` after that and from the start; both hanging. Folded is
+    not reliably limp-stable: on 2026-12-21 the arms sagged and were folded
+    again over and over. It is what is left when the back is too low to hang
+    (with the back watch's margin, so the two can't take turns). Changed only when the arms are free, have
     been for ``idle_holdoff_s``, and the robot is not driving and has had no
     Nav2 goal for ``idle_holdoff_s``.
   * Nav posture (``nav_posture``, hanging): while a Nav2 goal runs
@@ -144,7 +147,7 @@ class GestureNode(Node):
         g('check_stride', 2)
         g('idle_postures_enabled', True)
         g('active_posture', 'hanging')
-        g('quiet_posture', 'folded')
+        g('quiet_posture', 'hanging')     # folded sags once the torque is off
         g('quiet_after_s', 900.0)
         g('idle_holdoff_s', 60.0)
         g('catch_sources', ['hold', 'vr', 'groot'])
@@ -210,7 +213,7 @@ class GestureNode(Node):
         self.nav_seen = 0.0        # last base command from nav (any, zeros too)
         self.nav_until = 0.0       # idle postures wait until then after a goal
         self.nav_retry_at = 0.0
-        # Quiet until someone speaks: the arms stay as bringup left them (folded)
+        # Quiet until someone speaks
         self.last_activity = -1e9
         self.editor_alive = 0.0
         self.pending = []          # cues: dicts with 'text', 'gesture', 'turn', 't'
@@ -685,15 +688,22 @@ class GestureNode(Node):
                 return
             want = self.active_posture if now - self.last_activity < self.quiet_after \
                 else self.quiet_posture
-            if not self.postures.allowed(want, back):
-                want = self.quiet_posture if self.postures.allowed(self.quiet_posture, back) \
-                    else 'folded'
+            want = self._idle_posture(want, back)
             if all(self.postures.classify(a, cur[a]) == want for a in M.ARMS):
                 return
             ok, why, _, _ = self._rest(want, M.ARMS, 'idle', quiet=True)
             if not ok:
                 self._info(f'idle posture {want}: {why}')
                 self.idle_retry_at = now + 30.0
+
+    def _idle_posture(self, want, back):
+        """``want``, or what the back's height leaves of it."""
+        for name in (want, self.quiet_posture):
+            need = self.postures.min_back.get(name, 0.0)
+            # With the back watch's margin, so the two can't take turns
+            if need <= 0.0 or back >= need + self.back_margin:
+                return name
+        return 'folded'
 
     def _nav_rest(self, cur, back, free, now):
         """During a Nav2 goal: free arms not yet in the nav posture go there."""

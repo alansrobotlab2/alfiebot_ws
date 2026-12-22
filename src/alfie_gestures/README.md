@@ -231,8 +231,11 @@ after `rest_hold_s` the node stops publishing and the arm board's watchdog
 turns the torque off: no holding current, no heat.
 
 - **Idle postures** (`idle_postures_enabled`): `active_posture` (hanging) once
-  someone has spoken or Alfie has, `quiet_posture` (folded) after `quiet_after_s`
-  (15 min) of quiet. At boot the arms stay folded until someone speaks. Changes
+  someone has spoken or Alfie has, `quiet_posture` (hanging too, since 2026-12-21)
+  after `quiet_after_s` (15 min) of quiet and from boot on: the arms go from
+  robot_init's fold to hanging about a minute after it. Folded sags once the torque
+  is off, and the arms were folded again over and over; it is only used while the
+  back is too low to hang (`back_watch_margin` included). Changes
   wait until the arms have been free for `idle_holdoff_s` (60 s), the base is
   still, no Nav2 goal has run for `idle_holdoff_s`, and the gesture editor holds nothing (it says so on
   `gesture/editor/alive` while it holds control or moves the arms).
