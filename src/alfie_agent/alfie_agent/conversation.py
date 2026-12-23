@@ -446,9 +446,8 @@ TURN_FAILED_AGAIN = "My language model isn't answering right now, so I can't rep
 #: (prompt_builder's <pass> rule).
 NAMED_NOTE = "(They said your name.)"
 
-#: Spoken before a slow tool runs, when the model said nothing first — the
-#: "One moment." of lloyd's filler, but saying what Alfie is doing (contextual
-#: fillers raise rapport as well as perceived speed).
+#: Spoken before a slow tool runs, when the model said nothing first: what
+#: Alfie is doing (contextual fillers raise rapport as well as perceived speed).
 TOOL_FILLERS = {
     "look": "Let me take a look.",
     "identify_room": "Let me see where we are.",
@@ -458,7 +457,9 @@ TOOL_FILLERS = {
     "vault_write": "Let me write that down.",
     "learn_pet": "Let me get a good look.",
 }
-GENERIC_FILLER = "One moment."
+#: Any other wait: a thinking sound ("One moment." until 2026-12-21). Libra has no
+#: tag for one, it reads the word; this spelling is the one that was heard to work.
+GENERIC_FILLER = "Hmmmm."
 PROGRESS_LINE = "Still working on it."
 
 

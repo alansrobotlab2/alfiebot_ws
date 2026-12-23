@@ -170,13 +170,13 @@ def _look(params):
     worker.join(_PICTURE_WAIT_S)
     jpeg = got[0] if got else None
     if not jpeg:
-        return {**result, "note": "The camera picture didn't arrive; this is only the "
-                                  "detector's list."}
+        return {**result, "note": "Your eyes gave nothing this time; "
+                                  "this is only the detector's list."}
     if result.get("error"):
         result = {"detector": result["error"]}
     elif not result["seeing"]:
         # "Nothing matching in view" would be taken for an answer.
-        result["summary"] = "The detector picked nothing out; go by the picture."
+        result["summary"] = "The detector picked nothing out; go by what you see."
     return {**result, pic.KEY: jpeg}
 
 
@@ -190,8 +190,8 @@ def look_again(params):
     result = _look_detector(params)
     if result.get("error"):
         result = {"detector": result["error"]}
-    return {**result, "picture": "the one you were given with what was said: it is "
-                                 "this moment. Answer from it."}
+    return {**result, "view": "what you were already seeing as it was said is this "
+                              "moment. Answer from that."}
 
 
 def _look_detector(params):
@@ -243,15 +243,15 @@ _TOOLS = [
 
 # What the tool says of itself when it returns a picture as well.
 _PICTURE_DESCRIPTION = (
-    "Look through your camera right now (does not move your head): you get the "
-    "picture itself, and a list of objects picked out of it with a rough position "
+    "Look with your own eyes right now (does not move your head): you see the "
+    "view itself, and get a list of objects picked out of it with a rough position "
     "(left/ahead/right) and distance (close/mid-range/far). Use it for any "
     "question about what is in front of you: 'what/who do you see?', 'what am I "
     "holding?', 'is there a ...?', colours, counting, reading something, what "
     "someone is doing; never guess. Pass look_for to pick out specific things by "
-    "name (e.g. 'a red mug, a laptop'). When what was said already came with a "
-    "picture of this moment, answer from that and do not call this. An earlier "
-    "picture is how it was then: use it for questions about that moment, and look "
+    "name (e.g. 'a red mug, a laptop'). When what was said already came with "
+    "what you see at this moment, answer from that and do not call this. An earlier "
+    "view is how it was then: use it for questions about that moment, and look "
     "again when things may have changed. For small writing or a detail of one "
     "thing, pass closer with its name (e.g. 'the label on the bottle', 'the "
     "book'): you get a close-up of it at full sharpness instead of the whole "

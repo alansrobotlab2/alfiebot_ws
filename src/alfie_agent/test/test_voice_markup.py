@@ -2,7 +2,8 @@
 import pytest
 
 from alfie_agent.harness import SpokenFilter
-from alfie_agent.speakable import ClauseStream, strip_voice_tags, take_gesture, take_style
+from alfie_agent.speakable import (ClauseStream, as_seen, strip_voice_tags, take_gesture,
+                                   take_style)
 
 
 def test_take_style_drops_closing_and_broken_markers():
@@ -123,3 +124,22 @@ def test_a_reply_that_does_not_start_over_is_said_whole(reply, clauses):
     said, at = _said_of(reply)
     assert at is None
     assert clauses is None or len(said) == clauses, said
+
+
+@pytest.mark.parametrize("said, heard", [
+    ("Looking at the picture, I can see two people.", "I can see two people."),
+    ("Looking at the picture,", ""),
+    ("From this image I can't tell.", "I can't tell."),
+    ("The picture contains a red mug.", "I see a red mug."),
+    ("The image shows a hallway.", "I see a hallway."),
+    ("The image is a bit dark, so I'm not sure.", "It's a bit dark, so I'm not sure."),
+    ("I see a door in the picture to my left.", "I see a door to my left."),
+    # What he sees may be a picture.
+    ("I see a framed picture on the wall.", None),
+    ("The picture on the wall is a bit dark.", None),
+    ("That picture above the desk shows a robot.", None),
+    ("The man in the picture is smiling.", None),
+    ("I can picture it!", None),
+])
+def test_he_sees_he_does_not_describe_a_picture(said, heard):
+    assert as_seen(said) == (said if heard is None else heard)

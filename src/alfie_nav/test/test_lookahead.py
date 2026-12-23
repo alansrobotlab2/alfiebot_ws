@@ -167,3 +167,16 @@ def test_scale_twist_keeps_the_arc():
     # Turning in place is never cut.
     assert la.scale_twist(0.0, 0.0, 0.6, 0.0) == (0.0, 0.0, 0.6)
     assert la.scale_twist(0.005, 0.0, -0.6, 0.0) == (0.005, 0.0, -0.6)
+
+
+def test_side_says_where_the_nearest_obstacle_is():
+    chair = [(0.225, 0.075), (0.225, 0.125), (0.275, 0.175)]      # as seen 2026-12-21
+    right = [(x, -y) for x, y in chair]
+    here = (0.0, 0.0)
+    assert la.side(_looked(cells=chair), NOW, here, 0.0, 0.07) == 'left'
+    assert la.side(_looked(cells=right), NOW, here, 0.0, 0.07) == 'right'
+    assert la.side(_looked(cells=chair + right), NOW, here, 0.0, 0.07) == ''
+    # Something further on does not count, nor does what is beside the strip.
+    assert la.side(_looked(cells=chair + [(0.9, -0.1)] * 9), NOW, here, 0.0, 0.07) == 'left'
+    assert la.side(_looked(cells=[(0.3, 0.5)]), NOW, here, 0.0, 0.15) == ''
+    assert la.side([], NOW, here, 0.0, 0.0) == ''

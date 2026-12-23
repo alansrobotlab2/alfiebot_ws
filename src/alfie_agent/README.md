@@ -199,6 +199,10 @@ asrresult ─▶ agent_node ─▶ prefetch.py ─(<context> on the user msg)─
 | in | `stereo_camera/left_full/image_raw/compressed` | `sensor_msgs/CompressedImage` — what he sees, subscribed only while a conversation is open (latest frame kept) or for one frame (`camera.py`) |
 | in | `stereo_camera/left_native/image_raw/compressed` | `sensor_msgs/CompressedImage` — the same eye at the camera's own 1600x1164, for one frame when `look` is asked for a close-up; the camera node encodes it only while someone is subscribed |
 
+When the guard holds a drive back for 10 s because something stands within
+0.10 m ahead (`nav/path_check`), he asks for room and says which side it is on,
+at most once a minute, whoever sent the goal (`blocked.py`).
+
 Errands add `nav/navigate_to_pose` (action), `nav/info`, `nav/localization`,
 `nav/map_planning`, `nav/localize` and `nav/head_yield`, TF on `/alfie/tf`, and
 the depth image while looking (see [Errands](#errands)).
@@ -288,7 +292,7 @@ prompt.
 | `max_pause_s` | `10.0` | resume a pause no transcript ever resolved |
 | `stop_confirm_s` | `1.2` | after a "stop" word with nobody talking, go on after this long |
 | `echo_overlap` | `0.6` | word overlap (plus a 3-word run) that marks a transcript as own echo |
-| `filler_after_s` | `2.5` | say "One moment." if nothing has been said by then |
+| `filler_after_s` | `2.5` | say "Hmmmm." if nothing has been said by then |
 | `progress_every_s` | `8.0` | progress line during a long tool phase |
 | `attention_wake` | `off` | talk without the wake word when facing Alfie: `off`, `known` (face or voice names someone Alfie knows) or `any` (see [Attention](#attention)). Off since 2026-12-04: both conversations it had opened were talk between other people |
 | `attention_min_words` | `3` | shorter utterances never wake by attention |
@@ -326,7 +330,10 @@ prompt.
   clause (a styled first clause is cued with its style). After web or lloyd
   content in the turn, gesture tags are dropped. The clean transcript (what is
   summarized to memory) keeps the reply without tags.
-- **Fillers.** Nothing said 2.5 s in → "One moment."; a tool about to run with
+- **He sees, he doesn't describe a picture.** The notes that go with a camera frame
+  (`picture.AS_SEEN`) ask for "I see ..."; `speakable.as_seen` rewords the slips
+  ("Looking at the picture, ...", "The image is dark") before they are spoken.
+- **Fillers.** Nothing said 2.5 s in → "Hmmmm."; a tool about to run with
   nothing said → a contextual line ("Let me take a look.", "Let me check my
   notes."); long tool phases → "Still working on it." every 8 s.
 - **Barge-in: pause, then decide.** See `alfie_wakeword/README.md#barge-in`. A new
@@ -432,6 +439,17 @@ prompt.
   writes `Hi Alan! <g:wave></g>` and `<g:sigh>Phew ... now.</g:sigh>`, and
   those are said whole. Of the 340 replies logged up to 2026-12-17 the check
   stops those four and no other.
+- **Reasoning is not spoken.** Thinking is off, but about one generation in a
+  hundred reasons all the same, as plain text ("The user is saying ... Let me
+  use the skill.") or in `<thinking>` / `<g:think>` ... `</g:think>` tags
+  (2026-12-22: 23 s of it before he said "Here I am!"). `reasoning.py` holds a
+  generation's first words until they show what they are, and drops reasoning
+  up to its closing tag or the tool call; the history does not keep it either.
+  A reply that was nothing else is asked for once more, in words. A lone
+  `<g:think>` is the gesture: the words after it wait until the reply ends or
+  240 characters have come, to see whether it is closed. The model still takes
+  its time to write what is dropped: he is quiet for that long, but for the
+  "Hmmmm." The log has "reasoned aloud; not said" with the start of it.
 - **No trailing questions.** The spoken rules tell the model to answer and
   stop, and to ask only when it needs the answer. 64% of logged replies ended
   with a question, which kept the long window open most of the time.
@@ -1159,7 +1177,7 @@ word, the e-stop, VR takeover and the time limit (15 min, or the skill's
 | "Remember this spot as the couch" | `remember_place(place)` | marks the spot on the map |
 | "Ask Dani if she'd like pizza" | `ask_someone(who, question, place?)` | finds Dani, asks, waits 12 s for the answer (asks once more if none), comes back, says "Danny said: ..." |
 | "Tell everyone dinner is ready" | `tell_everyone(message)` | drives to every place on the map, nearest first (taught places within 2.5 m of one already visited are skipped; rooms drawn on the map never are), says it in each, comes back |
-| "Come here" | `come_here` | turns to where the voice came from, finds the asker's face (by voice name, else the face nearest the middle), drives to 0.9 m from them (1.4 or 1.9 m when nearer is blocked) |
+| "Come here" | `come_here` | turns to where the voice came from, finds the asker's face (by voice name, else the face nearest the middle), drives to 1.2 m from them (1.7 or 2.2 m when nearer is blocked); within 1.7 m of them he stops at the first thing close ahead (the guard's live depth: their chair, their desk), so he can still turn round and leave |
 | "Follow me" | `follow_me` | keeps 1.2 m behind the asker (a blocked goal is retried further back) until the stop word, 8 s out of sight ("I lost sight of you") or 10 min |
 | "Bring me a soda" | `bring_soda(place=kitchen)` | drives there, runs the trained `pick_up_soda_can`, holds the can, drives back, says "Here's your soda..." and lets go when the person answers (no answer in 20 s: keeps holding) |
 | "Back up a bit", "come closer", "scoot over", "turn around" | `move_a_little(direction, distance?)` | a small move from where he stands (0.3 m unless told; at most 0.5 m back, 1 m forward, 0.6 m sideways), no map needed |

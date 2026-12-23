@@ -70,13 +70,13 @@ def drive(monkeypatch):
             pass
         warn = info
 
-    def go(nav2, stall_s=0.5, cancelled=lambda: False):
+    def go(nav2, stall_s=0.5, cancelled=lambda: False, near=None):
         monkeypatch.setattr(navigation, 'Progress',
                             lambda now: progress.Progress(now, stall_s=stall_s))
         nav = navigation.Navigation.__new__(navigation.Navigation)
         nav.client, nav.map_frame = nav2, 'map'
         nav.node = type('N', (), {'get_logger': lambda self: Log()})()
-        return nav.go(1.0, 2.0, 0.0, cancelled)
+        return nav.go(1.0, 2.0, 0.0, cancelled, near=near)
     return go
 
 
@@ -97,3 +97,16 @@ def test_the_other_ends(drive):
     assert 'blocked' in drive(Nav2([1.0], GoalStatus.STATUS_ABORTED))
     nav2 = Nav2([1.0])
     assert drive(nav2, cancelled=lambda: True) == 'cancelled' and nav2.cancelled
+
+
+def test_walking_up_to_someone_he_stops_at_what_is_close_ahead(drive, monkeypatch):
+    from alfie_agent.blocked import Blocked
+    b = Blocked()
+    b.update('obstacle 0.30 m ahead', time.monotonic())
+    monkeypatch.setattr(navigation.Navigation, '_blocked', b, raising=False)
+    monkeypatch.setattr(navigation.Navigation, 'pose', lambda self: (0.0, 0.0, 0.0))
+    nav2 = Nav2([1.0])
+    assert drive(nav2, near=(1.5, 0.0)) == 'arrived' and nav2.cancelled
+    # Still far from them, or going to a place: whatever it is, not theirs.
+    assert 'closer' in drive(Nav2([1.0]), near=(3.0, 0.0))
+    assert 'closer' in drive(Nav2([1.0]))
