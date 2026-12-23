@@ -145,3 +145,6 @@ Don't run both: two copies of every node fight over the boards and the camera.
   the servo tool and the gesture editor on https port 8082 (`FOXGLOVE-PROXY.md`).
 - `zram-swap/`, `nvme-irq-heartbeat/`: system services with their own
   `install.sh` (sudo).
+- `dds-buffers/`: 8 MB UDP receive buffers (sysctl), own `install.sh` (sudo).
+  Without them rtabmap loses packets, gets TF late and logs "Could not convert
+  rgb/depth msgs!". Drops per socket: last column of `/proc/net/udp`.
