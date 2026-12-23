@@ -123,6 +123,7 @@ from alfie_agent.prefetch import Prefetcher, shown_in
 from alfie_agent.skills import SkillRegistry
 from alfie_agent.llm_client import BACKGROUND, STEP, LLMClient
 from alfie_agent.participants import UNKNOWN_VOICE, Roster, render_history, user_turn
+from alfie_agent.reasoning import drop_reasoning
 from alfie_agent.speakable import (ClauseStream, StartsOver, as_seen, strip_voice_tags,
                                    take_gesture, take_style)
 from alfie_agent.tools import lloyd as lloyd_tool
@@ -1820,7 +1821,7 @@ class AgentNode(Node):
 
         def trace(ev, **f):
             if ev == 'gen' and f.get('raw'):
-                words[0] = harness.strip_markup(f['raw']) or words[0]
+                words[0] = harness.strip_markup(drop_reasoning(f['raw'])) or words[0]
             self.planlog.event(ev, turn=my_turn, **f)
         try:
             seeing = self._seeing_line(*self._in_view(), *self._pets_in_view())
@@ -2154,7 +2155,8 @@ class AgentNode(Node):
             return None
         if raw is None:
             return None
-        answer = as_seen(' '.join(strip_voice_tags(harness.strip_markup(raw)).split()))
+        answer = as_seen(' '.join(strip_voice_tags(
+            harness.strip_markup(drop_reasoning(raw))).split()))
         self.get_logger().info(f'errand look ({len(jpegs)} picture(s), '
                                f'{time.monotonic() - t0:.1f}s): {question!r} -> {answer!r}')
         return answer or None

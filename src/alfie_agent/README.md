@@ -439,6 +439,17 @@ prompt.
   writes `Hi Alan! <g:wave></g>` and `<g:sigh>Phew ... now.</g:sigh>`, and
   those are said whole. Of the 340 replies logged up to 2026-12-17 the check
   stops those four and no other.
+- **Reasoning is not spoken.** Thinking is off, but about one generation in a
+  hundred reasons all the same, as plain text ("The user is saying ... Let me
+  use the skill.") or in `<thinking>` / `<g:think>` ... `</g:think>` tags
+  (2026-12-22: 23 s of it before he said "Here I am!"). `reasoning.py` holds a
+  generation's first words until they show what they are, and drops reasoning
+  up to its closing tag or the tool call; the history does not keep it either.
+  A reply that was nothing else is asked for once more, in words. A lone
+  `<g:think>` is the gesture: the words after it wait until the reply ends or
+  240 characters have come, to see whether it is closed. The model still takes
+  its time to write what is dropped: he is quiet for that long, but for the
+  "Hmmmm." The log has "reasoned aloud; not said" with the start of it.
 - **No trailing questions.** The spoken rules tell the model to answer and
   stop, and to ask only when it needs the answer. 64% of logged replies ended
   with a question, which kept the long window open most of the time.

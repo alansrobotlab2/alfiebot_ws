@@ -39,6 +39,8 @@ import re
 import time
 
 from alfie_agent import picture
+from alfie_agent.llm_client import Completion
+from alfie_agent.reasoning import ReasoningFilter, drop_reasoning
 
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
@@ -191,13 +193,15 @@ class SpokenFilter:
     opens, nothing else in that generation is spoken: the protocol asks the
     model to stop after it, and anything it adds is not meant for the listener.
     Leading whitespace is never emitted (Qwen's empty ``<think></think>`` under
-    /no_think leaves a run of newlines).
+    /no_think leaves a run of newlines). Reasoning in other forms is taken out
+    first (reasoning.py).
     """
 
     _OPEN = ("<think>", "<tool_call>")
     PASS = "<pass>"     # "not for me" (gate.PASS): never spoken
 
     def __init__(self):
+        self._reasoning = ReasoningFilter()
         self._buf = ""
         self._state = "out"     # "out" | "think" | "tool"
         self._started = False   # emitted any non-whitespace yet
@@ -205,7 +209,10 @@ class SpokenFilter:
         self.passed = False     # the generation held a <pass>
 
     def feed(self, delta):
-        self._buf += delta or ""
+        return self._feed(self._reasoning.feed(delta))
+
+    def _feed(self, text):
+        self._buf += text
         out = []
         while self._buf:
             if self._state == "tool":
@@ -245,9 +252,10 @@ class SpokenFilter:
 
     def flush(self):
         """End of the generation: release a held fragment that never became a tag."""
+        text = self._feed(self._reasoning.flush())
         rest = self._buf if self._state == "out" else ""
         self._buf = ""
-        return self._emit(rest)
+        return text + self._emit(rest)
 
     def _emit(self, text):
         if not self._started:
@@ -265,6 +273,15 @@ class SpokenFilter:
 # answer" instead it passed three times running on one of them.
 _ANSWER_NOTE = ("(That was said to you, so <pass> is no answer to it. Answer in "
                 "words now; if you could not find something out, say so.)")
+
+
+# A generation that was reasoning and nothing else (reasoning.py): unsaid, and
+# asked again.
+_REASONED_NOTE = ("(Those were thoughts about what was said, and nobody heard them. "
+                  "Now do it: call the tool, or say only the words you want to "
+                  "say to the person.)")
+# ... and again to the last: something has to be said.
+LOST_THREAD = "Sorry, I lost my thread. Could you say that again?"
 
 
 def _only_pass(raw):
@@ -641,7 +658,7 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
             transcript["messages"] = ([dict(m) for m in messages[first_new:]]
                                       + [{"role": "assistant", "content": raw}])
             transcript["tainted"] = tainted
-    asked_again = acted = False
+    asked_again = acted = reasoned = False
     for gen in range(max_tool_iters):
         if not is_current():
             return None
@@ -660,6 +677,21 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
             dt = time.monotonic() - t0
             logger(f"gen {gen}: {dt:.2f}s (prompt ~{prompt_tok} tok, "
                    f"out ~{approx_tokens(raw)} tok)")
+
+        # Neither run on, returned nor kept in the history, where the model
+        # would copy it.
+        kept = drop_reasoning(raw)
+        if kept is not raw:
+            if logger:
+                logger(f"reasoned aloud; not said: {raw[:80]!r}...")
+            if not kept.strip():
+                if reasoned:
+                    break       # twice: the last, tool-free ask below
+                reasoned = True
+                messages.append({"role": "user", "content": _REASONED_NOTE})
+                continue
+            raw = Completion(kept)
+            raw.finish_reason = finish      # cut_off reads it
 
         cut = cut_off(raw)
         if cut is None:
@@ -769,6 +801,11 @@ def run_turn(user_text, history, *, system_prompt, llm, call_tool, is_current,
     if logger:
         logger(f"turn done in {time.monotonic() - turn_t0:.2f}s "
                f"(hit max_tool_iters={max_tool_iters})")
-    raw = _answer(raw)
+    kept = drop_reasoning(raw)
+    if raw.strip() and not kept.strip():
+        kept = LOST_THREAD
+        if on_text is not None:
+            on_text(kept)
+    raw = _answer(kept)
     record(raw)
     return strip_markup(raw)
